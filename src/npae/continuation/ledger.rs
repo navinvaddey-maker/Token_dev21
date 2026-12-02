@@ -50,6 +50,23 @@ pub enum ConstraintKind {
     Tone,
 }
 
+impl ConstraintKind {
+    /// Returns the canonical `snake_case` wire label for this constraint kind.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inclusion => "inclusion",
+            Self::Exclusion => "exclusion",
+            Self::Format => "format",
+            Self::LengthBound => "length_bound",
+            Self::Tone => "tone",
+        }
+    }
+}
+
 /// Lifecycle state of a [`ConstraintEntry`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +111,22 @@ pub enum PhaseStatus {
     Done,
     /// Explicitly deferred by the user.
     Deferred,
+}
+
+impl PhaseStatus {
+    /// Returns the canonical `snake_case` wire label for this phase status.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Done => "done",
+            Self::Deferred => "deferred",
+        }
+    }
 }
 
 /// Tracked execution phase entry inside [`PromptStateLedger`].
@@ -160,6 +193,9 @@ pub struct PromptStateLedger {
     pub tone: String,
     /// Active length bound specification.
     pub length_bound: LengthBound,
+    /// Optional UTC epoch seconds at which this in-memory ledger entry expires (`Medium #2`).
+    #[serde(default)]
+    pub expires_at_epoch_secs: Option<i64>,
     pending_domain: Option<String>,
     pending_domain_streak: u8,
     next_constraint_seq: u32,
@@ -190,11 +226,25 @@ impl PromptStateLedger {
             output_format: String::new(),
             tone: String::new(),
             length_bound: LengthBound { min: 0, max: 0 },
+            expires_at_epoch_secs: None,
             pending_domain: None,
             pending_domain_streak: 0,
             next_constraint_seq: 1,
             next_fact_seq: 1,
         }
+    }
+
+    /// Returns `true` when `expires_at_epoch_secs` is set and `now_epoch_secs >= exp`.
+    ///
+    /// // ARCH: ARCHITECTURE.md §6.7 — enforces TTL expiry on the in-memory `DashMap` hot cache
+    /// // matching SQLite's `expires_at > datetime('now')` boundary.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn is_expired_at(&self, now_epoch_secs: i64) -> bool {
+        self.expires_at_epoch_secs
+            .is_some_and(|exp| now_epoch_secs >= exp)
     }
 
     /// Advances the ledger turn counter and returns the new turn number.

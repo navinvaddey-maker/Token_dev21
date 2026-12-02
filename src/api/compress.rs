@@ -48,6 +48,12 @@ pub struct CompressRequest {
     /// Optional NPAE Aggressive render style (`crisp`, `harness`, or `cached_multi_turn`).
     #[serde(default)]
     pub npae_render_style: Option<crate::npae::schema::types::RenderStyle>,
+    /// Optional NPAE Aggressive prompt depth dial (`full` or `compact`).
+    #[serde(default)]
+    pub npae_prompt_depth: Option<crate::npae::schema::types::PromptDepth>,
+    /// Optional NPAE Aggressive target model family (`standard_markdown`, `claude_xml`, `reasoning_minimal`).
+    #[serde(default)]
+    pub npae_target_model_family: Option<crate::npae::schema::types::TargetModelFamily>,
     /// Optional parent ledger ID linking this turn to an earlier prompt state.
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -75,7 +81,7 @@ pub(crate) fn acquire_compression_semaphore_permit(
     let is_aggressive = req
         .mode
         .as_deref()
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("aggressive"))
+        .is_some_and(domain::is_aggressive_mode_name)
         || req.npae_render_style == Some(crate::npae::schema::types::RenderStyle::CachedMultiTurn)
         || req.repair_context.is_some();
 
@@ -203,4 +209,20 @@ pub(crate) async fn stats(
 ) -> Result<axum::response::Response, AppError> {
     let s = domain::get_stats_scoped(&state.pool, &auth.user_id, &auth.tenant_id).await?;
     Ok((StatusCode::OK, Json(s)).into_response())
+}
+
+/// Lists recent non-expired multi-turn prompt ledgers for the authenticated user via `GET /api/ledgers/recent`.
+///
+/// // ARCH: ARCHITECTURE.md §6.7 — Tenant-and-user-scoped session resume endpoint.
+pub(crate) async fn list_recent_ledgers(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<axum::response::Response, AppError> {
+    let ledgers =
+        domain::list_recent_ledgers_scoped(&state, &auth.tenant_id, &auth.user_id, 10).await?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "ledgers": ledgers })),
+    )
+        .into_response())
 }

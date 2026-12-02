@@ -68,7 +68,9 @@ impl Stage1 {
         let normalized_mode = forced_mode.map(|m| m.trim().to_lowercase());
         let keep_ratio = match normalized_mode.as_deref() {
             Some("gentle") => self.sparse.gentle_keep_ratio,
-            Some("aggressive") => self.sparse.aggressive_keep_ratio,
+            Some("aggressive" | "deep_blueprint" | "blueprint") => {
+                self.sparse.aggressive_keep_ratio
+            }
             Some("balanced") => {
                 (self.sparse.gentle_keep_ratio + self.sparse.aggressive_keep_ratio) / 2.0
             }

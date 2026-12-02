@@ -253,6 +253,15 @@
                                     <button type="button" class="parent-reset-btn" id="new-prompt-btn" data-action="resetParentSession" title="Clear parent context and start a fresh prompt">New Prompt</button>
                                 </div>
 
+                                <!-- Phase 4: Recent Multi-Turn Chains Resume Bar (authenticated only, hidden for guests) -->
+                                <div id="recent-ledgers-bar" class="parent-lock-bar recent-ledgers-bar" style="display: none;" aria-live="polite">
+                                    <label for="recent-ledgers-select" class="parent-lock-badge">Recent Chains</label>
+                                    <select id="recent-ledgers-select" class="tc-select model-select-compact" data-change="resumeSavedLedger" aria-label="Resume saved multi-turn chain">
+                                        <option value="">-- Resume recent chain --</option>
+                                    </select>
+                                    <button type="button" class="parent-reset-btn" id="btn-new-chain" data-action="resetContinuationChain" title="Start a fresh multi-turn chain">New Chain</button>
+                                </div>
+
                                 <!-- Drag-and-Drop Ingestion Wrapper (R4) -->
                                 <div class="textarea-dropzone-wrap" id="dropzone" data-dropzone>
                                     <textarea id="prompt-input" class="tc-textarea workbench-textarea"
@@ -345,6 +354,22 @@
                                             <label id="opt-harness-label" for="opt-harness-enabled"
                                                 title="Wrap facts in untrusted XML &amp; enforce citation contract"><input type="checkbox"
                                                     id="opt-harness-enabled" data-change="syncOutcomePresetFromControls"> Hallucination-Proof Contract</label>
+                                        </div>
+
+                                        <div class="adv-options-row">
+                                            <label for="opt-prompt-depth">Blueprint Depth
+                                                <select id="opt-prompt-depth" class="tc-select model-select-compact" data-change="syncOutcomePresetFromControls">
+                                                    <option value="full" selected>Full Blueprint</option>
+                                                    <option value="compact">Compact Crisp</option>
+                                                </select>
+                                            </label>
+                                            <label for="opt-target-model">Target LLM Format
+                                                <select id="opt-target-model" class="tc-select model-select-compact">
+                                                    <option value="standard_markdown" selected>Standard Markdown</option>
+                                                    <option value="claude_xml">Claude XML</option>
+                                                    <option value="reasoning_minimal">Reasoning Minimal (o3/R1/Thinking)</option>
+                                                </select>
+                                            </label>
                                         </div>
                                     </div>
                                 </details>
@@ -694,7 +719,7 @@
                                                     and compresses context with zero hallucination.
                                                 </p>
                                             </div>
-                                            <button type="button" class="tc-compress-btn oryx-icon-start" id="scenario-compress-aggressive-btn" data-action="executeScenarioAggressiveCompress" data-icon="flame" style="width: auto; padding: 0.65rem 1.25rem; font-size: 0.82rem; margin: 0;">Compress in Aggressive Mode for LLM</button>
+                                            <button type="button" class="tc-compress-btn oryx-icon-start" id="scenario-compress-aggressive-btn" data-action="executeScenarioAggressiveCompress" data-icon="flame" style="width: auto; padding: 0.65rem 1.25rem; font-size: 0.82rem; margin: 0;">Build Deep Blueprint Prompt for LLM</button>
                                         </div>
                                     </div>
 
@@ -706,8 +731,7 @@
                                             style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
                                             <div
                                                 style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
-                                                <span class="badge badge-accent" id="scenario-aggr-badge">Aggressive
-                                                    Mode: Distilled Context</span>
+                                                <span class="badge badge-accent" id="scenario-aggr-badge">Deep Blueprint: Grounded Prompt</span>
                                                 <span class="badge badge-success" id="scenario-aggr-tes">TES: 0.98
                                                     (Hallucination-Free)</span>
                                             </div>
@@ -901,10 +925,10 @@
         </div>
     </dialog>
 
-    <script src="oryx_dom_utils.js?v=20261127-oryx2"></script>
-    <script src="mock_api.js?v=20261127-oryx2"></script>
-    <script src="rag_workspace.js?v=20261127-oryx2"></script>
-    <script src="app.js?v=20261127-oryx2"></script>
+    <script src="oryx_dom_utils.js?v=20261202-oryx3"></script>
+    <script src="mock_api.js?v=20261202-oryx3"></script>
+    <script src="rag_workspace.js?v=20261202-oryx3"></script>
+    <script src="app.js?v=20261202-oryx3"></script>
 </body>
 
 </html>

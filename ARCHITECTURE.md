@@ -5,8 +5,8 @@ Project      : token_compress_engine
 Stack        : Rust | Axum | SQLite → PostgreSQL (GAP-15 migration path)
 Scale        : Monolithic service, designed for millions of records
 Owner        : navinvaddey
-Version      : 3.8.0 (Cloud vs Own Data Exclusive RAG Mode + Local Offline Companion Service)
-Last updated : 2026-11-24 by Antigravity (Gemini 4 Hydrogen)
+Version      : 3.9.0 (Aggressive Mode Real-World Hardening: Context-Aware Validation, PromptDepth Dial, Persistent Ledgers & VER-01 Suite)
+Last updated : 2026-12-02 by Antigravity
 Status       : Single Canonical Source of Truth (consolidated from v1, v2, v3, and recent implementations)
 ```
 
@@ -369,8 +369,8 @@ User compresses prompt
 
 ---
 
-7. **Stateful Parent → Continuation Structural Prompting (`src/npae/continuation/`, `src/npae/aggressive/structurer/render.rs`, `src/npae/aggressive/engine.rs`, `src/lib.rs`, `src/domain/`, `src/api/`)**:
-   - **Tenant-Scoped `PromptStateLedger` (`AppState.prompt_ledgers`)**: Bounded in-memory `DashMap` (`MAX_PROMPT_LEDGERS = 10_000`) keyed by `(tenant_id, user_id, parent_id)`. Stores `parent_raw_prompt`, `locked_axis` (`Domain × ActorPerspective × IntentClass`, `rule_locked`), `ConstraintLedger` (`Active` / `Superseded` / `Revoked` for `SL-1`), `PhaseCursor`, `resolved_slots`, and append-only `FactRegistry` (`[F1..Fk]` for `SL-3`).
+7. **Stateful Parent → Continuation Structural Prompting (`src/npae/continuation/`, `src/npae/aggressive/structurer/render.rs`, `src/npae/aggressive/engine.rs`, `src/lib.rs`, `src/domain/`, `src/api/`, `src/data/ledgers.rs`)**:
+   - **Tenant-Scoped Persistent `PromptStateLedger` (`migrations/0017_create_prompt_ledgers.sql`, `src/data/ledgers.rs`, `AppState.prompt_ledgers`)**: Bounded in-memory `DashMap` (`MAX_PROMPT_LEDGERS = 10_000`) keyed by `(tenant_id, user_id, parent_id)`, backed by write-through and read-through SQLite persistence (`migrations/0017_create_prompt_ledgers.sql`, `src/data/ledgers.rs`, 7-day default TTL with 5-minute periodic expiry pruning in `src/main.rs`). Stores `parent_raw_prompt`, `locked_axis` (`Domain × ActorPerspective × IntentClass`, `rule_locked`), `ConstraintLedger` (`Active` / `Superseded` / `Revoked` for `SL-1`), `PhaseCursor`, `resolved_slots`, and append-only `FactRegistry` (`[F1..Fk]` for `SL-3`). Exposed for authenticated session resume via `GET /api/ledgers/recent` while keeping `/api/demo/compress` strictly stateless.
    - **Dual-Path Continuation Diffing (`ParentMatcher` + `ContinuationRouter`)**: Supports both **Path A (delta-only follow-up)** and **Path B (retyped/edited full raw prompt)** by computing a normalized clause diff against `parent_raw_prompt`. Classifies deltas into `SlotFill`, `ConstraintPatch` (`Add` / `Override` / `Revoke`), `PhaseStep`, `EvidenceDrill`, `ArtifactTransform`, or `TopicReset` (with `SL-2` hysteresis preventing dollar/keyword hijacks on locked domains).
    - **Dual-Output Rendering (`optimized_prompt` + `ContinuationMeta.delta_prompt`) & Repair Loop**: `optimized_prompt` carries the clean rehydrated single-turn prompt (pruning superseded Turn 1 constraints and expanding only the active phase) while `ContinuationMeta.delta_prompt` carries the KV-cache-friendly delta prompt (`[CONSTRAINTS_PATCH]`, `[PHASE_CURSOR]`, `[NEW_FACTS]`, `[TASK]`), alongside deterministic `Verifier → RepairPrompt` synthesis from `GroundingReport` failures. `HallucinationGuard` (`L3`) validates against reconciled `Active` constraints only.
    - **Guest Statelessness**: Unauthenticated `/api/demo/compress` remains stateless on the backend; guest multi-turn continuity runs client-side in `static/app.js` / `static/mock_api.js`.
@@ -637,8 +637,10 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
     - RAG & Prompt Injection Hardening: Enforced magic-byte/MIME/extension PDF checks, `MAX_DOCX_XML_BYTES` (16 MiB) ZIP-bomb cap, `MAX_EXTRACTED_TEXT_BYTES` (20 MiB), `rag_top_k` `1..=20` clamping with `saturating_mul`, `<context trust="untrusted">` XML/attribute escaping (`&<>"'`), validated `app_mode`/`mode`/`geography` allowlists, removed untrusted RAG promotion into `# CONSTRAINTS:` / `=== SYSTEM PROMPT ===`.
     - Client & Error Hygiene: Escaped `&<>"'` in `admin.js`/`app.js` `escapeHtml`, removed auth token `console.log`, added opaque error responses with correlation `error_id`, `CorsLayer` (`ALLOWED_ORIGINS`), and security headers. (CSP `'unsafe-inline'` retained until Phase B migrates remaining inline `onclick=` handlers in `index.html`/`admin.html`.)
 
-[2026-11-24] [Antigravity] ARCHITECTURE.md
-  Stateful Parent → Continuation Structural Prompting (§6.7):
-    - Implemented tenant-scoped `PromptStateLedger` (`AppState.prompt_ledgers` in `src/lib.rs`, wired through `src/domain.rs`, `src/api.rs`, `src/npae/continuation/`, `src/npae/aggressive/engine.rs`, and `src/npae/aggressive/structurer/render.rs`) with `ParentMatcher` (Path A delta follow-up / Path B edit continuation), `ContinuationRouter`, `ConstraintLedger` (`SL-1`), domain hysteresis (`SL-2`), append-only `FactRegistry` (`SL-3`), and `Verifier → RepairPrompt` synthesis.
-    - Clarified dual-output contract: `optimized_prompt` carries the rehydrated single-turn prompt while `ContinuationMeta.delta_prompt` carries the KV-cache-friendly delta prompt.
+[2026-12-02] [Antigravity] ARCHITECTURE.md
+  Phases 1–5 Real-World Hardening & VER-01 Suite:
+    - Context-Aware Validation: `HttpStructurer::pre_validate()` upgraded with sophisticated regex patterns blocking URL-encoded and raw/tautology XSS/SQLi exploit payloads while correctly permitting legitimately framed developer/student SQL & HTML questions.
+    - PromptDepth & Model Families: Added configurable `PromptDepth` (`Full` / `Compact`) and `TargetModelFamily` (`StandardMarkdown`, `ClaudeXml`, `ReasoningMinimal`) in `NpaeConfig` and `CompressRequest`, supporting unified `"Deep Blueprint"` UI framing with backward-compatible `"aggressive"` API support.
+    - Persistent PromptStateLedgers: Implemented write-through SQLite persistence (`migrations/0017_create_prompt_ledgers.sql`, `src/data/ledgers.rs`) behind the bounded `DashMap` hot cache with 7-day default TTL, 5-minute background expiry pruning in `main.rs`, authenticated `GET /api/ledgers/recent` endpoint + resume UI controls, while maintaining strict `/api/demo/compress` guest statelessness.
+    - Downstream LLM A/B Evaluation Harness: Added `scripts/eval_llm_ab.py` opt-in downstream LLM A/B test harness measuring fidelity and token efficiency.
 ```

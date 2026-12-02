@@ -87,6 +87,29 @@ pub enum TargetModelFamily {
     ReasoningMinimal,
 }
 
+/// Controls output depth / structural verbosity in Aggressive mode (`Full` default vs `Compact`).
+///
+/// // ARCH: ARCHITECTURE.md §1.3 & §6.6 — lets callers select a lean, high-signal prompt (`Compact`)
+/// // that preserves role, task, grounding facts, and 100% of constraints while omitting multi-phase
+/// // roadmaps, validation steps, success criteria, and output blueprints.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDepth {
+    /// Full structured blueprint (default; preserves all existing behavior).
+    #[default]
+    #[serde(
+        alias = "Full",
+        alias = "full",
+        alias = "deep",
+        alias = "deep_blueprint",
+        alias = "blueprint"
+    )]
+    Full,
+    /// Lean, high-signal prompt omitting roadmap phases, validation, and output blueprint.
+    #[serde(alias = "Compact", alias = "compact", alias = "quick", alias = "lite")]
+    Compact,
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
 pub struct NpaeConfig {
     pub ambiguity_threshold: Option<f32>,
@@ -99,6 +122,9 @@ pub struct NpaeConfig {
     /// Optional target LLM family for adaptive Crisp rendering (`standard_markdown` default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_model_family: Option<TargetModelFamily>,
+    /// Optional prompt depth dial (`full` default, or `compact` for lean high-signal output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_depth: Option<PromptDepth>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

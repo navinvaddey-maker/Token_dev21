@@ -368,7 +368,7 @@ impl PipelineOrchestrator {
 
         if let Some(ref fm) = normalized_forced_mode {
             let m = match fm.as_str() {
-                "aggressive" => Mode::Aggressive,
+                "aggressive" | "deep_blueprint" | "blueprint" => Mode::Aggressive,
                 "gentle" => Mode::Gentle,
                 "balanced" => Mode::Balanced,
                 _ => Mode::Balanced,
@@ -402,6 +402,7 @@ impl PipelineOrchestrator {
                 skip_stage: npae_config.and_then(|c| c.skip_stage.clone()),
                 render_style: npae_config.and_then(|c| c.render_style),
                 target_model_family: npae_config.and_then(|c| c.target_model_family),
+                prompt_depth: npae_config.and_then(|c| c.prompt_depth),
             };
 
             // ARCH: §6 Rust Rules & Workstream 3 — Offload CPU-bound compression pipeline (rayon::join)

@@ -40,6 +40,7 @@ fn build_protected_routes(state: &AppState, user_limiter: RateLimiter) -> Router
         .route("/api/compress", post(compress::compress))
         .route("/api/tokens/:id/decompress", get(compress::decompress))
         .route("/api/history", get(compress::history))
+        .route("/api/ledgers/recent", get(compress::list_recent_ledgers))
         .route("/api/feedback", post(compress::feedback))
         .route("/api/dev/config", get(compress::dev_config))
         .route("/api/stats", get(compress::stats))

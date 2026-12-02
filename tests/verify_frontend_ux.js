@@ -74,6 +74,8 @@ async function runTestSuite() {
     // Offline JSDOM fetch mock: guest /api/demo/compress hits TypeError fallback to MockAPI.compress;
     // signed-in /api/compress returns MockAPI.compress response (or simulated HTTP status) without network calls.
     let mockCompressStatus = 200;
+    let lastCompressPayload = null;
+    let mockRecentLedgers = [];
     dom.window.fetch = async (url, opts = {}) => {
         if (url === '/api/compress' && opts.body && dom.window.MockAPI) {
             if (mockCompressStatus !== 200) {
@@ -84,10 +86,18 @@ async function runTestSuite() {
                 };
             }
             const payload = JSON.parse(opts.body);
+            lastCompressPayload = payload;
             return {
                 ok: true,
                 status: 200,
                 json: async () => dom.window.MockAPI.compress(payload)
+            };
+        }
+        if (url === '/api/ledgers/recent') {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ ledgers: mockRecentLedgers })
             };
         }
         throw new dom.window.TypeError('Offline JSDOM');
@@ -1145,6 +1155,135 @@ async function runTestSuite() {
         }
     }
     assert(emojiHits.length === 0, `HIG Icons: Zero raw decorative emojis remain across frontend files (hits: ${emojiHits.join('; ') || 'none'})`);
+
+    // =========================================================================
+    // Suite 11: Phase 2/3/4 UI Updates (Deep Blueprint, Depth/Model, Ledger Resume, CSP)
+    // =========================================================================
+    console.log('\n--- Suite 11: Phase 2/3/4 UI Updates & CSP Strictness ---');
+
+    // Phase 3: Deep Blueprint framing & preserved wire values
+    const scenarioAggrBtn = doc.getElementById('scenario-compress-aggressive-btn');
+    const scenarioAggrBadge = doc.getElementById('scenario-aggr-badge');
+    const scenarioToneAggressiveOpt = doc.querySelector('#scenario-style-select option[value="aggressive"]');
+    assert(
+        scenarioAggrBtn !== null &&
+        scenarioAggrBtn.getAttribute('data-action') === 'executeScenarioAggressiveCompress' &&
+        scenarioAggrBtn.textContent.trim() === 'Build Deep Blueprint Prompt for LLM',
+        `Phase 3: #scenario-compress-aggressive-btn updated to "Build Deep Blueprint Prompt for LLM" (got "${scenarioAggrBtn ? scenarioAggrBtn.textContent.trim() : 'null'}")`
+    );
+    assert(
+        scenarioAggrBadge !== null &&
+        scenarioAggrBadge.textContent.replace(/\s+/g, ' ').trim() === 'Deep Blueprint: Grounded Prompt',
+        `Phase 3: #scenario-aggr-badge updated to "Deep Blueprint: Grounded Prompt" (got "${scenarioAggrBadge ? scenarioAggrBadge.textContent.trim() : 'null'}")`
+    );
+    assert(
+        scenarioToneAggressiveOpt !== null &&
+        scenarioToneAggressiveOpt.textContent.includes('Assertive & risk-focused'),
+        'Phase 3: Scenario tone selector <option value="aggressive"> remains preserved'
+    );
+
+    // Phase 2 UI: Blueprint Depth & Target LLM Format inside #advanced-options-disclosure
+    const depthSelect = advDisclosure.querySelector('#opt-prompt-depth');
+    const targetModelSelect = advDisclosure.querySelector('#opt-target-model');
+    const depthValues = depthSelect ? Array.from(depthSelect.options).map(o => o.value) : [];
+    const targetModelValues = targetModelSelect ? Array.from(targetModelSelect.options).map(o => o.value) : [];
+    assert(
+        depthSelect !== null &&
+        depthValues.includes('full') &&
+        depthValues.includes('compact'),
+        `Phase 2 UI: #opt-prompt-depth exists inside #advanced-options-disclosure with full & compact options (got ${JSON.stringify(depthValues)})`
+    );
+    assert(
+        targetModelSelect !== null &&
+        targetModelValues.includes('standard_markdown') &&
+        targetModelValues.includes('claude_xml') &&
+        targetModelValues.includes('reasoning_minimal'),
+        `Phase 2 UI: #opt-target-model exists inside #advanced-options-disclosure with standard_markdown, claude_xml, reasoning_minimal (got ${JSON.stringify(targetModelValues)})`
+    );
+
+    // Verify depth & target model are sent in /api/compress payload when signed in
+    win.State.token = 'test-token';
+    win.State.username = 'tester';
+    win.updateUserBar();
+    depthSelect.value = 'compact';
+    targetModelSelect.value = 'claude_xml';
+    promptInput.value = 'Design a multi-tenant SQLite WAL ingestion queue with zero dropped writes.';
+    win.validatePromptLength();
+    lastCompressPayload = null;
+    await win.compress(true);
+    assert(
+        lastCompressPayload !== null &&
+        lastCompressPayload.npae_prompt_depth === 'compact' &&
+        lastCompressPayload.npae_target_model_family === 'claude_xml',
+        `Phase 2 UI: /api/compress payload carries npae_prompt_depth ("${lastCompressPayload?.npae_prompt_depth}") and npae_target_model_family ("${lastCompressPayload?.npae_target_model_family}")`
+    );
+
+    // Phase 4 UI: Recent Multi-Turn Ledger Resume Control
+    const recentLedgersBar = doc.getElementById('recent-ledgers-bar');
+    const recentLedgersSelect = doc.getElementById('recent-ledgers-select');
+    const btnNewChain = doc.getElementById('btn-new-chain');
+    assert(
+        recentLedgersBar !== null &&
+        recentLedgersSelect !== null &&
+        btnNewChain !== null &&
+        btnNewChain.getAttribute('data-action') === 'resetContinuationChain' &&
+        recentLedgersSelect.getAttribute('data-change') === 'resumeSavedLedger',
+        'Phase 4 UI: #recent-ledgers-bar, #recent-ledgers-select, and #btn-new-chain exist with delegated data attributes'
+    );
+
+    // Guest gating: logout must hide #recent-ledgers-bar
+    win.logout();
+    assert(
+        recentLedgersBar.style.display === 'none',
+        'Phase 4 UI: #recent-ledgers-bar remains hidden for guests'
+    );
+
+    // Authenticated ledger load + resume + reset
+    win.State.token = 'test-token';
+    win.State.username = 'tester';
+    win.updateUserBar();
+    mockRecentLedgers = [
+        {
+            ledger_id: 'ledger-abc-123',
+            parent_raw_prompt: 'Architect a distributed lock manager using Raft consensus',
+            objective: 'Raft lock manager',
+            turn_count: 3
+        }
+    ];
+    await win.loadRecentLedgers();
+    assert(
+        recentLedgersBar.style.display !== 'none' &&
+        recentLedgersSelect.options.length === 2 &&
+        recentLedgersSelect.options[1].value === 'ledger-abc-123' &&
+        recentLedgersSelect.options[1].textContent.includes('Turn 3'),
+        `Phase 4 UI: loadRecentLedgers() populates #recent-ledgers-select and reveals #recent-ledgers-bar (options=${recentLedgersSelect.options.length})`
+    );
+
+    recentLedgersSelect.value = 'ledger-abc-123';
+    recentLedgersSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+    assert(
+        win.State.parentId === 'ledger-abc-123' &&
+        win.State.parentRawPrompt === 'Architect a distributed lock manager using Raft consensus' &&
+        win.State.continuationTurn === 3 &&
+        doc.getElementById('parent-lock-bar').style.display !== 'none' &&
+        doc.getElementById('parent-lock-badge').textContent.includes('Turn 3'),
+        'Phase 4 UI: resumeSavedLedger() via delegated change restores State.parentId, State.parentRawPrompt, State.continuationTurn, and #parent-lock-bar'
+    );
+
+    btnNewChain.click();
+    assert(
+        win.State.parentId === null &&
+        win.State.continuationTurn === 0 &&
+        recentLedgersSelect.value === '',
+        'Phase 4 UI: #btn-new-chain delegated click resets continuation chain and selector'
+    );
+
+    // CSP strictness: Zero inline on*= attributes in static/index.html or injected markup
+    const inlineOnAttrMatches = html.match(/\son(?:click|change|input|submit|focus|blur|keydown|keyup|mouseover|load|error)\s*=/gi) || [];
+    assert(
+        inlineOnAttrMatches.length === 0,
+        `CSP: Zero inline on*= attributes present in static/index.html (found ${inlineOnAttrMatches.length})`
+    );
 
     // Final Summary
     console.log('\n======================================================');

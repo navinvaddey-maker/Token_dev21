@@ -239,9 +239,10 @@ impl Repository {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Atomically deletes a user within `tenant_id` while refusing to remove the last remaining
-    /// admin in that tenant, using a single guarded `DELETE` write statement so SQLite's write lock
-    /// serializes concurrent admin deletions without TOCTOU races.
+    /// Atomically deletes a user within `tenant_id` (along with their persisted `prompt_ledgers`
+    /// rows inside the same transaction) while refusing to remove the last remaining admin in that
+    /// tenant. Executing the guarded `DELETE` as the first statement in the transaction acquires
+    /// SQLite's write lock up-front, eliminating TOCTOU races under concurrent admin deletions.
     ///
     /// # Errors
     /// Returns [`sqlx::Error`] on any SQL execution failure.
@@ -253,8 +254,10 @@ impl Repository {
         tenant_id: &str,
         id: &str,
     ) -> Result<DeleteUserOutcome, sqlx::Error> {
-        // ARCH: §7 sqlx Rules — single atomic guarded DELETE acquires SQLite write lock up-front,
-        // eliminating DEFERRED transaction TOCTOU races when two admins are deleted concurrently.
+        // ARCH: §7 sqlx Rules — guarded DELETE runs as the first write statement inside `tx`,
+        // acquiring SQLite's write lock up-front while keeping `prompt_ledgers` cleanup atomic.
+        let mut tx = pool.begin().await?;
+
         let rows = sqlx::query(
             "DELETE FROM users
              WHERE id = $1
@@ -266,10 +269,24 @@ impl Repository {
         )
         .bind(id)
         .bind(tenant_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
         if rows.rows_affected() > 0 {
+            // FIX: Medium #6 — purge deleted user's persisted continuation ledgers in the same tx.
+            if let Err(err) =
+                sqlx::query("DELETE FROM prompt_ledgers WHERE tenant_id = $1 AND user_id = $2")
+                    .bind(tenant_id)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+            {
+                let msg = err.to_string();
+                if !msg.contains("no such table") {
+                    return Err(err);
+                }
+            }
+            tx.commit().await?;
             return Ok(DeleteUserOutcome::Deleted);
         }
 
@@ -277,8 +294,9 @@ impl Repository {
             sqlx::query_as("SELECT role FROM users WHERE id = $1 AND tenant_id = $2")
                 .bind(id)
                 .bind(tenant_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+        tx.commit().await?;
 
         match existing_role {
             Some((role,)) if role.eq_ignore_ascii_case("admin") => {

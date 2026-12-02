@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use super::continuation::{
-    build_legacy_continuation_meta, lookup_scoped_continuation_ledger,
-    reconcile_legacy_continuation_turn, store_scoped_continuation_ledger,
+    build_legacy_continuation_meta, lookup_scoped_continuation_ledger_async,
+    reconcile_legacy_continuation_turn, store_scoped_continuation_ledger_async,
 };
 use crate::{
     classifier::ScenarioClassifier,
@@ -31,6 +31,19 @@ pub(crate) const ENGINE_VERSION: &str = "2.0.0";
 
 /// Maximum number of per-`(tenant_id, user_id)` session entries retained in memory.
 const MAX_USER_SESSIONS: usize = 10_000;
+
+/// Returns `true` when `mode` selects Aggressive / Deep Blueprint routing (`"aggressive"`,
+/// `"deep_blueprint"`, or `"blueprint"`, case-insensitive and whitespace-trimmed).
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub fn is_aggressive_mode_name(mode: &str) -> bool {
+    let trimmed = mode.trim();
+    trimmed.eq_ignore_ascii_case("aggressive")
+        || trimmed.eq_ignore_ascii_case("deep_blueprint")
+        || trimmed.eq_ignore_ascii_case("blueprint")
+}
 
 /// Executes prompt compression defaulting to `'default'` tenant.
 ///
@@ -75,7 +88,8 @@ pub async fn compress_demo(
         confidence_threshold: req.npae_confidence_threshold,
         skip_stage: None,
         render_style: req.npae_render_style,
-        target_model_family: None,
+        target_model_family: req.npae_target_model_family,
+        prompt_depth: req.npae_prompt_depth,
     };
 
     let orchestrator_response = if req.repair_context.is_some() {
@@ -209,7 +223,8 @@ pub async fn run_aggressive_scoped(
     resolved_slots: BTreeMap<String, String>,
     repair_context: Option<RepairContext>,
 ) -> Result<StructuredPromptResponse, AppError> {
-    let found_parent = lookup_scoped_continuation_ledger(state, tenant_id, user_id_str, parent_id);
+    let found_parent =
+        lookup_scoped_continuation_ledger_async(state, tenant_id, user_id_str, parent_id).await;
     let prev_parent_raw = found_parent.as_ref().map(|(_, raw)| raw.clone());
     let mut ledger_opt = found_parent.as_ref().map(|(l, _)| l.clone());
 
@@ -260,13 +275,14 @@ pub async fn run_aggressive_scoped(
             }
             _ => prompt.to_string(),
         };
-        store_scoped_continuation_ledger(
+        store_scoped_continuation_ledger_async(
             state,
             tenant_id,
             user_id_str,
             updated_ledger,
             parent_raw_to_store,
-        );
+        )
+        .await;
     }
 
     Ok(resp)
@@ -343,7 +359,7 @@ async fn record_implicit_feedback_signals_scoped(
 
 /// Reconciles and persists a continuation ledger when an auto-mode (`req.mode` non-aggressive)
 /// request routes into `OrchestratorResponse::Aggressive`.
-fn reconcile_auto_aggressive_ledger(
+async fn reconcile_auto_aggressive_ledger(
     state: &AppState,
     tenant_id: &str,
     user_id_str: &str,
@@ -423,7 +439,8 @@ fn reconcile_auto_aggressive_ledger(
             meta.delta_summary,
             meta.delta_prompt,
         );
-        store_scoped_continuation_ledger(state, tenant_id, user_id_str, ledger, parent_raw);
+        store_scoped_continuation_ledger_async(state, tenant_id, user_id_str, ledger, parent_raw)
+            .await;
         resp.continuation = Some(meta);
     }
 }
@@ -531,15 +548,13 @@ pub async fn compress_new_scoped(
         confidence_threshold: req.npae_confidence_threshold,
         skip_stage: None,
         render_style: req.npae_render_style,
-        target_model_family: None,
+        target_model_family: req.npae_target_model_family,
+        prompt_depth: req.npae_prompt_depth,
     };
 
     // FIX: High #2 — repair continuations must always route through `run_aggressive_scoped`
     // regardless of whether the UI selected `balanced`/`gentle` or `aggressive`.
-    let is_explicit_aggressive = req
-        .mode
-        .as_deref()
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("aggressive"))
+    let is_explicit_aggressive = req.mode.as_deref().is_some_and(is_aggressive_mode_name)
         || req.npae_render_style == Some(RenderStyle::CachedMultiTurn)
         || req.repair_context.is_some();
 
@@ -569,7 +584,8 @@ pub async fn compress_new_scoped(
                 tenant_id,
                 &req,
                 scenario.as_ref(),
-            );
+            )
+            .await;
         let orch = state
             .pipeline
             .process(
@@ -598,7 +614,14 @@ pub async fn compress_new_scoped(
     let (compression_response, legacy_cont_meta_opt) = match orchestrator_response {
         crate::types::OrchestratorResponse::Legacy(resp) => {
             let cont_meta = if let Some((ledger, parent_raw, meta)) = legacy_state_to_save {
-                store_scoped_continuation_ledger(state, tenant_id, user_id_str, ledger, parent_raw);
+                store_scoped_continuation_ledger_async(
+                    state,
+                    tenant_id,
+                    user_id_str,
+                    ledger,
+                    parent_raw,
+                )
+                .await;
                 Some(meta)
             } else {
                 None
@@ -613,7 +636,8 @@ pub async fn compress_new_scoped(
                 &req,
                 &mut resp,
                 legacy_state_to_save,
-            );
+            )
+            .await;
 
             let start = std::time::Instant::now();
             let rows_affected = Repository::insert_token_history_record_scoped(

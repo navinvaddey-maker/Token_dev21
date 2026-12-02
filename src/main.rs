@@ -184,19 +184,34 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // Spawn Ory Pattern Memory background persistence task
+    // Spawn Ory Pattern Memory & expired PromptStateLedger TTL pruning background task
     let ory_persistence_engine = ory_engine.clone();
     let ory_persistence_pool = pool.clone();
     tokio::task::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             interval.tick().await;
-            let mut engine = ory_persistence_engine.lock().await;
-            if engine.is_dirty() {
-                if let Err(e) = engine.save_to_db(&ory_persistence_pool).await {
-                    tracing::error!("Failed to persist Ory memory: {:?}", e);
-                } else {
-                    tracing::info!("Ory Pattern Memory persisted to SQLite");
+            {
+                let mut engine = ory_persistence_engine.lock().await;
+                if engine.is_dirty() {
+                    if let Err(e) = engine.save_to_db(&ory_persistence_pool).await {
+                        tracing::error!("Failed to persist Ory memory: {:?}", e);
+                    } else {
+                        tracing::info!("Ory Pattern Memory persisted to SQLite");
+                    }
+                }
+            }
+            match token_compress_engine::data::ledgers::prune_expired_prompt_ledgers(
+                &ory_persistence_pool,
+            )
+            .await
+            {
+                Ok(pruned) if pruned > 0 => {
+                    tracing::info!(pruned_count = pruned, "Pruned expired prompt_ledgers rows");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to prune expired prompt_ledgers");
                 }
             }
         }

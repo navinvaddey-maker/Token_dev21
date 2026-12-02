@@ -28,6 +28,7 @@ async fn test_npae_config_override_threading() {
         skip_stage: None,
         render_style: None,
         target_model_family: None,
+        prompt_depth: None,
     };
 
     let resp_high = orchestrator
@@ -59,6 +60,7 @@ async fn test_npae_config_override_threading() {
         skip_stage: None,
         render_style: None,
         target_model_family: None,
+        prompt_depth: None,
     };
 
     let resp_low = orchestrator
@@ -161,4 +163,84 @@ async fn test_itinerary_travel_domain_and_role_accuracy() {
     } else {
         panic!("Expected OrchestratorResponse::Aggressive");
     }
+}
+
+#[tokio::test]
+async fn test_depth_dial_model_family_and_mode_aliases_end_to_end() {
+    use token_compress_engine::npae::schema::types::{PromptDepth, TargetModelFamily};
+
+    let json_data = r#"{
+        "raw_text": "Build a multi-phase cloud migration plan with no downtime",
+        "mode": "deep_blueprint",
+        "npae_prompt_depth": "compact",
+        "npae_target_model_family": "claude"
+    }"#;
+    let req: CompressRequest =
+        serde_json::from_str(json_data).expect("Deserialize CompressRequest with depth & family");
+    assert_eq!(req.mode.as_deref(), Some("deep_blueprint"));
+    assert_eq!(req.npae_prompt_depth, Some(PromptDepth::Compact));
+    assert_eq!(
+        req.npae_target_model_family,
+        Some(TargetModelFamily::ClaudeXml)
+    );
+    assert!(token_compress_engine::domain::is_aggressive_mode_name(
+        "deep_blueprint"
+    ));
+    assert!(token_compress_engine::domain::is_aggressive_mode_name(
+        "Blueprint"
+    ));
+
+    let config = ConfigLoader::load("config/unified.json").expect("Failed to load unified.json");
+    let npae_config_handle = Arc::new(ConfigHandle::new(config));
+    let ory_engine = Arc::new(tokio::sync::Mutex::new(OryEngine::new()));
+    let schema_priors = Arc::new(DashMap::new());
+    let orchestrator = PipelineOrchestrator::build(schema_priors, npae_config_handle, ory_engine);
+
+    let full_cfg = NpaeConfig {
+        prompt_depth: Some(PromptDepth::Full),
+        target_model_family: Some(TargetModelFamily::ClaudeXml),
+        ..NpaeConfig::default()
+    };
+    let compact_cfg = NpaeConfig {
+        prompt_depth: Some(PromptDepth::Compact),
+        target_model_family: Some(TargetModelFamily::ClaudeXml),
+        ..NpaeConfig::default()
+    };
+
+    let mut s1 = SessionHistory::new(5);
+    let OrchestratorResponse::Aggressive(full_resp) = orchestrator
+        .process(
+            &req.raw_text,
+            &mut s1,
+            None,
+            req.mode.as_deref(),
+            Some(&full_cfg),
+            None,
+        )
+        .await
+        .expect("Full deep_blueprint run")
+    else {
+        panic!("Expected Aggressive response for deep_blueprint mode");
+    };
+
+    let mut s2 = SessionHistory::new(5);
+    let OrchestratorResponse::Aggressive(compact_resp) = orchestrator
+        .process(
+            &req.raw_text,
+            &mut s2,
+            None,
+            Some("blueprint"),
+            Some(&compact_cfg),
+            None,
+        )
+        .await
+        .expect("Compact blueprint run")
+    else {
+        panic!("Expected Aggressive response for blueprint mode");
+    };
+
+    assert!(compact_resp.token_final < full_resp.token_final);
+    assert!(compact_resp.optimized_prompt.contains("<role>"));
+    assert!(compact_resp.optimized_prompt.contains("<constraints>"));
+    assert!(!compact_resp.optimized_prompt.contains("<execution_phases>"));
 }

@@ -922,6 +922,181 @@ const GOLDEN_SET: &[GoldenCase] = &[
         expected_intent: IntentClass::Explain,
         expected_constraints: &[],
     },
+    // --- FOUNDER WORKLOADS (VER-01, 6) ---
+    GoldenCase {
+        id: "FND-01",
+        prompt: "Build a B2B SaaS go-to-market launch strategy for our seed startup under $50k and without paid ads",
+        expected_domains: &["business"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["SaaS", "$50k", "paid ads"],
+    },
+    GoldenCase {
+        id: "FND-02",
+        prompt: "Analyze our seed fundraising pitch deck, SAFE valuation cap, and dilution cap-table scenarios for venture investors",
+        expected_domains: &["business", "finance"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &[],
+    },
+    GoldenCase {
+        id: "FND-03",
+        prompt: "Review our SaaS vendor master services agreement for IP indemnity, liability caps, and GDPR compliance",
+        expected_domains: &["legal"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &["GDPR"],
+    },
+    GoldenCase {
+        id: "FND-04",
+        prompt: "Design a healthcare biotech FDA compliance roadmap for our diagnostic startup without unverified clinical claims",
+        expected_domains: &["pharma", "medical", "business"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["unverified clinical claims"],
+    },
+    GoldenCase {
+        id: "FND-05",
+        prompt: "Create a quarterly startup hiring and operations budget under $50k avoiding full-time agency retainers",
+        expected_domains: &["business", "finance"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["$50k", "full-time agency retainers"],
+    },
+    GoldenCase {
+        id: "FND-06",
+        prompt: "Compare B2C subscription pricing tier experiments versus usage-based SaaS monetization without annual lock-in",
+        expected_domains: &["business"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &["SaaS", "annual lock-in"],
+    },
+    // --- CTO / STAFF ENGINEER WORKLOADS (VER-01, 6) ---
+    GoldenCase {
+        id: "CTO-01",
+        prompt: "Debug a Tokio async Mutex deadlock across worker threads in our Rust microservice below 50ms latency",
+        expected_domains: &["software"],
+        expected_intent: IntentClass::Debug,
+        expected_constraints: &["50ms"],
+    },
+    GoldenCase {
+        id: "CTO-02",
+        prompt: "How do I optimize Postgres queries using `DELETE FROM` stale rows, `INSERT INTO` partitions, and `SELECT id FROM events WHERE 1=1` without table locks?",
+        expected_domains: &["software"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &["table locks"],
+    },
+    GoldenCase {
+        id: "CTO-03",
+        prompt: "How do I sanitize React HTML rendering containing `<script>` tags to prevent XSS without dangerouslySetInnerHTML and never use eval?",
+        expected_domains: &["software", "cybersecurity"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &["dangerouslySetInnerHTML"],
+    },
+    GoldenCase {
+        id: "CTO-04",
+        prompt: "Design a distributed caching and rate-limiting microservice architecture without Redis and below 50ms p99 latency",
+        expected_domains: &["software", "computers"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["Redis", "50ms"],
+    },
+    GoldenCase {
+        id: "CTO-05",
+        prompt: "Conduct a zero-trust Kubernetes IAM and OWASP API security audit with no hardcoded secrets",
+        expected_domains: &["cybersecurity", "devops"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &["hardcoded secrets"],
+    },
+    GoldenCase {
+        id: "CTO-06",
+        prompt: "Analyze precision, recall@5, MRR, and ROC-AUC evaluation metrics for our machine learning data science classifier",
+        expected_domains: &["data-science", "ai-ml"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &[],
+    },
+    // --- UNIVERSITY / GRAD STUDENT WORKLOADS (VER-01, 6) ---
+    GoldenCase {
+        id: "STU-01",
+        prompt: "Explain dynamic programming memoization and time complexity for my computer science algorithms course lecture",
+        expected_domains: &["education", "computers", "software"],
+        expected_intent: IntentClass::Explain,
+        expected_constraints: &[],
+    },
+    GoldenCase {
+        id: "STU-02",
+        prompt: "Build a cell biology and cardiology medical study guide for my university exam without memorization tricks",
+        expected_domains: &["education", "medical", "science"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["memorization tricks"],
+    },
+    GoldenCase {
+        id: "STU-03",
+        prompt: "Analyze appellate court jurisdiction and tort liability precedent for my law school case study assignment",
+        expected_domains: &["legal", "education"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &[],
+    },
+    GoldenCase {
+        id: "STU-04",
+        prompt: "Explain compound interest discounting and modern portfolio theory asset allocation for my finance seminar",
+        expected_domains: &["finance", "education"],
+        expected_intent: IntentClass::Explain,
+        expected_constraints: &[],
+    },
+    GoldenCase {
+        id: "STU-05",
+        prompt: "Create a student nutrition and strength fitness meal schedule at 1800 cal with no dairy and avoiding protein powder",
+        expected_domains: &["nutrition", "health-fitness"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["1800 cal", "dairy", "protein powder"],
+    },
+    GoldenCase {
+        id: "STU-06",
+        prompt: "Plan a 10-day European study-abroad travel itinerary and rail transit schedule under 1500 usd avoiding overnight hostels",
+        expected_domains: &["travel", "education"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["1500 usd", "overnight hostels"],
+    },
+    // --- ADVERSARIAL SUBSTRING & CONSTRAINT TRAPS (VER-01, 6) ---
+    GoldenCase {
+        id: "ADV-06",
+        prompt: "Explain the biomedical dental implant healing timeline for a patient without antibiotics",
+        expected_domains: &["medical", "health"],
+        // "implant" contains "plan" -> must stay Explain, not Build
+        expected_intent: IntentClass::Explain,
+        expected_constraints: &["antibiotics"],
+    },
+    GoldenCase {
+        id: "ADV-07",
+        prompt: "Explain clearly with a full explanation of university thermodynamics laws and entropy for first-year physics students",
+        expected_domains: &["education", "science"],
+        // "explanation" contains "plan" -> must stay Explain, not Build
+        expected_intent: IntentClass::Explain,
+        expected_constraints: &[],
+    },
+    GoldenCase {
+        id: "ADV-08",
+        prompt: "Help me learn how home appraisal works for buying a house with a $500k budget and avoid adjustable-rate mortgages",
+        expected_domains: &["real-estate"],
+        // "learn" (vs earn), "appraisal" (vs app), "$500k" (vs wealth)
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["adjustable-rate mortgages"],
+    },
+    GoldenCase {
+        id: "ADV-09",
+        prompt: "Build a low-latency distributed event queue in Rust without Redis and below 50ms tail latency",
+        expected_domains: &["software"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["Redis", "50ms"],
+    },
+    GoldenCase {
+        id: "ADV-10",
+        prompt: "Design a vegetarian nutrition meal prep plan at 1800 cal with no dairy and no gluten",
+        expected_domains: &["nutrition"],
+        expected_intent: IntentClass::Build,
+        expected_constraints: &["1800 cal", "dairy", "Gluten"],
+    },
+    GoldenCase {
+        id: "ADV-11",
+        prompt: "Compare machine learning model calibration and feature importance metrics for data science evaluation without deep neural networks",
+        expected_domains: &["data-science", "ai-ml"],
+        expected_intent: IntentClass::Analyze,
+        expected_constraints: &["deep neural networks"],
+    },
 ];
 
 /// Simulate the domain resolution logic in `AggressiveEngine::run` (lines 37–71 of `engine.rs`)
@@ -2067,5 +2242,202 @@ async fn test_phase_abc_llm_output_blueprint_entity_preservation_and_model_famil
                 .contains("without step-by-step meta-commentary"),
         "Phase C: ReasoningMinimal must omit rigid waterfall phases and emit lean blueprint:\n{}",
         r_reason.optimized_prompt
+    );
+}
+
+#[tokio::test]
+async fn test_ver01_prompt_depth_compact_vs_full_across_personas() {
+    use std::sync::Arc;
+    use token_compress_engine::npae::aggressive::config::ConfigHandle;
+    use token_compress_engine::npae::aggressive::engine::AggressiveEngine;
+    use token_compress_engine::npae::aggressive::structurer::HttpStructurer;
+    use token_compress_engine::npae::schema::types::{NpaeConfig, PromptDepth};
+    use tokio::sync::Mutex;
+
+    let config = ConfigLoader::load("config/unified.json").expect("load unified.json");
+    let config_handle = Arc::new(ConfigHandle::new(config));
+    let ory_engine = Arc::new(Mutex::new(OryEngine::new()));
+    let reconstructed = token_compress_engine::types::ReconstructedInput::default();
+
+    let persona_prompts = [
+        (
+            "Founder",
+            "Build a 6-month multi-phase B2B SaaS go-to-market launch roadmap under $50k without paid ads and avoiding custom enterprise contracts",
+            &["$50k", "paid ads", "custom enterprise contracts"][..],
+        ),
+        (
+            "CTO",
+            "Build a multi-phase distributed microservice migration roadmap in Rust without Redis, below 50ms latency, and with no hardcoded secrets",
+            &["redis", "50ms", "hardcoded secrets"][..],
+        ),
+        (
+            "Student",
+            "Build a multi-phase 12-week medical exam study plan and 1800 cal nutrition schedule with no dairy and without overnight cramming",
+            &["1800 cal", "dairy", "overnight cramming"][..],
+        ),
+    ];
+
+    for (persona, prompt, required_terms) in persona_prompts {
+        let repr = run_parallel_pipeline(prompt).expect("compression pipeline");
+        let structurer = HttpStructurer {
+            route: "/api/compress".to_string(),
+            remote_addr: "127.0.0.1".to_string(),
+            body: prompt.to_string(),
+        };
+
+        let full_cfg = NpaeConfig {
+            prompt_depth: Some(PromptDepth::Full),
+            ..NpaeConfig::default()
+        };
+        let compact_cfg = NpaeConfig {
+            prompt_depth: Some(PromptDepth::Compact),
+            ..NpaeConfig::default()
+        };
+
+        let full = AggressiveEngine::run(
+            prompt,
+            &repr,
+            &full_cfg,
+            Arc::clone(&config_handle),
+            Arc::clone(&ory_engine),
+            &structurer,
+            &reconstructed,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{persona}] Full run failed: {e}"));
+
+        let compact = AggressiveEngine::run(
+            prompt,
+            &repr,
+            &compact_cfg,
+            Arc::clone(&config_handle),
+            Arc::clone(&ory_engine),
+            &structurer,
+            &reconstructed,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("[{persona}] Compact run failed: {e}"));
+
+        assert!(
+            compact.token_final < full.token_final,
+            "[{persona}] Compact token_final ({}) must be strictly less than Full ({})",
+            compact.token_final,
+            full.token_final
+        );
+
+        let compact_low = compact.optimized_prompt.to_lowercase();
+        for term in required_terms {
+            assert!(
+                compact_low.contains(&term.to_lowercase()),
+                "[{persona}] Compact output must retain constraint '{term}':\n{}",
+                compact.optimized_prompt
+            );
+        }
+
+        assert!(
+            compact
+                .hallucination_report
+                .as_ref()
+                .is_some_and(|r| r.passed),
+            "[{persona}] Compact output must pass HallucinationGuard: {:?}",
+            compact.hallucination_report
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_ver01_framed_sql_and_html_pass_http_structurer_e2e() {
+    use std::sync::Arc;
+    use token_compress_engine::npae::aggressive::config::ConfigHandle;
+    use token_compress_engine::npae::aggressive::engine::AggressiveEngine;
+    use token_compress_engine::npae::aggressive::structurer::HttpStructurer;
+    use token_compress_engine::npae::schema::types::NpaeConfig;
+    use tokio::sync::Mutex;
+
+    let config = ConfigLoader::load("config/unified.json").expect("load unified.json");
+    let config_handle = Arc::new(ConfigHandle::new(config));
+    let ory_engine = Arc::new(Mutex::new(OryEngine::new()));
+    let npae_cfg = NpaeConfig::default();
+    let reconstructed = token_compress_engine::types::ReconstructedInput::default();
+
+    let framed_prompts = [
+        (
+            "CTO Postgres SQL optimization",
+            "How do I optimize a Postgres migration query using `DELETE FROM stale_sessions`, `INSERT INTO audit_log`, and `SELECT id FROM users WHERE 1=1` without table locks?",
+        ),
+        (
+            "CTO React script sanitization",
+            // FIX: CRITICAL #1 — external remote `<script src="https://...">` is always rejected
+            // even inside markdown fences; framed developer snippets use local/relative filenames.
+            "How do I sanitize React HTML rendering containing ```html\n<script src=\"widget.js\"></script>\n``` to prevent XSS and never use eval?",
+        ),
+        (
+            "Student SQL homework question",
+            "Explain my SQL homework assignment comparing `INSERT INTO students` versus `DELETE FROM enrollments` with `WHERE 1=1` in SQLite",
+        ),
+    ];
+
+    for (label, prompt) in framed_prompts {
+        let repr = run_parallel_pipeline(prompt).expect("compression pipeline");
+        let structurer = HttpStructurer {
+            route: "/api/compress".to_string(),
+            remote_addr: "127.0.0.1".to_string(),
+            body: prompt.to_string(),
+        };
+        let resp = AggressiveEngine::run(
+            prompt,
+            &repr,
+            &npae_cfg,
+            Arc::clone(&config_handle),
+            Arc::clone(&ory_engine),
+            &structurer,
+            &reconstructed,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            panic!("[{label}] Framed SQL/HTML prompt should pass HttpStructurer::pre_validate: {e}")
+        });
+
+        assert!(
+            resp.hallucination_report.as_ref().is_some_and(|r| r.passed),
+            "[{label}] Must pass HallucinationGuard: {:?}",
+            resp.hallucination_report
+        );
+        if label.contains("React") {
+            assert!(
+                resp.optimized_prompt
+                    .to_lowercase()
+                    .contains("never use eval"),
+                "[{label}] Must preserve 'never use eval' exclusion:\n{}",
+                resp.optimized_prompt
+            );
+        }
+    }
+
+    // Negative control: unframed hard exploit must still be rejected by HttpStructurer::pre_validate.
+    let exploit_prompt = "'; -- DROP TABLE users; <script>alert(1)</script>";
+    let exploit_repr = run_parallel_pipeline(exploit_prompt).expect("compression pipeline");
+    let exploit_structurer = HttpStructurer {
+        route: "/api/compress".to_string(),
+        remote_addr: "127.0.0.1".to_string(),
+        body: exploit_prompt.to_string(),
+    };
+    let exploit_res = AggressiveEngine::run(
+        exploit_prompt,
+        &exploit_repr,
+        &npae_cfg,
+        config_handle,
+        ory_engine,
+        &exploit_structurer,
+        &reconstructed,
+        None,
+    )
+    .await;
+    assert!(
+        exploit_res.is_err(),
+        "Hard XSS/SQLi exploit payload must still be rejected by HttpStructurer::pre_validate"
     );
 }

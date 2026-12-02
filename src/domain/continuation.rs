@@ -6,6 +6,11 @@
 use uuid::Uuid;
 
 use crate::{
+    data::ledgers::{
+        fetch_prompt_ledger_scoped, list_recent_prompt_ledgers_scoped, upsert_prompt_ledger_scoped,
+        PromptLedgerSummary, DEFAULT_LEDGER_TTL_SECS,
+    },
+    errors::AppError,
     npae::aggressive::constraints::extract_constraints,
     npae::aggressive::structurer::{render_delta_prompt, scrub_superseded_terms},
     npae::continuation::ledger::strip_directive_or_exclusion_prefix,
@@ -28,7 +33,14 @@ fn scoped_ledger_key(tenant_id: &str, user_id_str: &str, ledger_id: &str) -> Str
 }
 
 /// Looks up a tenant-and-user-scoped [`PromptStateLedger`] and its raw parent prompt.
-pub(crate) fn lookup_scoped_continuation_ledger(
+///
+/// Checks the bounded in-memory `DashMap` hot cache first, then falls back to SQLite
+/// read-through (`prompt_ledgers`), re-hydrating the hot cache on hit. SQLite errors or
+/// deserialization mismatches are logged via `tracing::warn!` and treated gracefully as `None`.
+///
+/// # Panics
+/// Never.
+pub(crate) async fn lookup_scoped_continuation_ledger_async(
     state: &AppState,
     tenant_id: &str,
     user_id_str: &str,
@@ -36,27 +48,144 @@ pub(crate) fn lookup_scoped_continuation_ledger(
 ) -> Option<(PromptStateLedger, String)> {
     let pid = parent_id.map(str::trim).filter(|s| !s.is_empty())?;
     let key = scoped_ledger_key(tenant_id, user_id_str, pid);
-    state
-        .prompt_ledgers
-        .get(&key)
-        .map(|entry| entry.value().clone())
+    let now_epoch = chrono::Utc::now().timestamp();
+    if let Some(entry) = state.prompt_ledgers.get(&key) {
+        let cached = entry.value().clone();
+        drop(entry);
+        // FIX: Medium #2 — evict expired hot-cache entries so TTL applies uniformly in memory & SQLite.
+        if cached.0.is_expired_at(now_epoch) {
+            state.prompt_ledgers.remove(&key);
+        } else {
+            return Some(cached);
+        }
+    }
+
+    match fetch_prompt_ledger_scoped(&state.pool, tenant_id, user_id_str, pid).await {
+        Ok(Some((ledger_json, parent_raw))) => {
+            match serde_json::from_str::<PromptStateLedger>(&ledger_json) {
+                Ok(ledger) => {
+                    if ledger.is_expired_at(now_epoch) {
+                        return None;
+                    }
+                    OryxSyncGuard::insert_into_bounded_dashmap(
+                        &state.prompt_ledgers,
+                        MAX_PROMPT_LEDGERS,
+                        key,
+                        (ledger.clone(), parent_raw.clone()),
+                    );
+                    Some((ledger, parent_raw))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        user_id = %user_id_str,
+                        ledger_id = %pid,
+                        error = %err,
+                        "Failed to deserialize persisted PromptStateLedger"
+                    );
+                    None
+                }
+            }
+        }
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(
+                tenant_id = %tenant_id,
+                user_id = %user_id_str,
+                ledger_id = %pid,
+                error = %err,
+                "Failed to read-through PromptStateLedger from SQLite"
+            );
+            None
+        }
+    }
 }
 
-/// Persists a tenant-and-user-scoped [`PromptStateLedger`] with bounded eviction.
-pub(crate) fn store_scoped_continuation_ledger(
+/// Persists a tenant-and-user-scoped [`PromptStateLedger`] write-through to the bounded hot cache
+/// and SQLite (`prompt_ledgers`) with [`DEFAULT_LEDGER_TTL_SECS`].
+///
+/// Serialization or SQLite write failures are logged via `tracing::warn!` so minimal test DBs
+/// or transient persistence glitches never break compression responses.
+///
+/// # Panics
+/// Never.
+pub(crate) async fn store_scoped_continuation_ledger_async(
     state: &AppState,
     tenant_id: &str,
     user_id_str: &str,
-    ledger: PromptStateLedger,
+    mut ledger: PromptStateLedger,
     parent_raw: String,
 ) {
+    // FIX: Medium #2 — stamp explicit UTC epoch expiry before caching and persisting to SQLite.
+    ledger.expires_at_epoch_secs = Some(chrono::Utc::now().timestamp() + DEFAULT_LEDGER_TTL_SECS);
     let key = scoped_ledger_key(tenant_id, user_id_str, &ledger.ledger_id);
+    let ledger_id = ledger.ledger_id.clone();
+    let turn_count = i64::from(ledger.turn_count.max(1));
+    let domain = ledger
+        .locked_axis
+        .as_ref()
+        .map_or_else(|| "general".to_string(), |axis| axis.domain.clone());
+    let objective = ledger.objective.clone();
+    let serialized = serde_json::to_string(&ledger);
+
     OryxSyncGuard::insert_into_bounded_dashmap(
         &state.prompt_ledgers,
         MAX_PROMPT_LEDGERS,
         key,
-        (ledger, parent_raw),
+        (ledger, parent_raw.clone()),
     );
+
+    match serialized {
+        Ok(ledger_json) => {
+            if let Err(err) = upsert_prompt_ledger_scoped(
+                &state.pool,
+                tenant_id,
+                user_id_str,
+                &ledger_id,
+                &ledger_json,
+                &parent_raw,
+                turn_count,
+                &domain,
+                &objective,
+                DEFAULT_LEDGER_TTL_SECS,
+            )
+            .await
+            {
+                tracing::warn!(
+                    tenant_id = %tenant_id,
+                    user_id = %user_id_str,
+                    ledger_id = %ledger_id,
+                    error = %err,
+                    "Failed to write-through PromptStateLedger to SQLite"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                tenant_id = %tenant_id,
+                user_id = %user_id_str,
+                ledger_id = %ledger_id,
+                error = %err,
+                "Failed to serialize PromptStateLedger for SQLite persistence"
+            );
+        }
+    }
+}
+
+/// Lists recent non-expired continuation ledgers scoped strictly to `(tenant_id, user_id_str)`.
+///
+/// # Errors
+/// Returns [`AppError::Database`] if the SQLite query fails.
+///
+/// # Panics
+/// Never.
+pub async fn list_recent_ledgers_scoped(
+    state: &AppState,
+    tenant_id: &str,
+    user_id_str: &str,
+    limit: i64,
+) -> Result<Vec<PromptLedgerSummary>, AppError> {
+    list_recent_prompt_ledgers_scoped(&state.pool, tenant_id, user_id_str, limit).await
 }
 
 /// Appends preserved active constraints, sanitized resolved slots, non-markdown output format,
@@ -288,15 +417,20 @@ fn apply_delta_turn_to_ledger(
 ///
 /// // ARCH: ARCHITECTURE.md §6.7 — preserves active constraints, resolved slots, output format,
 /// // active phase guidance, and non-constraint Path A follow-up instructions into `reconciled`.
-pub(crate) fn reconcile_legacy_continuation_turn(
+pub(crate) async fn reconcile_legacy_continuation_turn(
     state: &AppState,
     user_id_str: &str,
     tenant_id: &str,
     req: &crate::api::CompressRequest,
     scenario: Option<&crate::classifier::signal::ScenarioSignal>,
 ) -> (String, PromptStateLedger, String, ContinuationMeta) {
-    let found_parent =
-        lookup_scoped_continuation_ledger(state, tenant_id, user_id_str, req.parent_id.as_deref());
+    let found_parent = lookup_scoped_continuation_ledger_async(
+        state,
+        tenant_id,
+        user_id_str,
+        req.parent_id.as_deref(),
+    )
+    .await;
 
     if let Some((existing, parent_raw)) = found_parent {
         let delta = ParentMatcher::extract_delta(&parent_raw, &req.raw_text, true);

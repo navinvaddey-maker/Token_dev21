@@ -109,13 +109,15 @@ const State = {
     parentId: null,
     parentRawPrompt: '',
     turnNumber: 0,
+    continuationTurn: 0,
     activeConstraints: [],
     revokedConstraints: [],
     phases: [],
     activePhase: null,
     resolvedSlots: {},
     outputView: 'rehydrated',
-    pendingClarifySlot: null
+    pendingClarifySlot: null,
+    recentLedgers: []
 };
 
 /**
@@ -216,6 +218,7 @@ async function handleLogin(e) {
         localStorage.setItem('tce_role', State.role);
         State.businessType = data.business_type;
         showMainSection();
+        loadRecentLedgers().catch(err => console.warn('[Ledgers] Background refresh failed:', err));
         showToast('Welcome back, ' + data.username, 'success');
         const promptInput = document.getElementById('prompt-input');
         if (promptInput && promptInput.value.trim().split(/\s+/).filter(Boolean).length >= 8) {
@@ -269,6 +272,8 @@ function isAdminUser() {
  */
 function purgeSensitiveSessionCache() {
     State.recentRuns = [];
+    State.recentLedgers = [];
+    State.continuationTurn = 0;
     State.lastResult = null;
     State.lastStats = null;
     cachedHistoryRecords = [];
@@ -434,6 +439,10 @@ function syncGuestFeatureAccess() {
     });
 
     if (!isAuthed) {
+        const recentBar = document.getElementById('recent-ledgers-bar');
+        if (recentBar) recentBar.style.display = 'none';
+        const recentSel = document.getElementById('recent-ledgers-select');
+        if (recentSel) recentSel.value = '';
         const activeTab = document.querySelector('.tab-content.active');
         if (activeTab && activeTab.id !== 'tab-compress') {
             switchTab('compress');
@@ -1129,6 +1138,7 @@ function resetParentSession(silent = false) {
     State.parentId = null;
     State.parentRawPrompt = '';
     State.turnNumber = 0;
+    State.continuationTurn = 0;
     State.activeConstraints = [];
     State.revokedConstraints = [];
     State.phases = [];
@@ -1137,6 +1147,8 @@ function resetParentSession(silent = false) {
     State.outputView = 'rehydrated';
     State.pendingClarifySlot = null;
 
+    const recentSel = document.getElementById('recent-ledgers-select');
+    if (recentSel) recentSel.value = '';
     const lockBar = document.getElementById('parent-lock-bar');
     if (lockBar) lockBar.style.display = 'none';
     const ledgerStrip = document.getElementById('continuation-ledger-strip');
@@ -1227,6 +1239,121 @@ function updateContinuationModePill() {
             modePill.classList.add('mode-delta');
         }
     }
+}
+
+/**
+ * Synchronizes all continuation lock UI elements (parent lock bar, mode pill,
+ * constraint/phase strip, and prompt validation).
+ */
+function syncContinuationLockUi() {
+    updateContinuationModePill();
+    renderContinuationStrip();
+    validatePromptLength();
+}
+
+/**
+ * Resets the active multi-turn continuation chain and clears the recent ledger selector.
+ *
+ * # Arguments
+ * * `silent` - When true, suppresses the confirmation toast.
+ */
+function resetContinuationChain(silent = false) {
+    const recentSel = document.getElementById('recent-ledgers-select');
+    if (recentSel) recentSel.value = '';
+    resetParentSession(silent);
+}
+
+/**
+ * Loads recent multi-turn continuation ledgers for authenticated users from
+ * `GET /api/ledgers/recent` and populates `#recent-ledgers-select`.
+ * Remains hidden for unauthenticated guests.
+ */
+async function loadRecentLedgers() {
+    const bar = document.getElementById('recent-ledgers-bar');
+    const select = document.getElementById('recent-ledgers-select');
+    if (!State.token) {
+        if (bar) bar.style.display = 'none';
+        return;
+    }
+
+    try {
+        const headers = { 'Accept': 'application/json' };
+        const res = await fetch('/api/ledgers/recent', { credentials: 'same-origin', headers });
+        if (res.status === 401) {
+            if (typeof onAuthExpired === 'function') {
+                onAuthExpired();
+            }
+            return;
+        }
+        if (!res.ok) {
+            console.warn('[Ledgers] Failed to load recent ledgers:', res.status);
+            return;
+        }
+
+        const data = await res.json();
+        const ledgers = Array.isArray(data && data.ledgers) ? data.ledgers : [];
+        State.recentLedgers = ledgers;
+
+        if (select) {
+            select.innerHTML = '';
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = '-- Resume recent chain --';
+            select.appendChild(placeholder);
+
+            ledgers.forEach(item => {
+                if (!item || !item.ledger_id) return;
+                const opt = document.createElement('option');
+                opt.value = String(item.ledger_id);
+                const rawPreview = String(item.objective || item.parent_raw_prompt || item.ledger_id)
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                const preview = rawPreview.length > 56 ? rawPreview.slice(0, 53) + '...' : rawPreview;
+                const turnCount = Number(item.turn_count) || 1;
+                opt.textContent = `Turn ${turnCount} · ${preview}`;
+                select.appendChild(opt);
+            });
+
+            if (State.parentId && ledgers.some(l => String(l.ledger_id) === String(State.parentId))) {
+                select.value = String(State.parentId);
+            }
+        }
+
+        if (bar) {
+            bar.style.display = ledgers.length > 0 ? 'flex' : 'none';
+        }
+    } catch (err) {
+        console.warn('Failed to load recent ledgers:', err);
+    }
+}
+
+/**
+ * Resumes a saved multi-turn continuation chain selected from `#recent-ledgers-select`.
+ */
+function resumeSavedLedger() {
+    const select = document.getElementById('recent-ledgers-select');
+    if (!select) return;
+    const ledgerId = select.value;
+    if (!ledgerId) return;
+
+    const selected = (State.recentLedgers || []).find(l => String(l.ledger_id) === String(ledgerId));
+    if (!selected) return;
+
+    const turnCount = Number(selected.turn_count) || 1;
+    State.parentId = selected.ledger_id;
+    State.parentRawPrompt = selected.parent_raw_prompt || selected.objective || '';
+    State.turnNumber = turnCount;
+    State.continuationTurn = turnCount;
+    State.activeConstraints = Array.isArray(selected.active_constraints) ? selected.active_constraints : [];
+    State.revokedConstraints = [];
+    State.phases = Array.isArray(selected.phases) ? selected.phases : [];
+    State.activePhase = selected.active_phase ?? null;
+    State.resolvedSlots = (selected.resolved_slots && typeof selected.resolved_slots === 'object')
+        ? { ...selected.resolved_slots }
+        : {};
+
+    syncContinuationLockUi();
+    showToast(`Resumed multi-turn chain (Turn ${turnCount})`, 'success');
 }
 
 /**
@@ -1539,6 +1666,8 @@ async function compress(isSilent = false, opts = {}) {
 
     const ragEnabled = !isGuest && (document.getElementById('opt-rag-enabled')?.checked || false);
     const renderStyle = document.getElementById('opt-harness-enabled')?.checked ? 'harness' : 'crisp';
+    const promptDepth = document.getElementById('opt-prompt-depth')?.value || 'full';
+    const targetModelFamily = document.getElementById('opt-target-model')?.value || 'standard_markdown';
     const ragDocIds = (typeof RagWorkspace !== 'undefined' && ragEnabled) ? RagWorkspace.getSelectedDocIds() : [];
 
     // Prepare request payload (client-side rehydration in Guest Mode vs native stateful ledger when authed)
@@ -1550,7 +1679,9 @@ async function compress(isSilent = false, opts = {}) {
         domain: domain,
         rag_enabled: ragEnabled,
         rag_document_ids: ragDocIds.length > 0 ? ragDocIds : undefined,
-        npae_render_style: renderStyle
+        npae_render_style: renderStyle,
+        npae_prompt_depth: promptDepth,
+        npae_target_model_family: targetModelFamily
     };
 
     if (isGuest && State.parentId && typeof ClientContinuation !== 'undefined' && ClientContinuation.isTopicReset(raw)) {
@@ -1731,6 +1862,8 @@ async function compress(isSilent = false, opts = {}) {
         if (isGuest) {
             incrementGuestUses();
             updateUserBar();
+        } else {
+                loadRecentLedgers().catch(err => console.warn('[Ledgers] Background refresh failed:', err));
         }
         renderResult(result);
         if (!isSilent) {
@@ -3513,6 +3646,7 @@ function initStudioDeclarativeEvents() {
         selectMode: (arg) => selectMode(arg),
         clearInput: () => clearInput(),
         resetParentSession: () => resetParentSession(),
+        resetContinuationChain: () => resetContinuationChain(),
         revokeInheritedConstraint: (arg) => revokeInheritedConstraint(arg),
         selectActivePhase: (arg) => selectActivePhase(arg),
         setOutputView: (arg) => setOutputView(arg),
@@ -3562,6 +3696,7 @@ function initStudioDeclarativeEvents() {
         else if (act === 'updateModelPricing') updateModelPricing();
         else if (act === 'updateRoiScale') updateRoiScale();
         else if (act === 'syncOutcomePresetFromControls') syncOutcomePresetFromControls();
+        else if (act === 'resumeSavedLedger') resumeSavedLedger();
         else if (act === 'setDataSource') RagWorkspace.setDataSource(el.value);
         else if (act === 'handleScenarioModeChange') handleScenarioModeChange(el.value);
         else if (act === 'handleDomainChange') handleDomainChange(el.value);
@@ -3618,6 +3753,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             State.role = me.role;
             showMainSection();
             loadScenarioRegistry();
+                loadRecentLedgers().catch(err => console.warn('[Ledgers] Background refresh failed:', err));
             hydrated = true;
         }
     } catch (err) {
@@ -3894,7 +4030,7 @@ async function executeScenarioAggressiveCompress() {
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.textContent = 'Compress in Aggressive Mode for LLM';
+            btn.textContent = 'Build Deep Blueprint Prompt for LLM';
         }
     }
 }
@@ -3930,6 +4066,10 @@ if (typeof window !== 'undefined') {
     window.toggleDiffView = toggleDiffView;
     window.clearInput = clearInput;
     window.resetParentSession = resetParentSession;
+    window.resetContinuationChain = resetContinuationChain;
+    window.syncContinuationLockUi = syncContinuationLockUi;
+    window.loadRecentLedgers = loadRecentLedgers;
+    window.resumeSavedLedger = resumeSavedLedger;
     window.revokeInheritedConstraint = revokeInheritedConstraint;
     window.selectActivePhase = selectActivePhase;
     window.setOutputView = setOutputView;
@@ -3982,6 +4122,10 @@ if (typeof globalThis !== 'undefined') {
     globalThis.toggleDiffView = toggleDiffView;
     globalThis.clearInput = clearInput;
     globalThis.resetParentSession = resetParentSession;
+    globalThis.resetContinuationChain = resetContinuationChain;
+    globalThis.syncContinuationLockUi = syncContinuationLockUi;
+    globalThis.loadRecentLedgers = loadRecentLedgers;
+    globalThis.resumeSavedLedger = resumeSavedLedger;
     globalThis.revokeInheritedConstraint = revokeInheritedConstraint;
     globalThis.selectActivePhase = selectActivePhase;
     globalThis.setOutputView = setOutputView;

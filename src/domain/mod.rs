@@ -19,7 +19,11 @@ pub use auth::{
     create_jwt, create_jwt_for_user, jwt_secret, login_user, register_user, validate_security_env,
     verify_jwt, verify_jwt_claims, AuthContext, Claims,
 };
-pub use compress::{compress_demo, compress_new, compress_new_scoped, run_aggressive_scoped};
+pub use compress::{
+    compress_demo, compress_new, compress_new_scoped, is_aggressive_mode_name,
+    run_aggressive_scoped,
+};
+pub use continuation::list_recent_ledgers_scoped;
 pub use history::{
     get_dev_config, get_history_record, get_history_record_scoped, get_stats, get_stats_scoped,
     list_history, list_history_scoped, record_explicit_feedback, record_explicit_feedback_scoped,

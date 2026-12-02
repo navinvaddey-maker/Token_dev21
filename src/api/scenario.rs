@@ -103,8 +103,15 @@ fn resolve_scenario_data_source(
     }
 }
 
-const ALLOWED_SCENARIO_MODES: &[&str] =
-    &["gentle", "balanced", "aggressive", "concise", "detailed"];
+const ALLOWED_SCENARIO_MODES: &[&str] = &[
+    "gentle",
+    "balanced",
+    "aggressive",
+    "concise",
+    "detailed",
+    "deep_blueprint",
+    "blueprint",
+];
 
 /// Validates question bounds, `app_mode`, `mode`, and `geography` for `POST /api/scenario/ask`.
 fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppError> {
@@ -122,7 +129,7 @@ fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppErro
         let m_lower = m.trim().to_ascii_lowercase();
         if !ALLOWED_SCENARIO_MODES.contains(&m_lower.as_str()) {
             return Err(AppError::Validation(format!(
-                "Invalid mode '{m}'; expected one of: gentle, balanced, aggressive, concise, detailed"
+                "Invalid mode '{m}'; expected one of: gentle, balanced, aggressive, concise, detailed, deep_blueprint, blueprint"
             )));
         }
     }
@@ -158,7 +165,7 @@ pub(crate) async fn scenario_ask(
     let _permit = if req
         .mode
         .as_deref()
-        .is_some_and(|m| m.trim().eq_ignore_ascii_case("aggressive"))
+        .is_some_and(crate::domain::is_aggressive_mode_name)
     {
         Some(
             state

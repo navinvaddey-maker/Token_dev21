@@ -22,7 +22,8 @@ use crate::npae::grounding::verifier::{
 };
 use crate::npae::schema::types::{
     CompressionMeta, ConstraintView, ContinuationMeta, ExecutionPhase, NpaeConfig, PhaseView,
-    ProcessingMeta, RenderStyle, RepairContext, StructuredPrompt, StructuredPromptResponse,
+    ProcessingMeta, PromptDepth, RenderStyle, RepairContext, StructuredPrompt,
+    StructuredPromptResponse,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -283,6 +284,7 @@ impl AggressiveEngine {
 
         let render_style = cfg.render_style.unwrap_or_default();
         let target_model = cfg.target_model_family.unwrap_or_default();
+        let prompt_depth = cfg.prompt_depth.unwrap_or_default();
         // FIX: High #1 — honor standalone `repair_context` on Turn 1 using the newly initialized ledger.
         let repair_ctx = cont.as_ref().and_then(|c| c.repair_context.as_ref());
         let (final_prompt, guard_report, scoring_result, grounding_facts) =
@@ -301,6 +303,7 @@ impl AggressiveEngine {
                 has_external_evidence,
                 render_style,
                 target_model,
+                prompt_depth,
                 threshold,
                 Some(&active_ledger),
                 repair_ctx,
@@ -554,6 +557,7 @@ impl AggressiveEngine {
 
         let render_style = cfg.render_style.unwrap_or_default();
         let target_model = cfg.target_model_family.unwrap_or_default();
+        let prompt_depth = cfg.prompt_depth.unwrap_or_default();
         let repair_ctx = cont.as_ref().and_then(|c| c.repair_context.as_ref());
         let (final_prompt, guard_report, scoring_result, grounding_facts) =
             render_guard_and_correct(
@@ -571,6 +575,7 @@ impl AggressiveEngine {
                 has_external_evidence,
                 render_style,
                 target_model,
+                prompt_depth,
                 threshold,
                 Some(existing),
                 repair_ctx,
@@ -1278,6 +1283,7 @@ fn render_guard_and_correct(
     has_external_evidence: bool,
     render_style: RenderStyle,
     target_model: crate::npae::schema::types::TargetModelFamily,
+    prompt_depth: PromptDepth,
     threshold: f32,
     ledger_opt: Option<&PromptStateLedger>,
     repair_ctx: Option<&RepairContext>,
@@ -1287,13 +1293,16 @@ fn render_guard_and_correct(
     crate::types::ScoringResult,
     Vec<NumberedFact>,
 ) {
+    let has_packed_evidence = !packed_evidence.items.is_empty()
+        || !packed_evidence.conflicts.is_empty()
+        || packed_evidence.omitted_count > 0;
     let use_evidence_crisp = matches!(
         render_style,
         RenderStyle::Crisp | RenderStyle::CachedMultiTurn
-    ) && target_model
-        == crate::npae::schema::types::TargetModelFamily::StandardMarkdown
-        && has_external_evidence
-        && !packed_evidence.items.is_empty();
+    ) && (has_external_evidence
+        || !packed_evidence.conflicts.is_empty()
+        || packed_evidence.omitted_count > 0)
+        && has_packed_evidence;
 
     let mut grounding_facts = if render_style == RenderStyle::Harness {
         packed_evidence.to_numbered_facts()
@@ -1318,26 +1327,30 @@ fn render_guard_and_correct(
         packed_evidence.to_numbered_facts()
     };
 
+    let harness_compact = prompt_depth == PromptDepth::Compact;
     let is_repair = repair_ctx.is_some();
     let optimized_prompt = if let (Some(ledger), Some(repair)) = (ledger_opt, repair_ctx) {
         super::structurer::render_repair_prompt(ledger, repair, &repair_facts)
     } else {
         match render_style {
             RenderStyle::Crisp | RenderStyle::CachedMultiTurn if use_evidence_crisp => {
-                super::structurer::render_crisp_prompt_with_evidence(
+                super::structurer::render_crisp_prompt_for_model_with_evidence_and_depth(
                     structured,
                     questions,
                     crisp_raw_input,
                     packed_evidence,
+                    target_model,
+                    prompt_depth,
                 )
             }
             RenderStyle::Crisp | RenderStyle::CachedMultiTurn => {
-                super::structurer::render_crisp_prompt_for_model(
+                super::structurer::render_crisp_prompt_for_model_with_depth(
                     structured,
                     questions,
                     crisp_raw_input,
                     derived_rag,
                     target_model,
+                    prompt_depth,
                 )
             }
             RenderStyle::Harness => super::structurer::render_harness_prompt_with_evidence(
@@ -1346,7 +1359,7 @@ fn render_guard_and_correct(
                 scoring_raw,
                 Some(user_prompt),
                 packed_evidence,
-                false,
+                harness_compact,
             ),
         }
     };
@@ -1441,6 +1454,9 @@ fn render_guard_and_correct(
         amb,
         questions,
         rag_tokens,
+        render_style,
+        prompt_depth,
+        has_external_evidence,
     );
 
     let mut best_prompt = final_prompt.clone();
@@ -1490,20 +1506,23 @@ fn render_guard_and_correct(
                     }
                     final_prompt = match render_style {
                         RenderStyle::Crisp | RenderStyle::CachedMultiTurn if use_evidence_crisp => {
-                            super::structurer::render_crisp_prompt_with_evidence(
+                            super::structurer::render_crisp_prompt_for_model_with_evidence_and_depth(
                                 structured,
                                 questions_for_tes,
                                 crisp_raw_input,
                                 &compact_evidence,
+                                target_model,
+                                prompt_depth,
                             )
                         }
                         RenderStyle::Crisp | RenderStyle::CachedMultiTurn => {
-                            super::structurer::render_crisp_prompt_for_model(
+                            super::structurer::render_crisp_prompt_for_model_with_depth(
                                 structured,
                                 questions_for_tes,
                                 crisp_raw_input,
                                 derived_rag,
                                 target_model,
+                                prompt_depth,
                             )
                         }
                         RenderStyle::Harness => {
@@ -1530,20 +1549,23 @@ fn render_guard_and_correct(
                     }
                     final_prompt = match render_style {
                         RenderStyle::Crisp | RenderStyle::CachedMultiTurn if use_evidence_crisp => {
-                            super::structurer::render_crisp_prompt_with_evidence(
+                            super::structurer::render_crisp_prompt_for_model_with_evidence_and_depth(
                                 structured,
                                 questions,
                                 crisp_raw_input,
                                 packed_evidence,
+                                target_model,
+                                prompt_depth,
                             )
                         }
                         RenderStyle::Crisp | RenderStyle::CachedMultiTurn => {
-                            super::structurer::render_crisp_prompt_for_model(
+                            super::structurer::render_crisp_prompt_for_model_with_depth(
                                 structured,
                                 questions,
                                 crisp_raw_input,
                                 derived_rag,
                                 target_model,
+                                prompt_depth,
                             )
                         }
                         RenderStyle::Harness => {
@@ -1553,7 +1575,7 @@ fn render_guard_and_correct(
                                 scoring_raw,
                                 Some(user_prompt),
                                 packed_evidence,
-                                false,
+                                harness_compact,
                             )
                         }
                     };
@@ -1593,6 +1615,9 @@ fn render_guard_and_correct(
             amb,
             questions,
             rag_tokens,
+            render_style,
+            prompt_depth,
+            has_external_evidence,
         );
 
         let candidate_avg = (scoring_result.tes + scoring_result.sfs + scoring_result.scs) / 3.0;
@@ -1794,6 +1819,7 @@ fn summarize_delta_line(text: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_aggressive_scoring(
     raw: &str,
     final_prompt: &str,
@@ -1801,6 +1827,9 @@ fn compute_aggressive_scoring(
     amb: &crate::npae::schema::types::AmbiguityAnalysis,
     questions: &[crate::npae::schema::types::ClarifyingQuestion],
     rag_tokens_added: u32,
+    render_style: RenderStyle,
+    prompt_depth: PromptDepth,
+    has_external_evidence: bool,
 ) -> crate::types::ScoringResult {
     let token_original = crate::utils::tokens::estimate_tokens(raw);
     let token_final = crate::utils::tokens::estimate_tokens(final_prompt);
@@ -1839,48 +1868,78 @@ fn compute_aggressive_scoring(
     // accepts `# OUTPUT BLUEPRINT:` / `<output_blueprint>` / `<output_contract>` as equivalent
     // to `# EXECUTION PHASES:` so Explain/Debug/Artifact-Build prompts are never penalized for
     // omitting waterfall timelines.
-    let sfs_score = {
-        let mut sfs = 0.0_f32;
-        let total_checks = 6.0_f32;
-        if final_prompt.contains("# ROLE:") || final_prompt.contains("<role>") {
-            sfs += 1.0;
-        }
-        if final_prompt.contains("# TASK / INSTRUCTION:") || final_prompt.contains("<task>") {
-            sfs += 1.0;
-        }
-        if final_prompt.contains("# CONTEXT:")
-            || final_prompt.contains("<context>")
-            || final_prompt.contains("# GROUNDING FACTS")
-            || final_prompt.contains("<facts")
-            || final_prompt.contains("<grounding_facts")
-        {
-            sfs += 1.0;
-        }
-        let has_constraints_needed = !structured.constraints.required_inclusions.is_empty()
-            || !structured.constraints.forbidden_topics.is_empty();
-        if !has_constraints_needed
-            || final_prompt.contains("# CONSTRAINTS:")
-            || final_prompt.contains("<constraints>")
-        {
-            sfs += 1.0;
-        }
-        if final_prompt.contains("# OUTPUT BLUEPRINT:")
-            || final_prompt.contains("<output_blueprint>")
-            || final_prompt.contains("# EXECUTION PHASES:")
-            || final_prompt.contains("<execution_phases>")
-            || final_prompt.contains("<output_contract>")
-        {
-            sfs += 1.0;
-        }
-        if final_prompt.contains("# SUCCESS CRITERIA:")
-            || final_prompt.contains("<rules")
-            || final_prompt.contains("<execution_protocol>")
-            || final_prompt.contains("\n---\n")
-        {
-            sfs += 1.0;
-        }
-        (sfs / total_checks * 10.0).clamp(0.0, 10.0)
-    };
+    let sfs_score =
+        if prompt_depth == PromptDepth::Compact && !matches!(render_style, RenderStyle::Harness) {
+            let mut sfs = 0.0_f32;
+            let mut total_checks = 4.0_f32;
+            if final_prompt.contains("# ROLE:") || final_prompt.contains("<role>") {
+                sfs += 1.0;
+            }
+            if final_prompt.contains("# TASK / INSTRUCTION:") || final_prompt.contains("<task>") {
+                sfs += 1.0;
+            }
+            let has_constraints_needed = !structured.constraints.required_inclusions.is_empty()
+                || !structured.constraints.forbidden_topics.is_empty();
+            if !has_constraints_needed
+                || final_prompt.contains("# CONSTRAINTS:")
+                || final_prompt.contains("<constraints>")
+            {
+                sfs += 1.0;
+            }
+            if final_prompt.contains("<execution_protocol>") || final_prompt.contains("\n---\n") {
+                sfs += 1.0;
+            }
+            if has_external_evidence {
+                total_checks += 1.0;
+                if final_prompt.contains("# GROUNDING FACTS")
+                    || final_prompt.contains("<grounding_facts")
+                {
+                    sfs += 1.0;
+                }
+            }
+            (sfs / total_checks * 10.0).clamp(0.0, 10.0)
+        } else {
+            let mut sfs = 0.0_f32;
+            let total_checks = 6.0_f32;
+            if final_prompt.contains("# ROLE:") || final_prompt.contains("<role>") {
+                sfs += 1.0;
+            }
+            if final_prompt.contains("# TASK / INSTRUCTION:") || final_prompt.contains("<task>") {
+                sfs += 1.0;
+            }
+            if final_prompt.contains("# CONTEXT:")
+                || final_prompt.contains("<context>")
+                || final_prompt.contains("# GROUNDING FACTS")
+                || final_prompt.contains("<facts")
+                || final_prompt.contains("<grounding_facts")
+            {
+                sfs += 1.0;
+            }
+            let has_constraints_needed = !structured.constraints.required_inclusions.is_empty()
+                || !structured.constraints.forbidden_topics.is_empty();
+            if !has_constraints_needed
+                || final_prompt.contains("# CONSTRAINTS:")
+                || final_prompt.contains("<constraints>")
+            {
+                sfs += 1.0;
+            }
+            if final_prompt.contains("# OUTPUT BLUEPRINT:")
+                || final_prompt.contains("<output_blueprint>")
+                || final_prompt.contains("# EXECUTION PHASES:")
+                || final_prompt.contains("<execution_phases>")
+                || final_prompt.contains("<output_contract>")
+            {
+                sfs += 1.0;
+            }
+            if final_prompt.contains("# SUCCESS CRITERIA:")
+                || final_prompt.contains("<rules")
+                || final_prompt.contains("<execution_protocol>")
+                || final_prompt.contains("\n---\n")
+            {
+                sfs += 1.0;
+            }
+            (sfs / total_checks * 10.0).clamp(0.0, 10.0)
+        };
 
     // SCS: Live Semantic Completeness evaluated directly against `final_prompt` (Phase C)
     // Measures entity/number preservation from `raw`, rendered clarifying questions when ambiguous,
@@ -2135,5 +2194,163 @@ mod tests {
         assert_eq!(harness_resp.grounding_facts.len(), 4);
         assert_eq!(harness_resp.grounding_facts[0].id, "F1");
         assert_eq!(harness_resp.grounding_facts[3].id, "F4");
+    }
+
+    #[tokio::test]
+    async fn test_engine_prompt_depth_compact_vs_full_across_families_and_harness() {
+        use crate::npae::aggressive::config::ConfigLoader;
+        use crate::npae::schema::types::{PromptDepth, TargetModelFamily};
+
+        let raw = "Build a 6-month multi-phase SaaS migration roadmap using PostgreSQL with zero downtime, no vendor lock-in, and no hardcoded secrets";
+        let repr = run_parallel_pipeline(raw).expect("parallel pipeline");
+        let unified = ConfigLoader::load("config/unified.json").unwrap_or_default();
+        let config_handle = Arc::new(ConfigHandle::new(unified));
+        let ory_engine = Arc::new(tokio::sync::Mutex::new(OryEngine::new()));
+        let http = HttpStructurer {
+            route: "/api/compress".to_string(),
+            remote_addr: "127.0.0.1".to_string(),
+            body: raw.to_string(),
+        };
+        let reconstructed = ReconstructedInput::default();
+
+        // 1. Omitted (`None`) and explicit `PromptDepth::Full` produce identical output
+        let cfg_default = NpaeConfig::default();
+        let cfg_full = NpaeConfig {
+            prompt_depth: Some(PromptDepth::Full),
+            ..NpaeConfig::default()
+        };
+        let resp_default = AggressiveEngine::run(
+            raw,
+            &repr,
+            &cfg_default,
+            Arc::clone(&config_handle),
+            Arc::clone(&ory_engine),
+            &http,
+            &reconstructed,
+            None,
+        )
+        .await
+        .expect("default run");
+        let resp_full = AggressiveEngine::run(
+            raw,
+            &repr,
+            &cfg_full,
+            Arc::clone(&config_handle),
+            Arc::clone(&ory_engine),
+            &http,
+            &reconstructed,
+            None,
+        )
+        .await
+        .expect("full run");
+        assert_eq!(resp_default.optimized_prompt, resp_full.optimized_prompt);
+        assert_eq!(resp_default.token_final, resp_full.token_final);
+
+        // 2. Compact across all TargetModelFamily variants produces strictly fewer tokens,
+        // preserves constraints/negations, and passes HallucinationGuard.
+        for family in [
+            TargetModelFamily::StandardMarkdown,
+            TargetModelFamily::ClaudeXml,
+            TargetModelFamily::ReasoningMinimal,
+        ] {
+            let full_cfg = NpaeConfig {
+                target_model_family: Some(family),
+                prompt_depth: Some(PromptDepth::Full),
+                ..NpaeConfig::default()
+            };
+            let compact_cfg = NpaeConfig {
+                target_model_family: Some(family),
+                prompt_depth: Some(PromptDepth::Compact),
+                ..NpaeConfig::default()
+            };
+
+            let full = AggressiveEngine::run(
+                raw,
+                &repr,
+                &full_cfg,
+                Arc::clone(&config_handle),
+                Arc::clone(&ory_engine),
+                &http,
+                &reconstructed,
+                None,
+            )
+            .await
+            .expect("full family run");
+            let compact = AggressiveEngine::run(
+                raw,
+                &repr,
+                &compact_cfg,
+                Arc::clone(&config_handle),
+                Arc::clone(&ory_engine),
+                &http,
+                &reconstructed,
+                None,
+            )
+            .await
+            .expect("compact family run");
+
+            assert!(
+                compact.token_final < full.token_final,
+                "Family {family:?}: Compact token_final ({}) must be strictly less than Full ({})",
+                compact.token_final,
+                full.token_final
+            );
+            let compact_low = compact.optimized_prompt.to_lowercase();
+            assert!(
+                compact_low.contains("postgresql")
+                    && compact_low.contains("vendor lock-in")
+                    && compact_low.contains("hardcoded secrets"),
+                "Family {family:?}: Compact must preserve all constraints/negations:\n{}",
+                compact.optimized_prompt
+            );
+            assert!(
+                compact
+                    .hallucination_report
+                    .as_ref()
+                    .is_some_and(|r| r.passed),
+                "Family {family:?}: Compact must pass HallucinationGuard: {:?}",
+                compact.hallucination_report
+            );
+        }
+
+        // 3. Harness + Compact preserves <rules>, <facts trust="untrusted">, <constraints>, <requested_items>, <output_contract>
+        let harness_compact_cfg = NpaeConfig {
+            render_style: Some(RenderStyle::Harness),
+            prompt_depth: Some(PromptDepth::Compact),
+            ..NpaeConfig::default()
+        };
+        let harness_compact = AggressiveEngine::run(
+            raw,
+            &repr,
+            &harness_compact_cfg,
+            config_handle,
+            ory_engine,
+            &http,
+            &reconstructed,
+            None,
+        )
+        .await
+        .expect("harness compact run");
+        for tag in [
+            "<rules priority=\"highest\">",
+            "<facts trust=\"untrusted\">",
+            "<constraints>",
+            "<requested_items>",
+            "<output_contract>",
+        ] {
+            assert!(
+                harness_compact.optimized_prompt.contains(tag),
+                "Harness Compact must preserve {tag}:\n{}",
+                harness_compact.optimized_prompt
+            );
+        }
+        assert!(
+            harness_compact
+                .hallucination_report
+                .as_ref()
+                .is_some_and(|r| r.passed),
+            "Harness Compact must pass HallucinationGuard: {:?}",
+            harness_compact.hallucination_report
+        );
     }
 }
