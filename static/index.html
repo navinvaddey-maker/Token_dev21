@@ -359,12 +359,12 @@
                                         <div class="adv-options-row">
                                             <label for="opt-prompt-depth">Blueprint Depth
                                                 <select id="opt-prompt-depth" class="tc-select model-select-compact" data-change="syncOutcomePresetFromControls">
-                                                    <option value="full" selected>Full Blueprint</option>
+                                                    <option value="full" selected>Detailed Phases</option>
                                                     <option value="compact">Compact Crisp</option>
                                                 </select>
                                             </label>
                                             <label for="opt-target-model">Target LLM Format
-                                                <select id="opt-target-model" class="tc-select model-select-compact">
+                                                <select id="opt-target-model" class="tc-select model-select-compact" data-change="syncTargetModelFormat">
                                                     <option value="standard_markdown" selected>Standard Markdown</option>
                                                     <option value="claude_xml">Claude XML</option>
                                                     <option value="reasoning_minimal">Reasoning Minimal (o3/R1/Thinking)</option>
@@ -408,9 +408,31 @@
                                             data-action="launchInExternalAi" data-arg="chatgpt" title="Copy prompt and open in ChatGPT">↗ ChatGPT</button>
                                         <button type="button" class="copy-btn toolbar-export-btn" id="launch-claude-btn"
                                             data-action="launchInExternalAi" data-arg="claude" title="Copy prompt and open in Claude">↗ Claude</button>
+                                        <button type="button" class="copy-btn toolbar-export-btn" id="launch-gemini-btn"
+                                            data-action="launchInExternalAi" data-arg="gemini" title="Copy prompt and open in Gemini">↗ Gemini</button>
                                         <button type="button" class="copy-btn toolbar-export-btn" id="btn-verify-workbench"
-                                            data-action="openWorkbenchVerifyModal" style="display: none;" title="Verify an LLM reply against this prompt's facts">Verify</button>
+                                            data-action="openWorkbenchVerifyModal" title="Paste an AI reply to verify it against your source facts">Verify Reply</button>
                                     </div>
+                                </div>
+
+                                <!-- Phase 1: Quick Target Format Switcher (2-way synced with #opt-target-model) -->
+                                <div class="output-format-bar" aria-label="Target LLM format">
+                                    <span class="output-format-label">Format:</span>
+                                    <div class="segmented-mode-pills macos-segmented-sm output-format-pills" id="output-format-pills"
+                                        role="radiogroup" aria-label="Target LLM Format">
+                                        <button type="button" role="radio" class="mode-pill active" id="fmt-standard_markdown"
+                                            data-format="standard_markdown" aria-checked="true"
+                                            data-action="selectTargetModelFormat" data-arg="standard_markdown">Standard</button>
+                                        <button type="button" role="radio" class="mode-pill" id="fmt-claude_xml"
+                                            data-format="claude_xml" aria-checked="false"
+                                            data-action="selectTargetModelFormat" data-arg="claude_xml">Claude XML</button>
+                                        <button type="button" role="radio" class="mode-pill" id="fmt-reasoning_minimal"
+                                            data-format="reasoning_minimal" aria-checked="false"
+                                            data-action="selectTargetModelFormat" data-arg="reasoning_minimal">Reasoning</button>
+                                    </div>
+                                    <button type="button" class="privacy-inline-pill oryx-icon-start" id="btn-output-privacy-pill"
+                                        data-action="showPrivacyLocalInfo" data-icon="lock"
+                                        title="Zero-upload local document RAG &amp; deterministic reply verification">Local-First Privacy</button>
                                 </div>
 
                                 <!-- Output Box with Non-Blocking Inline Progress (R5) -->
@@ -495,9 +517,15 @@
                                                             <label for="model-select" class="visually-hidden">Target model pricing</label>
                                                             <select id="model-select" class="tc-select model-select-compact"
                                                                 data-change="updateModelPricing">
-                                                                <option value="0.005" selected>GPT-4o ($0.005/1k)</option>
-                                                                <option value="0.003">Claude 3.5 Sonnet ($0.003/1k)</option>
-                                                                <option value="0.00125">Gemini 2.5 Pro ($0.00125/1k)</option>
+                                                                <optgroup label="Current Flagship">
+                                                                    <option value="0.0025">GPT-5 ($0.0025/1k)</option>
+                                                                    <option value="0.003">Claude Sonnet 4 ($0.003/1k)</option>
+                                                                    <option value="0.00125">Gemini 2.5 Pro ($0.00125/1k)</option>
+                                                                </optgroup>
+                                                                <optgroup label="Standard Reference">
+                                                                    <option value="0.005" selected>GPT-4o ($0.005/1k)</option>
+                                                                    <option value="0.003">Claude 3.5 Sonnet ($0.003/1k)</option>
+                                                                </optgroup>
                                                             </select>
                                                             <label for="roi-scale-select" class="visually-hidden">Monthly run volume</label>
                                                             <select id="roi-scale-select" class="tc-select model-select-compact"
@@ -905,6 +933,43 @@
                 <input type="text" id="playbook-search" class="tc-input" placeholder="Filter by domain (e.g. Healthcare, Finance, Legal, DevOps)..." data-input="renderPlaybooks">
             </div>
             <div id="playbook-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:0.65rem;max-height:22rem;overflow:auto;margin-top:0.5rem;"></div>
+        </div>
+    </dialog>
+
+    <dialog id="privacy-local-modal" class="studio-dialog" closedby="any" aria-labelledby="privacy-modal-title">
+        <div class="dialog-inner">
+            <div class="dialog-header">
+                <h2 id="privacy-modal-title" class="tc-headline" style="font-size: 1.15rem; margin: 0;">Local-First Privacy &amp; Own Data RAG</h2>
+                <button type="button" class="btn-ghost" data-action="closePrivacyLocalModal" aria-label="Close Local Privacy Info">✕</button>
+            </div>
+            <p class="privacy-modal-lead">Keep sensitive Legal, Finance, and Healthcare documents strictly on your machine. Raw <code>.pdf</code> and <code>.docx</code> files never leave your device.</p>
+            <div class="privacy-status-row">
+                <span class="privacy-status-label">Local Companion (<code>127.0.0.1:49152</code>)</span>
+                <span id="privacy-local-status-pill" class="rag-status-pill status-processing">checking</span>
+            </div>
+            <div id="privacy-local-summary" class="privacy-summary-note">Checking local companion availability...</div>
+            <div class="privacy-modal-grid">
+                <div class="privacy-step-card">
+                    <strong>1. Index Locally</strong>
+                    <span>Run the local companion against your folder so embeddings stay on disk.</span>
+                </div>
+                <div class="privacy-step-card">
+                    <strong>2. Zero File Upload</strong>
+                    <span>Only top-k relevant text chunks are pulled locally when assembling prompts.</span>
+                </div>
+                <div class="privacy-step-card">
+                    <strong>3. Verify AI Replies</strong>
+                    <span>Paste any ChatGPT, Claude, or Gemini reply into Verify Reply to catch drift.</span>
+                </div>
+            </div>
+            <div class="privacy-cmd-box">
+                <code class="rag-cmd-snippet" id="privacy-local-start-cmd">cargo run --bin rag -- --watch ./docs</code>
+                <button type="button" class="copy-btn oryx-icon-start" data-action="copyStartCommand" data-icon="clipboard">Copy Command</button>
+            </div>
+            <div class="privacy-modal-actions">
+                <button type="button" class="tc-compress-btn" id="privacy-open-rag-btn" data-action="openLocalRagFromPrivacyModal">Open Own Data Workspace</button>
+                <button type="button" class="copy-btn" id="privacy-check-health-btn" data-action="checkPrivacyLocalModalHealth">↻ Re-check</button>
+            </div>
         </div>
     </dialog>
 

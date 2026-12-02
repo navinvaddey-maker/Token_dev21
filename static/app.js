@@ -148,8 +148,9 @@ const SAMPLE_PRESETS = {
  * Model token pricing targets ($ per 1,000 input tokens) (R3).
  */
 const MODEL_PRICES = {
+    '0.0025': { name: 'GPT-5', rate: 0.0025 },
     '0.005': { name: 'GPT-4o', rate: 0.005 },
-    '0.003': { name: 'Claude 3.5 Sonnet', rate: 0.003 },
+    '0.003': { name: 'Claude Sonnet 4', rate: 0.003 },
     '0.00125': { name: 'Gemini 2.5 Pro', rate: 0.00125 }
 };
 
@@ -761,6 +762,54 @@ function selectMode(mode) {
     }
 }
 
+const TARGET_MODEL_FORMATS = ['standard_markdown', 'claude_xml', 'reasoning_minimal'];
+
+/**
+ * Two-way synchronizes the Target LLM Format dropdown (`#opt-target-model`)
+ * and the Output Pane format segmented pills (`#output-format-pills`).
+ *
+ * # Arguments
+ * * `explicitFormat` - Optional format key from `TARGET_MODEL_FORMATS`.
+ */
+function syncTargetModelFormat(explicitFormat) {
+    const selectEl = document.getElementById('opt-target-model');
+    const candidate = (typeof explicitFormat === 'string' && TARGET_MODEL_FORMATS.includes(explicitFormat))
+        ? explicitFormat
+        : (selectEl && TARGET_MODEL_FORMATS.includes(selectEl.value) ? selectEl.value : 'standard_markdown');
+
+    if (selectEl && selectEl.value !== candidate) {
+        selectEl.value = candidate;
+    }
+
+    TARGET_MODEL_FORMATS.forEach((fmt) => {
+        const pill = document.getElementById(`fmt-${fmt}`);
+        if (pill) {
+            const isActive = fmt === candidate;
+            pill.classList.toggle('active', isActive);
+            pill.setAttribute('aria-checked', isActive ? 'true' : 'false');
+        }
+    });
+
+    return candidate;
+}
+
+/**
+ * Selects a Target LLM Format from the Output Pane segmented pills, updates `#opt-target-model`,
+ * and re-runs compression when the prompt meets the minimum word threshold.
+ *
+ * # Arguments
+ * * `format` - One of `'standard_markdown'`, `'claude_xml'`, or `'reasoning_minimal'`.
+ */
+function selectTargetModelFormat(format) {
+    const normalized = syncTargetModelFormat(format);
+    const promptInput = document.getElementById('prompt-input');
+    const minWords = State.parentId ? 2 : 8;
+    if (promptInput && promptInput.value.trim().split(/\s+/).filter(Boolean).length >= minWords) {
+        compress(true);
+    }
+    return normalized;
+}
+
 // ── Model Pricing & Dollar Savings (R3) ────────────────────────────────────
 
 /**
@@ -1123,7 +1172,10 @@ function clearInput() {
     }
 
     const verifyBtn = document.getElementById('btn-verify-workbench');
-    if (verifyBtn) verifyBtn.style.display = 'none';
+    if (verifyBtn) {
+        verifyBtn.style.display = 'inline-flex';
+        verifyBtn.classList.remove('verify-ready');
+    }
 }
 
 // ── Multi-Turn Continuation UI Lifecycle (Phase 4) ─────────────────────────
@@ -2112,7 +2164,9 @@ function renderResult(result) {
 
     const verifyBtn = document.getElementById('btn-verify-workbench');
     if (verifyBtn) {
-        verifyBtn.style.display = (hasFacts || harnessActive) ? 'inline-flex' : 'none';
+        const isReady = Boolean(hasFacts || harnessActive);
+        verifyBtn.style.display = 'inline-flex';
+        verifyBtn.classList.toggle('verify-ready', isReady);
     }
 
     // Live dollar cost savings calculation (R3)
@@ -2245,10 +2299,20 @@ function renderResult(result) {
 
 function openWorkbenchVerifyModal() {
     const factsEl = document.getElementById('verify-facts-input');
-    if (factsEl && State.lastResult && Array.isArray(State.lastResult.grounding_facts) && State.lastResult.grounding_facts.length > 0) {
-        factsEl.value = State.lastResult.grounding_facts
-            .map(f => `[${f.id}] ${f.text}`)
-            .join('\n');
+    if (factsEl) {
+        if (State.lastResult && Array.isArray(State.lastResult.grounding_facts) && State.lastResult.grounding_facts.length > 0) {
+            factsEl.value = State.lastResult.grounding_facts
+                .map(f => `[${f.id}] ${f.text}`)
+                .join('\n');
+        } else if (!factsEl.value.trim() && Array.isArray(State.activeConstraints) && State.activeConstraints.length > 0) {
+            factsEl.value = State.activeConstraints
+                .map((c, idx) => {
+                    const label = typeof c === 'string' ? c : (c && (c.text || c.label || c.id)) || '';
+                    return `[C${idx + 1}] ${label}`;
+                })
+                .filter(Boolean)
+                .join('\n');
+        }
     }
     if (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.openVerifyModal === 'function') {
         RagWorkspace.openVerifyModal();
@@ -2297,6 +2361,16 @@ function launchInExternalAi(provider) {
     if (!text) {
         return showToast('Compress a prompt first before launching.', 'error');
     }
+
+    if (provider === 'gemini') {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(text).catch(err => console.warn('Clipboard copy failed:', err));
+        }
+        window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
+        showToast('Prompt copied to clipboard! Paste into Gemini and bring the reply back to Verify Reply.', 'success');
+        return;
+    }
+
     const baseUrl = provider === 'claude' ? 'https://claude.ai/new' : 'https://chatgpt.com/';
     const encoded = encodeURIComponent(text);
     const targetUrl = encoded.length <= 1800 ? `${baseUrl}?q=${encoded}` : baseUrl;
@@ -2378,7 +2452,86 @@ function renderPlaybooks(query) {
     });
 }
 
+/**
+ * Opens the Local-First Privacy & Own Data RAG native `<dialog>` modal and triggers
+ * a live local companion health check.
+ */
 function showPrivacyLocalInfo() {
+    const modal = document.getElementById('privacy-local-modal');
+    if (!modal) return;
+
+    const openRagBtn = document.getElementById('privacy-open-rag-btn');
+    if (openRagBtn) {
+        openRagBtn.textContent = State.token
+            ? 'Open Own Data Workspace'
+            : 'Sign In for Own Data Workspace';
+    }
+
+    openDialogSafe(modal);
+    checkPrivacyLocalModalHealth();
+}
+
+/**
+ * Closes the Local-First Privacy & Own Data RAG modal cleanly.
+ */
+function closePrivacyLocalModal() {
+    const modal = document.getElementById('privacy-local-modal');
+    if (modal) {
+        closeDialogSafe(modal);
+    }
+}
+
+/**
+ * Checks the local companion health endpoint (`127.0.0.1:49152`) and updates the
+ * status pill and summary inside `#privacy-local-modal`.
+ */
+async function checkPrivacyLocalModalHealth() {
+    const pill = document.getElementById('privacy-local-status-pill');
+    const summary = document.getElementById('privacy-local-summary');
+
+    if (pill) {
+        pill.className = 'rag-status-pill status-processing';
+        pill.textContent = 'checking';
+    }
+    if (summary) {
+        summary.textContent = 'Checking local companion availability...';
+    }
+
+    try {
+        if (typeof API === 'undefined' || typeof API.localRagHealth !== 'function') {
+            throw new Error('Local companion API client unavailable');
+        }
+        const health = await API.localRagHealth();
+        if (pill) {
+            pill.className = 'rag-status-pill status-ready';
+            pill.textContent = 'connected';
+        }
+        if (summary) {
+            const files = health?.indexed_files ?? 0;
+            const chunks = health?.indexed_chunks ?? 0;
+            const watchDir = health?.watched_dir || '(default)';
+            summary.textContent = `Connected · ${files} files · ${chunks} chunks indexed from ${watchDir}`;
+        }
+        return health;
+    } catch (err) {
+        console.warn('Local companion health check failed:', err);
+        if (pill) {
+            pill.className = 'rag-status-pill status-failed';
+            pill.textContent = 'offline';
+        }
+        if (summary) {
+            summary.textContent = 'Local companion offline on 127.0.0.1:49152. Start it locally below to query PDF/DOCX files with zero uploads.';
+        }
+        return null;
+    }
+}
+
+/**
+ * Navigates from `#privacy-local-modal` to the Own Data local RAG workspace when
+ * authenticated, or opens the Sign In modal for guests.
+ */
+function openLocalRagFromPrivacyModal() {
+    closePrivacyLocalModal();
     if (State.token && typeof switchTab === 'function') {
         switchTab('ask');
         if (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.setDataSource === 'function') {
@@ -2387,7 +2540,10 @@ function showPrivacyLocalInfo() {
         showToast('Switched to Own Data (100% Local RAG on 127.0.0.1:49152).', 'success');
         return;
     }
-    showToast('Own Data Local Companion indexes .pdf/.docx on 127.0.0.1:49152 — zero bytes uploaded. Sign in to open Ask My Docs.', 'success');
+    if (typeof openAuthModal === 'function') {
+        openAuthModal();
+    }
+    showToast('Sign in to open the Own Data local RAG workspace.', 'error');
 }
 
 function exportAuditSvg() {
@@ -3379,6 +3535,11 @@ function getStudioCommands() {
             }
         },
         { label: 'Copy Prompt Output', hint: 'Copy', action: () => copyResult() },
+        { label: 'Open in Gemini', hint: 'Export', action: () => launchInExternalAi('gemini') },
+        { label: 'Format: Standard Markdown', hint: 'Format', action: () => { switchTab('compress'); selectTargetModelFormat('standard_markdown'); } },
+        { label: 'Format: Claude XML', hint: 'Format', action: () => { switchTab('compress'); selectTargetModelFormat('claude_xml'); } },
+        { label: 'Format: Reasoning Minimal', hint: 'Format', action: () => { switchTab('compress'); selectTargetModelFormat('reasoning_minimal'); } },
+        { label: 'Local-First Privacy & Own Data', hint: 'Privacy', action: () => showPrivacyLocalInfo() },
         { label: 'Toggle Inspector Popover', hint: 'Inspector', action: () => { switchTab('compress'); toggleQualityBreakdown(); } },
         { label: 'Mode: Fact-Checked', hint: 'Preset', action: () => { switchTab('compress'); selectOutcomePreset('factchecked'); } },
         { label: 'Mode: Token Saver', hint: 'Preset', action: () => { switchTab('compress'); selectOutcomePreset('saver'); } },
@@ -3642,6 +3803,10 @@ function initStudioDeclarativeEvents() {
         openPlaybookModal: () => openPlaybookModal(),
         closePlaybookModal: () => closePlaybookModal(),
         showPrivacyLocalInfo: () => showPrivacyLocalInfo(),
+        closePrivacyLocalModal: () => closePrivacyLocalModal(),
+        checkPrivacyLocalModalHealth: () => checkPrivacyLocalModalHealth(),
+        openLocalRagFromPrivacyModal: () => openLocalRagFromPrivacyModal(),
+        selectTargetModelFormat: (arg) => selectTargetModelFormat(arg),
         selectOutcomePreset: (arg) => selectOutcomePreset(arg),
         selectMode: (arg) => selectMode(arg),
         clearInput: () => clearInput(),
@@ -3695,6 +3860,7 @@ function initStudioDeclarativeEvents() {
         else if (act === 'toggleDiffView') toggleDiffView();
         else if (act === 'updateModelPricing') updateModelPricing();
         else if (act === 'updateRoiScale') updateRoiScale();
+        else if (act === 'syncTargetModelFormat') syncTargetModelFormat(el.value);
         else if (act === 'syncOutcomePresetFromControls') syncOutcomePresetFromControls();
         else if (act === 'resumeSavedLedger') resumeSavedLedger();
         else if (act === 'setDataSource') RagWorkspace.setDataSource(el.value);
@@ -3729,6 +3895,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     loadRecentPromptRuns();
     syncPlatformShortcutBadges();
     initStudioDeclarativeEvents();
+    syncTargetModelFormat();
     initTheme();
     initCustomSkinModal();
     initTablistKeyboardNav();
@@ -4054,7 +4221,15 @@ if (typeof window !== 'undefined') {
     window.loadPreset = loadPreset;
     window.selectOutcomePreset = selectOutcomePreset;
     window.syncOutcomePresetFromControls = syncOutcomePresetFromControls;
+    window.syncTargetModelFormat = syncTargetModelFormat;
+    window.selectTargetModelFormat = selectTargetModelFormat;
     window.selectMode = selectMode;
+    window.launchInExternalAi = launchInExternalAi;
+    window.openWorkbenchVerifyModal = openWorkbenchVerifyModal;
+    window.showPrivacyLocalInfo = showPrivacyLocalInfo;
+    window.closePrivacyLocalModal = closePrivacyLocalModal;
+    window.checkPrivacyLocalModalHealth = checkPrivacyLocalModalHealth;
+    window.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     window.updateModelPricing = updateModelPricing;
     window.updateCostMetrics = updateCostMetrics;
     window.detectDomain = detectDomain;
@@ -4110,7 +4285,15 @@ if (typeof globalThis !== 'undefined') {
     globalThis.loadPreset = loadPreset;
     globalThis.selectOutcomePreset = selectOutcomePreset;
     globalThis.syncOutcomePresetFromControls = syncOutcomePresetFromControls;
+    globalThis.syncTargetModelFormat = syncTargetModelFormat;
+    globalThis.selectTargetModelFormat = selectTargetModelFormat;
     globalThis.selectMode = selectMode;
+    globalThis.launchInExternalAi = launchInExternalAi;
+    globalThis.openWorkbenchVerifyModal = openWorkbenchVerifyModal;
+    globalThis.showPrivacyLocalInfo = showPrivacyLocalInfo;
+    globalThis.closePrivacyLocalModal = closePrivacyLocalModal;
+    globalThis.checkPrivacyLocalModalHealth = checkPrivacyLocalModalHealth;
+    globalThis.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     globalThis.updateModelPricing = updateModelPricing;
     globalThis.updateCostMetrics = updateCostMetrics;
     globalThis.detectDomain = detectDomain;

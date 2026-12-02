@@ -1285,6 +1285,139 @@ async function runTestSuite() {
         `CSP: Zero inline on*= attributes present in static/index.html (found ${inlineOnAttrMatches.length})`
     );
 
+    // =========================================================================
+    // Suite 12: Phase 1 UI Upgrades (Audiences 1 & 3)
+    // =========================================================================
+    console.log('\n--- Suite 12: Phase 1 UI Upgrades (Audiences 1 & 3) ---');
+
+    // 12.1 ↗ Gemini external AI handoff inside #output-pane .pane-header (no ?q= param)
+    const launchGeminiBtn = doc.querySelector('#output-pane .pane-header #launch-gemini-btn');
+    assert(
+        launchGeminiBtn !== null &&
+        launchGeminiBtn.getAttribute('data-action') === 'launchInExternalAi' &&
+        launchGeminiBtn.getAttribute('data-arg') === 'gemini',
+        'Phase 1: #launch-gemini-btn exists inside #output-pane .pane-header'
+    );
+    win.State.lastResult = {
+        id: 'phase1-gemini-test',
+        token_original: 120,
+        token_final: 72,
+        token_saved: 48,
+        savings_pct: 40,
+        tes_score: 9.6,
+        optimized_prompt: '# ROLE: PRINCIPAL ENGINEER\n# TASK: Audit PostgreSQL connection pool.'
+    };
+    const origOpen = win.open;
+    let openedArgs = null;
+    win.open = (...args) => { openedArgs = args; return null; };
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.launchInExternalAi('gemini');
+    win.open = origOpen;
+    assert(
+        Array.isArray(openedArgs) &&
+        openedArgs[0] === 'https://gemini.google.com/app' &&
+        !String(openedArgs[0]).includes('?q=') &&
+        openedArgs[2] === 'noopener,noreferrer',
+        `Phase 1: launchInExternalAi("gemini") calls window.open("https://gemini.google.com/app", "_blank", "noopener,noreferrer") without ?q= (got ${JSON.stringify(openedArgs)})`
+    );
+
+    // 12.2 Output Pane Target Format Pills synced 2-way with #opt-target-model
+    const outputFmtPills = doc.getElementById('output-format-pills');
+    const fmtStd = doc.getElementById('fmt-standard_markdown');
+    const fmtClaude = doc.getElementById('fmt-claude_xml');
+    const fmtReason = doc.getElementById('fmt-reasoning_minimal');
+    assert(
+        outputFmtPills !== null && fmtStd !== null && fmtClaude !== null && fmtReason !== null,
+        'Phase 1: #output-format-pills exists with #fmt-standard_markdown, #fmt-claude_xml, #fmt-reasoning_minimal'
+    );
+    // Avoid triggering background compress(true) during format toggle assertions
+    const prevPromptVal = promptInput.value;
+    promptInput.value = '';
+    win.selectTargetModelFormat('claude_xml');
+    assert(
+        targetModelSelect.value === 'claude_xml' &&
+        fmtClaude.classList.contains('active') &&
+        fmtClaude.getAttribute('aria-checked') === 'true' &&
+        !fmtStd.classList.contains('active') &&
+        fmtStd.getAttribute('aria-checked') === 'false',
+        'Phase 1: selectTargetModelFormat("claude_xml") updates #opt-target-model and sets .active + aria-checked="true" on #fmt-claude_xml'
+    );
+    win.selectTargetModelFormat('standard_markdown');
+    assert(
+        targetModelSelect.value === 'standard_markdown' &&
+        fmtStd.classList.contains('active') &&
+        fmtStd.getAttribute('aria-checked') === 'true' &&
+        !fmtClaude.classList.contains('active') &&
+        fmtClaude.getAttribute('aria-checked') === 'false',
+        'Phase 1: selectTargetModelFormat("standard_markdown") resets format pills and #opt-target-model cleanly'
+    );
+    promptInput.value = prevPromptVal;
+
+    // 12.3 Always-discoverable #btn-verify-workbench & .verify-ready highlight toggle
+    const verifyBtnInitialMatch = html.match(/<button[^>]*id="btn-verify-workbench"[^>]*>/i);
+    const verifyBtnEl = doc.getElementById('btn-verify-workbench');
+    win.clearInput();
+    assert(
+        verifyBtnEl !== null &&
+        verifyBtnInitialMatch !== null &&
+        !/display\s*:\s*none/i.test(verifyBtnInitialMatch[0]) &&
+        verifyBtnEl.style.display !== 'none' &&
+        !verifyBtnEl.classList.contains('verify-ready'),
+        'Phase 1: #btn-verify-workbench is visible initially (not display: none) and lacks .verify-ready before facts/harness are active'
+    );
+    win.renderResult({
+        id: 'phase1-verify-ready',
+        token_original: 100,
+        token_final: 75,
+        token_saved: 25,
+        savings_pct: 25,
+        tes_score: 9.8,
+        grounding_facts: [{ id: 'F1', text: 'PostgreSQL 16 required' }],
+        optimized_prompt: '# ROLE: DBA\n<facts trust="untrusted">\n- [F1] PostgreSQL 16 required\n</facts>'
+    });
+    assert(
+        verifyBtnEl.style.display !== 'none' && verifyBtnEl.classList.contains('verify-ready'),
+        'Phase 1: #btn-verify-workbench toggles .verify-ready when grounding_facts or harness are active'
+    );
+
+    // 12.4 Native <dialog id="privacy-local-modal" closedby="any"> open & close
+    const privacyModal = doc.getElementById('privacy-local-modal');
+    assert(
+        privacyModal !== null &&
+        privacyModal.tagName === 'DIALOG' &&
+        privacyModal.getAttribute('closedby') === 'any',
+        'Phase 1: #privacy-local-modal is a native <dialog> with closedby="any"'
+    );
+    win.showPrivacyLocalInfo();
+    await new Promise(r => setTimeout(r, 20));
+    assert(
+        privacyModal.open === true || privacyModal.hasAttribute('open') || privacyModal.style.display === 'flex',
+        'Phase 1: showPrivacyLocalInfo() opens #privacy-local-modal'
+    );
+    win.closePrivacyLocalModal();
+    assert(
+        !privacyModal.open && !privacyModal.hasAttribute('open') && privacyModal.style.display !== 'flex',
+        'Phase 1: closePrivacyLocalModal() closes #privacy-local-modal cleanly'
+    );
+
+    // 12.5 Refreshed flagship ROI pricing options in #model-select
+    const roiModelTexts = modelSelect ? Array.from(modelSelect.options).map(o => o.text) : [];
+    assert(
+        roiModelTexts.some(t => t.includes('GPT-5')) &&
+        roiModelTexts.some(t => t.includes('Claude Sonnet 4')) &&
+        roiModelTexts.some(t => t.includes('Gemini 2.5 Pro')) &&
+        roiModelTexts.some(t => t.includes('GPT-4o')) &&
+        roiModelTexts.some(t => t.includes('Claude 3.5 Sonnet')),
+        `Phase 1: #model-select includes GPT-5, Claude Sonnet 4, Gemini 2.5 Pro, GPT-4o, and Claude 3.5 Sonnet (got ${JSON.stringify(roiModelTexts)})`
+    );
+
+    // 12.6 CSP compliance: zero inline onclick= or onchange= in static/index.html
+    const inlineClickOrChange = html.match(/\son(?:click|change)\s*=/gi) || [];
+    assert(
+        inlineClickOrChange.length === 0,
+        `Phase 1 CSP: Zero inline onclick= or onchange= handlers in static/index.html (found ${inlineClickOrChange.length})`
+    );
+
     // Final Summary
     console.log('\n======================================================');
     console.log(` Results: ${passed} PASSED | ${failed} FAILED`);
