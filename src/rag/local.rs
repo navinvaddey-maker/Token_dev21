@@ -19,17 +19,14 @@ use xml::reader::{EventReader, XmlEvent};
 use zip::ZipArchive;
 
 use super::embeddings::{cosine_similarity, EmbeddingEngine};
-use super::types::{DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM};
+use super::types::{SourceReliability, VerificationStatus, DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM};
+use crate::utils::chunker::{ChunkingOptions, OryxTextChunker};
 use crate::utils::{hash::OryxHasher, math::OryxVectorMath};
 
 /// Maximum supported local document size (50 MiB).
 pub const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum allowed decompressed size for `word/document.xml` (16 MiB) to prevent decompression bombs.
 pub const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
-/// Default sliding-window chunk size in whitespace words (calibrated for all-MiniLM-L6-v2).
-const DEFAULT_CHUNK_WORDS: usize = 200;
-/// Default overlap between adjacent chunks in words.
-const DEFAULT_CHUNK_OVERLAP: usize = 32;
 /// Default index filename stored inside the watched folder.
 pub const DEFAULT_INDEX_FILENAME: &str = ".rag_local_index.json";
 
@@ -87,6 +84,15 @@ pub struct LocalRetrievedChunk {
     pub score: f32,
     /// Extracted chunk text.
     pub content: String,
+    /// Active section heading detected for this chunk, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_title: Option<String>,
+    /// Source reliability tier inferred from filename/content cues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_reliability: Option<SourceReliability>,
+    /// Verification status inferred from filename/content cues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<VerificationStatus>,
 }
 
 /// Strict JSON IPC response returned by `POST http://127.0.0.1:49152/retrieve` and `--stdin`.
@@ -171,6 +177,15 @@ pub struct IndexedLocalChunk {
     pub content: String,
     /// L2-normalized 384-dim embedding vector.
     pub embedding: Vec<f32>,
+    /// Active section heading detected for this chunk, if any.
+    #[serde(default)]
+    pub section_title: Option<String>,
+    /// Source reliability tier inferred during local indexing.
+    #[serde(default)]
+    pub source_reliability: Option<SourceReliability>,
+    /// Verification status inferred during local indexing.
+    #[serde(default)]
+    pub verification_status: Option<VerificationStatus>,
 }
 
 impl Default for LocalIndexStore {
@@ -318,7 +333,8 @@ impl LocalIndexStore {
                 }
             };
 
-            let raw_chunks = chunk_pages(&pages, DEFAULT_CHUNK_WORDS, DEFAULT_CHUNK_OVERLAP);
+            let raw_chunks =
+                OryxTextChunker::chunk_pages(&pages, &rel_path, &ChunkingOptions::default());
             if raw_chunks.is_empty() {
                 // Store an empty chunk list with SHA-256 so empty files aren't re-parsed every poll.
                 self.files.insert(
@@ -335,20 +351,21 @@ impl LocalIndexStore {
                 continue;
             }
 
-            let texts: Vec<String> = raw_chunks.iter().map(|(_, _, c)| c.clone()).collect();
+            let texts: Vec<String> = raw_chunks.iter().map(|c| c.content.clone()).collect();
             let vectors = embeddings.embed_batch(&texts);
             let mut indexed_chunks = Vec::with_capacity(raw_chunks.len());
-            for ((chunk_index, page_number, content), embedding) in
-                raw_chunks.into_iter().zip(vectors.into_iter())
-            {
+            for (draft, embedding) in raw_chunks.into_iter().zip(vectors) {
                 if embedding.len() != EMBEDDING_DIM {
                     continue;
                 }
                 indexed_chunks.push(IndexedLocalChunk {
-                    chunk_index,
-                    page_number,
-                    content,
+                    chunk_index: draft.chunk_index,
+                    page_number: draft.page_number,
+                    content: draft.content,
                     embedding,
+                    section_title: draft.section_title,
+                    source_reliability: Some(draft.source_reliability),
+                    verification_status: Some(draft.verification_status),
                 });
             }
 
@@ -392,18 +409,9 @@ impl LocalIndexStore {
 
         let top_k = req.top_k.clamp(1, 50);
         let allowed_exts = normalize_extensions(&req.file_extensions)?;
-        let query_vec = embeddings.embed(query_trimmed);
-        let query_terms = tokenize_terms(query_trimmed);
 
         // Collect candidate chunks filtered by requested file extensions.
-        struct Candidate<'a> {
-            file: &'a IndexedLocalFile,
-            chunk: &'a IndexedLocalChunk,
-            vector_score: f32,
-            lexical_score: f32,
-        }
-
-        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        let mut candidates: Vec<(&IndexedLocalFile, &IndexedLocalChunk)> = Vec::new();
         for file in self.files.values() {
             if !allowed_exts.contains(&file.file_extension) {
                 continue;
@@ -412,13 +420,7 @@ impl LocalIndexStore {
                 if chunk.embedding.len() != EMBEDDING_DIM {
                     continue;
                 }
-                let vec_sim = cosine_similarity(&query_vec, &chunk.embedding);
-                candidates.push(Candidate {
-                    file,
-                    chunk,
-                    vector_score: vec_sim,
-                    lexical_score: 0.0,
-                });
+                candidates.push((file, chunk));
             }
         }
 
@@ -432,112 +434,108 @@ impl LocalIndexStore {
             });
         }
 
-        // Compute BM25 lexical scores across the candidate pool.
         let doc_tokens: Vec<Vec<String>> = candidates
             .iter()
-            .map(|c| tokenize_terms(&c.chunk.content))
+            .map(|(_, chunk)| tokenize_terms(&chunk.content))
             .collect();
-        let bm25_scores = score_bm25(&query_terms, &doc_tokens);
-        for (cand, bm25) in candidates.iter_mut().zip(bm25_scores.into_iter()) {
-            cand.lexical_score = bm25;
-        }
 
-        // Build vector rank order (1-based).
-        let mut vec_indices: Vec<usize> = (0..candidates.len()).collect();
-        vec_indices.sort_by(|&a, &b| {
-            candidates[b]
-                .vector_score
-                .total_cmp(&candidates[a].vector_score)
-                .then_with(|| {
-                    candidates[a]
-                        .file
-                        .source_file
-                        .cmp(&candidates[b].file.source_file)
-                })
-                .then_with(|| {
-                    candidates[a]
-                        .chunk
-                        .chunk_index
-                        .cmp(&candidates[b].chunk.chunk_index)
-                })
-        });
-        let mut vec_ranks = vec![usize::MAX; candidates.len()];
-        for (rank_idx, &cand_idx) in vec_indices.iter().enumerate() {
-            vec_ranks[cand_idx] = rank_idx + 1;
-        }
-
-        // Build lexical rank order (1-based, only for positive lexical matches).
-        let mut lex_indices: Vec<usize> = (0..candidates.len())
-            .filter(|&i| candidates[i].lexical_score > 0.0)
-            .collect();
-        lex_indices.sort_by(|&a, &b| {
-            candidates[b]
-                .lexical_score
-                .total_cmp(&candidates[a].lexical_score)
-                .then_with(|| {
-                    candidates[a]
-                        .file
-                        .source_file
-                        .cmp(&candidates[b].file.source_file)
-                })
-                .then_with(|| {
-                    candidates[a]
-                        .chunk
-                        .chunk_index
-                        .cmp(&candidates[b].chunk.chunk_index)
-                })
-        });
-        let mut lex_ranks = vec![None; candidates.len()];
-        for (rank_idx, &cand_idx) in lex_indices.iter().enumerate() {
-            lex_ranks[cand_idx] = Some(rank_idx + 1);
-        }
-
-        // Fuse vector + lexical ranks via Reciprocal Rank Fusion (RRF) and filter low-signal noise.
-        let mut scored: Vec<(usize, f32)> = Vec::new();
-        for (idx, cand) in candidates.iter().enumerate() {
-            // Require either lexical overlap or meaningful semantic similarity.
-            if cand.lexical_score <= 0.0 && cand.vector_score < 0.12 {
-                continue;
+        // Support comparison subquery fusion when query asks to compare two subjects.
+        let scored_pool: Vec<(usize, f32)> = if let Some(subqueries) =
+            OryxTextChunker::extract_comparison_subqueries(query_trimmed)
+        {
+            let per_sub_limit = top_k.saturating_mul(2).max(4);
+            let mut best_by_cand: HashMap<usize, f32> = HashMap::new();
+            for subq in &subqueries {
+                for (cand_idx, score) in
+                    score_local_candidates(subq, &candidates, &doc_tokens, *embeddings)
+                        .into_iter()
+                        .take(per_sub_limit)
+                {
+                    best_by_cand
+                        .entry(cand_idx)
+                        .and_modify(|existing| {
+                            if score > *existing {
+                                *existing = score;
+                            }
+                        })
+                        .or_insert(score);
+                }
             }
-            let combined = OryxVectorMath::compute_normalized_rrf_score(
-                Some(vec_ranks[idx]),
-                lex_ranks[idx],
-                OryxVectorMath::RRF_SMOOTHING_K,
-            );
-            scored.push((idx, combined));
-        }
+            best_by_cand.into_iter().collect()
+        } else {
+            score_local_candidates(query_trimmed, &candidates, &doc_tokens, *embeddings)
+                .into_iter()
+                .take(top_k.saturating_mul(2))
+                .collect()
+        };
 
-        scored.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| {
-                    candidates[a.0]
-                        .file
-                        .source_file
-                        .cmp(&candidates[b.0].file.source_file)
-                })
-                .then_with(|| {
-                    candidates[a.0]
-                        .chunk
-                        .chunk_index
-                        .cmp(&candidates[b.0].chunk.chunk_index)
-                })
-        });
-
-        let chunks = scored
+        let max_per_doc = Some(top_k.div_ceil(2).max(2));
+        let scored_items: Vec<(usize, f32, &str, &str)> = scored_pool
             .into_iter()
-            .take(top_k)
             .map(|(idx, score)| {
-                let c = &candidates[idx];
+                let (file, chunk) = candidates[idx];
+                (
+                    idx,
+                    score,
+                    chunk.content.as_str(),
+                    file.source_file.as_str(),
+                )
+            })
+            .collect();
+        let diversified = OryxTextChunker::deduplicate_and_diversify(
+            scored_items,
+            top_k,
+            0.78,
+            0.25,
+            max_per_doc,
+            |item| item.2,
+            |item| item.3,
+            |item| item.1,
+        );
+
+        let mut chunks: Vec<LocalRetrievedChunk> = diversified
+            .into_iter()
+            .map(|(idx, score, _, _)| {
+                let (file, chunk) = candidates[idx];
                 LocalRetrievedChunk {
-                    source_file: c.file.source_file.clone(),
-                    file_extension: c.file.file_extension.clone(),
-                    page_number: c.chunk.page_number,
-                    chunk_index: c.chunk.chunk_index,
+                    source_file: file.source_file.clone(),
+                    file_extension: file.file_extension.clone(),
+                    page_number: chunk.page_number,
+                    chunk_index: chunk.chunk_index,
                     score: (score * 10_000.0).round() / 10_000.0,
-                    content: c.chunk.content.clone(),
+                    content: chunk.content.clone(),
+                    section_title: chunk.section_title.clone(),
+                    source_reliability: chunk.source_reliability,
+                    verification_status: chunk.verification_status,
                 }
             })
             .collect();
+
+        // Stitch ±1 adjacent sibling chunk context within the same file & section for top 2 hits.
+        for hit in chunks.iter_mut().take(2) {
+            if let Some(file) = self.files.get(&hit.source_file) {
+                let prev_sib = hit.chunk_index.checked_sub(1).and_then(|prev_idx| {
+                    file.chunks
+                        .iter()
+                        .find(|c| c.chunk_index == prev_idx && c.section_title == hit.section_title)
+                        .map(|c| c.content.as_str())
+                });
+                let next_sib = hit.chunk_index.checked_add(1).and_then(|next_idx| {
+                    file.chunks
+                        .iter()
+                        .find(|c| c.chunk_index == next_idx && c.section_title == hit.section_title)
+                        .map(|c| c.content.as_str())
+                });
+                if prev_sib.is_some() || next_sib.is_some() {
+                    hit.content = OryxTextChunker::stitch_adjacent_context(
+                        &hit.content,
+                        prev_sib,
+                        next_sib,
+                        380,
+                    );
+                }
+            }
+        }
 
         Ok(LocalRetrieveResponse {
             status: "ok".to_string(),
@@ -547,6 +545,99 @@ impl LocalIndexStore {
             latency_ms: start.elapsed().as_millis() as u64,
         })
     }
+}
+
+/// Scores all local candidate chunks using dense cosine + BM25 RRF for a single query string.
+fn score_local_candidates(
+    query: &str,
+    candidates: &[(&IndexedLocalFile, &IndexedLocalChunk)],
+    doc_tokens: &[Vec<String>],
+    embeddings: EmbeddingEngine,
+) -> Vec<(usize, f32)> {
+    let query_vec = embeddings.embed(query);
+    let query_terms = tokenize_terms(query);
+
+    let vec_scores: Vec<f32> = candidates
+        .iter()
+        .map(|(_, chunk)| cosine_similarity(&query_vec, &chunk.embedding))
+        .collect();
+    let bm25_scores = score_bm25(&query_terms, doc_tokens);
+
+    let mut vec_indices: Vec<usize> = (0..candidates.len()).collect();
+    vec_indices.sort_by(|&a, &b| {
+        vec_scores[b]
+            .total_cmp(&vec_scores[a])
+            .then_with(|| {
+                candidates[a]
+                    .0
+                    .source_file
+                    .cmp(&candidates[b].0.source_file)
+            })
+            .then_with(|| {
+                candidates[a]
+                    .1
+                    .chunk_index
+                    .cmp(&candidates[b].1.chunk_index)
+            })
+    });
+    let mut vec_ranks = vec![usize::MAX; candidates.len()];
+    for (rank_idx, &cand_idx) in vec_indices.iter().enumerate() {
+        vec_ranks[cand_idx] = rank_idx + 1;
+    }
+
+    let mut lex_indices: Vec<usize> = (0..candidates.len())
+        .filter(|&i| bm25_scores[i] > 0.0)
+        .collect();
+    lex_indices.sort_by(|&a, &b| {
+        bm25_scores[b]
+            .total_cmp(&bm25_scores[a])
+            .then_with(|| {
+                candidates[a]
+                    .0
+                    .source_file
+                    .cmp(&candidates[b].0.source_file)
+            })
+            .then_with(|| {
+                candidates[a]
+                    .1
+                    .chunk_index
+                    .cmp(&candidates[b].1.chunk_index)
+            })
+    });
+    let mut lex_ranks = vec![None; candidates.len()];
+    for (rank_idx, &cand_idx) in lex_indices.iter().enumerate() {
+        lex_ranks[cand_idx] = Some(rank_idx + 1);
+    }
+
+    let mut scored: Vec<(usize, f32)> = Vec::new();
+    for idx in 0..candidates.len() {
+        if bm25_scores[idx] <= 0.0 && vec_scores[idx] < 0.12 {
+            continue;
+        }
+        let combined = OryxVectorMath::compute_normalized_rrf_score(
+            Some(vec_ranks[idx]),
+            lex_ranks[idx],
+            OryxVectorMath::RRF_SMOOTHING_K,
+        );
+        scored.push((idx, combined));
+    }
+
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| {
+                candidates[a.0]
+                    .0
+                    .source_file
+                    .cmp(&candidates[b.0].0.source_file)
+            })
+            .then_with(|| {
+                candidates[a.0]
+                    .1
+                    .chunk_index
+                    .cmp(&candidates[b.0].1.chunk_index)
+            })
+    });
+    scored
 }
 
 /// Computes SHA-256 hex digest for raw file bytes.
@@ -676,7 +767,7 @@ fn extract_pdf_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String>, Lo
     })?;
     Ok(pages
         .into_iter()
-        .map(|p| normalize_whitespace(&p))
+        .map(|p| normalize_page_preserving_lines(&p))
         .filter(|p| !p.is_empty())
         .collect())
 }
@@ -735,13 +826,13 @@ pub fn extract_docx_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String
                 if local == "t" || local == "delText" {
                     in_text_elem = true;
                 } else if local == "tab" {
-                    current_page.push(' ');
+                    current_page.push('\t');
                 } else if local == "br" {
                     let is_page_break = attributes
                         .iter()
                         .any(|a| a.name.local_name == "type" && a.value == "page");
                     if is_page_break {
-                        let trimmed = normalize_whitespace(&current_page);
+                        let trimmed = normalize_page_preserving_lines(&current_page);
                         if !trimmed.is_empty() {
                             pages.push(trimmed);
                         }
@@ -772,47 +863,51 @@ pub fn extract_docx_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String
         }
     }
 
-    let tail = normalize_whitespace(&current_page);
+    let tail = normalize_page_preserving_lines(&current_page);
     if !tail.is_empty() {
         pages.push(tail);
     }
     Ok(pages)
 }
 
-fn normalize_whitespace(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+/// Normalizes CRLF/NBSP and collapses horizontal space runs per line while preserving `\n`
+/// paragraph/heading/table structure and `\t` column delimiters.
+fn normalize_page_preserving_lines(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
 
-/// Splits extracted pages into sliding-window chunks `(chunk_index, page_number, content)`.
-fn chunk_pages(
-    pages: &[String],
-    chunk_words: usize,
-    overlap_words: usize,
-) -> Vec<(usize, u32, String)> {
-    let mut out = Vec::new();
-    let mut chunk_index = 0usize;
-    let step = chunk_words.saturating_sub(overlap_words).max(1);
-
-    for (page_idx, page_text) in pages.iter().enumerate() {
-        let words: Vec<&str> = page_text.split_whitespace().collect();
-        if words.is_empty() {
-            continue;
-        }
-        let page_num = (page_idx + 1) as u32;
-        let mut i = 0usize;
-        while i < words.len() {
-            let end = (i + chunk_words).min(words.len());
-            let content = words[i..end].join(" ");
-            out.push((chunk_index, page_num, content));
-            chunk_index += 1;
-            if end == words.len() {
-                break;
+    for line in lf.split('\n') {
+        // Collapse consecutive spaces/NBSPs while preserving `\t` tabs for tabular extraction.
+        let mut cleaned_line = String::with_capacity(line.len());
+        let mut prev_space = false;
+        for ch in line.trim().chars() {
+            if ch == ' ' || ch == '\u{00A0}' {
+                if !prev_space {
+                    cleaned_line.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                prev_space = false;
+                cleaned_line.push(ch);
             }
-            i += step;
+        }
+        let cleaned_line = cleaned_line.trim().to_string();
+        if cleaned_line.is_empty() {
+            blank_run += 1;
+            if !out_lines.is_empty() && blank_run <= 2 {
+                out_lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            out_lines.push(cleaned_line);
         }
     }
 
-    out
+    while out_lines.last().is_some_and(String::is_empty) {
+        out_lines.pop();
+    }
+    out_lines.join("\n")
 }
 
 fn tokenize_terms(text: &str) -> Vec<String> {
@@ -1035,5 +1130,124 @@ mod tests {
             file_extensions: vec![".exe".to_string()],
         };
         assert!(store.retrieve(&bad_ext_req, &engine).is_err());
+    }
+
+    #[test]
+    fn local_retrieve_comparison_subqueries_and_adjacent_stitching() {
+        let engine = EmbeddingEngine::new();
+        let mut store = LocalIndexStore::default();
+
+        let alpha_c0 = "Section 1: Alpha Plan\nAlpha tier costs $100 per month.";
+        let alpha_c1 = "Alpha tier includes 99.95% uptime SLA and 24/7 support.";
+        let beta_c0 =
+            "Section 2: Beta Plan\nBeta tier costs $250 per month with dedicated cluster.";
+
+        store.files.insert(
+            "alpha_contract.pdf".to_string(),
+            IndexedLocalFile {
+                source_file: "alpha_contract.pdf".to_string(),
+                file_extension: ".pdf".to_string(),
+                sha256: "h_alpha".to_string(),
+                chunks: vec![
+                    IndexedLocalChunk {
+                        chunk_index: 0,
+                        page_number: 1,
+                        content: alpha_c0.to_string(),
+                        embedding: engine.embed(alpha_c0),
+                        section_title: Some("Alpha Plan".to_string()),
+                        source_reliability: Some(SourceReliability::Primary),
+                        verification_status: Some(VerificationStatus::Verified),
+                    },
+                    IndexedLocalChunk {
+                        chunk_index: 1,
+                        page_number: 1,
+                        content: alpha_c1.to_string(),
+                        embedding: engine.embed(alpha_c1),
+                        section_title: Some("Alpha Plan".to_string()),
+                        source_reliability: Some(SourceReliability::Primary),
+                        verification_status: Some(VerificationStatus::Verified),
+                    },
+                ],
+            },
+        );
+        store.files.insert(
+            "beta_summary.docx".to_string(),
+            IndexedLocalFile {
+                source_file: "beta_summary.docx".to_string(),
+                file_extension: ".docx".to_string(),
+                sha256: "h_beta".to_string(),
+                chunks: vec![IndexedLocalChunk {
+                    chunk_index: 0,
+                    page_number: 1,
+                    content: beta_c0.to_string(),
+                    embedding: engine.embed(beta_c0),
+                    section_title: Some("Beta Plan".to_string()),
+                    source_reliability: Some(SourceReliability::Secondary),
+                    verification_status: Some(VerificationStatus::Unverified),
+                }],
+            },
+        );
+
+        let resp = store
+            .retrieve(
+                &LocalRetrieveRequest {
+                    query: "Compare Alpha Plan and Beta Plan".to_string(),
+                    top_k: 4,
+                    file_extensions: vec![".pdf".to_string(), ".docx".to_string()],
+                },
+                &engine,
+            )
+            .expect("comparison retrieve succeeds");
+        let files: HashSet<&str> = resp.chunks.iter().map(|c| c.source_file.as_str()).collect();
+        assert!(files.contains("alpha_contract.pdf"));
+        assert!(files.contains("beta_summary.docx"));
+        // Adjacent chunk 1 of same section should stitch into alpha_contract.pdf chunk 0.
+        let alpha_hit = resp
+            .chunks
+            .iter()
+            .find(|c| c.source_file == "alpha_contract.pdf")
+            .expect("alpha hit present");
+        assert!(
+            alpha_hit.content.contains("99.95% uptime SLA")
+                && alpha_hit.content.contains("$100 per month"),
+            "adjacent sibling context must stitch seamlessly: {}",
+            alpha_hit.content
+        );
+        assert_eq!(
+            alpha_hit.source_reliability,
+            Some(SourceReliability::Primary)
+        );
+        assert_eq!(
+            alpha_hit.verification_status,
+            Some(VerificationStatus::Verified)
+        );
+    }
+
+    #[test]
+    fn legacy_local_index_json_without_provenance_deserializes() {
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "embedding_model": DEFAULT_EMBEDDING_MODEL,
+            "embedding_dim": EMBEDDING_DIM,
+            "files": {
+                "doc.pdf": {
+                    "source_file": "doc.pdf",
+                    "file_extension": ".pdf",
+                    "sha256": "abc",
+                    "chunks": [{
+                        "chunk_index": 0,
+                        "page_number": 1,
+                        "content": "Legacy chunk text",
+                        "embedding": vec![0.0_f32; EMBEDDING_DIM]
+                    }]
+                }
+            }
+        });
+        let parsed: LocalIndexStore =
+            serde_json::from_value(legacy_json).expect("legacy index must deserialize");
+        let chunk = &parsed.files["doc.pdf"].chunks[0];
+        assert_eq!(chunk.section_title, None);
+        assert_eq!(chunk.source_reliability, None);
+        assert_eq!(chunk.verification_status, None);
     }
 }

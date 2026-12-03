@@ -86,6 +86,7 @@ async fn own_data_mode_uses_only_local_chunks_and_bypasses_cloud_db() {
         metadata: Some(ChunkMetadata {
             page_number: Some(2),
             source_file: "local_nda.docx".to_string(),
+            ..Default::default()
         }),
     };
 

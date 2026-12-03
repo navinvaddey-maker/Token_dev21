@@ -249,8 +249,8 @@ async fn d3_empty_but_healthy_kb_still_returns_not_found() {
 
 // ── D5 ────────────────────────────────────────────────────────────────────
 
-/// D5: retrieved knowledge in scenario mode must be rendered as clean markdown without
-/// XML <evidence_chunk> wrappers as requested by user.
+/// D5: retrieved knowledge in scenario mode must use unified `[F1]` XML fencing without
+/// legacy `<evidence_chunk>` wrappers or duplicated `### Key Evidence [i]` lines inside `<content>`.
 #[tokio::test]
 async fn d5_retrieved_evidence_clean_markdown_no_xml_tags() {
     let pool = migrated_pool().await;
@@ -287,8 +287,13 @@ async fn d5_retrieved_evidence_clean_markdown_no_xml_tags() {
 
     assert!(!resp.is_empty_knowledge);
     assert!(
-        resp.output_text.contains("### Key Evidence [1]"),
-        "Output must format evidence using clean markdown header"
+        resp.output_text
+            .contains("<chunk id=\"F1\" source=\"tenancy_act.pdf\""),
+        "Output must format evidence using unified [F1] chunk attributes"
+    );
+    assert!(
+        !resp.output_text.contains("### Key Evidence ["),
+        "Output must NOT duplicate provenance inside <content>"
     );
     assert!(
         !resp.output_text.contains("<evidence_chunk"),
@@ -298,6 +303,8 @@ async fn d5_retrieved_evidence_clean_markdown_no_xml_tags() {
         !resp.output_text.contains("</evidence_chunk>"),
         "Output must NOT contain </evidence_chunk> XML tags"
     );
+    assert_eq!(resp.grounding_facts.len(), 1);
+    assert_eq!(resp.grounding_facts[0].id, "F1");
 }
 
 // ── D6 ────────────────────────────────────────────────────────────────────
@@ -404,9 +411,8 @@ async fn d6_alias_does_not_leak_legal_doc_into_finance_scenario() {
 
 // ── D7 ────────────────────────────────────────────────────────────────────
 
-/// D7: Scenario output must be an actionable, structured prompt contract for an LLM
-/// rather than an internal QA debug dump. Verifies all required directive sections,
-/// grounded evidence formatting, tool schemas, and model tier selection.
+/// D7: Scenario output must be a single-pass, deduplicated, structured prompt contract
+/// with unified `[F1]` evidence fencing, executed-only tool findings, and deterministic model tiering.
 #[tokio::test]
 async fn d7_scenario_prompt_contract_has_actionable_prompt_structure() {
     let question =
@@ -434,37 +440,25 @@ async fn d7_scenario_prompt_contract_has_actionable_prompt_structure() {
         "Missing user prompt block header"
     );
 
-    // Must contain actionable prompt contract sections
+    // Must contain sequential, deduplicated prompt contract sections
     assert!(
         out.contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE"),
         "Missing role directive section"
     );
     assert!(
-        out.contains("# 2. USER SCENARIO OBJECTIVE"),
-        "Missing user scenario objective section"
-    );
-    assert!(
-        out.contains("# 3. VERIFIED GROUNDING EVIDENCE (INTERNAL KNOWLEDGE BASE)"),
-        "Missing grounded evidence section"
-    );
-    assert!(
-        out.contains("### Key Evidence [1]"),
-        "Must preserve Key Evidence [1] header (d5 invariant)"
-    );
-    assert!(
-        out.contains("# 4. OPERATIONAL CONSTRAINTS & GAP WARNINGS"),
+        out.contains("# 2. OPERATIONAL CONSTRAINTS & GAP WARNINGS"),
         "Missing constraints & gap section"
     );
     assert!(
-        out.contains("# 5. DETERMINISTIC TOOLS & RESOURCE CAPABILITIES"),
-        "Missing deterministic tools section"
+        out.contains("# 3. EXECUTED TOOL FINDINGS"),
+        "Missing executed tool findings section"
     );
     assert!(
-        out.contains("# 6. TARGET RESPONSE SCHEMA CONTRACT"),
+        out.contains("# 4. TARGET RESPONSE SCHEMA CONTRACT"),
         "Missing target schema section"
     );
     assert!(
-        out.contains("# 7. RECOMMENDED EXECUTION MODEL"),
+        out.contains("# 5. RECOMMENDED EXECUTION MODEL"),
         "Missing recommended execution model section"
     );
     assert!(
@@ -472,7 +466,27 @@ async fn d7_scenario_prompt_contract_has_actionable_prompt_structure() {
         "Missing model tier classification"
     );
     assert!(
-        out.contains("# 8. REGULATORY & COMPLIANCE DISCLAIMER"),
+        out.contains("# 6. DISCLAIMER"),
         "Missing compliance disclaimer section"
+    );
+    assert!(
+        out.contains("# USER SCENARIO OBJECTIVE"),
+        "Missing user scenario objective section"
+    );
+    assert!(
+        out.contains("# VERIFIED GROUNDING EVIDENCE"),
+        "Missing grounded evidence section"
+    );
+    assert!(
+        out.contains("<chunk id=\"F1\" source=\"tenancy_act.pdf\""),
+        "Missing unified F1 evidence chunk"
+    );
+    assert!(
+        !out.contains("<metadata_gaps>"),
+        "Duplicate metadata_gaps block must be eliminated"
+    );
+    assert!(
+        !out.contains("not executed"),
+        "Unexecuted tool noise must be eliminated"
     );
 }

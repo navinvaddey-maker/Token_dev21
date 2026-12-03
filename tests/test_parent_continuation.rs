@@ -365,6 +365,7 @@ async fn test_sl3_monotonic_fact_ids_preserved_across_rag_turns() {
             metadata: Some(ChunkMetadata {
                 source_file: "sla.pdf".to_string(),
                 page_number: Some(1),
+                ..Default::default()
             }),
         }]),
         ..Default::default()
@@ -413,6 +414,7 @@ async fn test_sl3_monotonic_fact_ids_preserved_across_rag_turns() {
                 metadata: Some(ChunkMetadata {
                     source_file: "db_spec.pdf".to_string(),
                     page_number: Some(2),
+                    ..Default::default()
                 }),
             },
             RagChunk {
@@ -422,6 +424,7 @@ async fn test_sl3_monotonic_fact_ids_preserved_across_rag_turns() {
                 metadata: Some(ChunkMetadata {
                     source_file: "sla.pdf".to_string(),
                     page_number: Some(1),
+                    ..Default::default()
                 }),
             },
         ]),
@@ -922,6 +925,7 @@ async fn test_harness_continuation_without_new_rag_keeps_turn1_f1_in_facts() {
             metadata: Some(ChunkMetadata {
                 source_file: "q3_report.pdf".to_string(),
                 page_number: Some(1),
+                ..Default::default()
             }),
         }]),
         ..Default::default()
@@ -1183,6 +1187,7 @@ async fn test_resolved_slots_turn2_never_collides_with_f1_rag_fact() {
             metadata: Some(ChunkMetadata {
                 source_file: "sla.pdf".to_string(),
                 page_number: Some(1),
+                ..Default::default()
             }),
         }]),
         ..Default::default()

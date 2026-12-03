@@ -352,6 +352,71 @@ impl RagStore {
         Ok(row.0)
     }
 
+    /// Fetches specific sibling `chunk_index` rows for a ready document scoped to `(tenant_id, user_id)`.
+    ///
+    /// Used by retrieval boundary-stitching so top hits include adjacent provisos/continuations
+    /// without violating tenant, user, or document readiness isolation.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on database query failure.
+    ///
+    /// # Panics
+    /// Never.
+    pub async fn fetch_adjacent_chunks_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        document_id: &str,
+        chunk_indices: &[i64],
+    ) -> Result<Vec<RagChunk>, sqlx::Error> {
+        // ARCH: §3.2 — enforce (user_id, tenant_id, document_id, status='ready') boundary on sibling lookup.
+        if chunk_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders: Vec<String> = (0..chunk_indices.len())
+            .map(|i| format!("${}", i + 4))
+            .collect();
+        let in_clause = placeholders.join(", ");
+        let query_str = format!(
+            "SELECT c.id, c.document_id, c.chunk_index, c.content, c.metadata, c.token_count,
+                    c.created_at, c.embedding_model, c.model_version
+             FROM rag_chunks c
+             JOIN rag_documents d ON c.document_id = d.id
+             WHERE d.user_id = $1 AND d.tenant_id = $2 AND c.document_id = $3
+               AND d.status = 'ready' AND c.chunk_index IN ({in_clause})
+             ORDER BY c.chunk_index ASC"
+        );
+        let mut q = sqlx::query_as::<_, AdjacentChunkRow>(&query_str)
+            .bind(user_id)
+            .bind(tenant_id)
+            .bind(document_id);
+        for &idx in chunk_indices {
+            q = q.bind(idx);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let metadata: Option<ChunkMetadata> = row
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| serde_json::from_str(m).ok());
+                RagChunk {
+                    id: row.id,
+                    document_id: row.document_id,
+                    chunk_index: row.chunk_index,
+                    content: row.content,
+                    embedding: None,
+                    metadata,
+                    token_count: row.token_count,
+                    created_at: row.created_at,
+                    embedding_model: row.embedding_model,
+                    model_version: row.model_version,
+                }
+            })
+            .collect())
+    }
+
     // ── Vector Search ──────────────────────────────────────────────────────
 
     /// Retrieve the top-K most similar chunks to the query embedding.
@@ -842,10 +907,21 @@ impl RagStore {
             .take(top_k.saturating_mul(2))
             .collect();
 
+        let has_dense_hits = !dense_results.is_empty();
         if sparse_results.is_empty() {
-            let mut res = dense_results;
-            res.truncate(top_k);
-            return Ok(res);
+            let max_per_doc = Some(top_k.div_ceil(2).max(2));
+            return Ok(
+                crate::utils::chunker::OryxTextChunker::deduplicate_and_diversify(
+                    dense_results,
+                    top_k,
+                    0.78,
+                    0.25,
+                    max_per_doc,
+                    |r| &r.chunk.content,
+                    |r| &r.chunk.document_id,
+                    |r| r.similarity_score,
+                ),
+            );
         }
 
         // Reciprocal Rank Fusion (RRF) with smoothing constant k = 60.0
@@ -858,27 +934,51 @@ impl RagStore {
             scores.insert(item.chunk.id.clone(), (rrf, item));
         }
 
+        let meaningful_terms = extract_meaningful_sparse_guard_terms(query_text);
         for (rank, item) in sparse_results.into_iter().enumerate() {
             let rrf = 1.0 / (k + (rank as f32) + 1.0);
             if let Some((score, _)) = scores.get_mut(&item.chunk.id) {
                 *score += rrf;
             } else {
+                // Quality guard: when dense hits exist, prevent noisy single-word FTS5 OR matches
+                // from bypassing semantic relevance unless they satisfy multi-term lexical overlap.
+                if has_dense_hits
+                    && !passes_sparse_only_quality_guard(&item.chunk.content, &meaningful_terms)
+                {
+                    continue;
+                }
                 scores.insert(item.chunk.id.clone(), (rrf, item));
             }
         }
 
-        let mut fused: Vec<(f32, SearchResult)> = scores.into_values().collect();
-        fused.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        fused.truncate(top_k);
-
-        Ok(fused
-            .into_iter()
+        let mut fused: Vec<SearchResult> = scores
+            .into_values()
             .map(|(score, mut res)| {
                 // Scale RRF score consistently with local.rs: (vec_rrf + lex_rrf) * (k * 0.5)
                 res.similarity_score = (score * (k * 0.5)).min(1.0);
                 res
             })
-            .collect())
+            .collect();
+        fused.sort_by(|a, b| {
+            b.similarity_score
+                .total_cmp(&a.similarity_score)
+                .then_with(|| a.chunk.document_id.cmp(&b.chunk.document_id))
+                .then_with(|| a.chunk.chunk_index.cmp(&b.chunk.chunk_index))
+        });
+
+        let max_per_doc = Some(top_k.div_ceil(2).max(2));
+        Ok(
+            crate::utils::chunker::OryxTextChunker::deduplicate_and_diversify(
+                fused,
+                top_k,
+                0.78,
+                0.25,
+                max_per_doc,
+                |r| &r.chunk.content,
+                |r| &r.chunk.document_id,
+                |r| r.similarity_score,
+            ),
+        )
     }
 
     // ── Retrieval Logging ──────────────────────────────────────────────────
@@ -1018,4 +1118,76 @@ struct ChunkSearchRow {
     domain: Option<String>,
     embedding_model: String,
     model_version: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct AdjacentChunkRow {
+    id: String,
+    document_id: String,
+    chunk_index: i64,
+    content: String,
+    metadata: Option<String>,
+    token_count: Option<i64>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    embedding_model: String,
+    model_version: String,
+}
+
+/// Extracts meaningful alphanumeric query terms (`len >= 3`, excluding common glue words)
+/// for gating sparse-only FTS5 candidates when dense matches are already present.
+fn extract_meaningful_sparse_guard_terms(query_text: &str) -> Vec<String> {
+    let mut terms: Vec<String> =
+        crate::utils::text::OryxTextMatcher::tokenize_alphanumeric_words(query_text)
+            .into_iter()
+            .filter(|w| {
+                w.len() >= 3
+                    && !matches!(
+                        w.as_str(),
+                        "the"
+                            | "and"
+                            | "for"
+                            | "with"
+                            | "that"
+                            | "this"
+                            | "from"
+                            | "what"
+                            | "how"
+                            | "when"
+                            | "where"
+                            | "which"
+                            | "are"
+                            | "was"
+                            | "were"
+                            | "not"
+                            | "but"
+                            | "can"
+                            | "will"
+                            | "has"
+                            | "have"
+                            | "into"
+                            | "about"
+                    )
+            })
+            .collect();
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// Returns `true` when `content` matches enough meaningful query terms (`>= min(2, terms.len())`)
+/// to justify admitting a sparse-only hit alongside existing dense hits.
+fn passes_sparse_only_quality_guard(content: &str, meaningful_terms: &[String]) -> bool {
+    if meaningful_terms.is_empty() {
+        return false;
+    }
+    let content_words: std::collections::HashSet<String> =
+        crate::utils::text::OryxTextMatcher::tokenize_alphanumeric_words(content)
+            .into_iter()
+            .collect();
+    let required = meaningful_terms.len().min(2);
+    let matches = meaningful_terms
+        .iter()
+        .filter(|t| content_words.contains(t.as_str()))
+        .count();
+    matches >= required
 }

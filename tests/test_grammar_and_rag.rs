@@ -35,12 +35,12 @@ fn test_derived_rag_context_facts_and_deduplication() {
         RagChunk {
             domain_tag: "pharma".into(),
             content: "[Source: company_plan.pdf, Page 4]\nSeries A closed at $12M. Phase II trial for XR-21 starts in Q3. Manufacturing is outsourced.".into(),
-            metadata: Some(ChunkMetadata { page_number: Some(4), source_file: "company_plan.pdf".into() }),
+            metadata: Some(ChunkMetadata { page_number: Some(4), source_file: "company_plan.pdf".into(), ..Default::default() }),
         },
         RagChunk {
             domain_tag: "pharma".into(),
             content: "[Source: company_plan.pdf, Page 5]\nSeries A closed at $12M. Phase II trial for XR-21 starts in Q3. CDMO agreement spans 18-month duration.".into(),
-            metadata: Some(ChunkMetadata { page_number: Some(5), source_file: "company_plan.pdf".into() }),
+            metadata: Some(ChunkMetadata { page_number: Some(5), source_file: "company_plan.pdf".into(), ..Default::default() }),
         }
     ];
 
@@ -85,6 +85,7 @@ fn test_g03_derived_rag_context_preserves_multi_chunk_provenance() {
             metadata: Some(ChunkMetadata {
                 page_number: Some(1),
                 source_file: "brochure.pdf".into(),
+                ..Default::default()
             }),
         },
         RagChunk {
@@ -93,6 +94,7 @@ fn test_g03_derived_rag_context_preserves_multi_chunk_provenance() {
             metadata: Some(ChunkMetadata {
                 page_number: Some(7),
                 source_file: "q3_audit_report.pdf".into(),
+                ..Default::default()
             }),
         },
         RagChunk {
@@ -101,6 +103,7 @@ fn test_g03_derived_rag_context_preserves_multi_chunk_provenance() {
             metadata: Some(ChunkMetadata {
                 page_number: Some(12),
                 source_file: "master_sla.pdf".into(),
+                ..Default::default()
             }),
         },
     ];

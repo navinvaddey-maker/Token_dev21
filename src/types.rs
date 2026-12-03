@@ -168,6 +168,8 @@ pub struct AlgorithmOutput {
     pub rendered_output: Option<String>,
 }
 
+pub use crate::rag::types::{SourceReliability, VerificationStatus};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RagChunk {
     pub domain_tag: String,
@@ -175,31 +177,57 @@ pub struct RagChunk {
     pub metadata: Option<ChunkMetadata>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Provenance and retrieval metadata attached to a pipeline [`RagChunk`].
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChunkMetadata {
+    /// 1-based page number inside the source document.
     pub page_number: Option<u32>,
+    /// Originating source filename or identifier.
     pub source_file: String,
+    /// Active section heading detected for this chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_title: Option<String>,
+    /// Source authority classification inferred for this chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_reliability: Option<SourceReliability>,
+    /// Verification status inferred for this chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<VerificationStatus>,
+    /// Hybrid or cosine retrieval similarity score in `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_score: Option<f32>,
+    /// 0-based chunk index inside the originating document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_index: Option<i64>,
+    /// Stable storage document identifier when retrieved from cloud RAG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
 }
 
 impl From<crate::rag::types::SearchResult> for RagChunk {
     /// Converts a retrieved RAG [`crate::rag::types::SearchResult`] into a pipeline [`RagChunk`].
     ///
-    /// Clamps negative `page_number` values to `0` before narrowing `i64` to `u32`.
+    /// Clamps negative `page_number` values to `0` before narrowing `i64` to `u32`, and forwards
+    /// provenance, section, reliability, verification, similarity, and index metadata.
     ///
     /// # Panics
     /// Never.
     fn from(res: crate::rag::types::SearchResult) -> Self {
+        let storage_meta = res.chunk.metadata.as_ref();
         Self {
             domain_tag: res.document_domain.unwrap_or_else(|| "general".to_string()),
             content: res.chunk.content,
             metadata: Some(ChunkMetadata {
-                page_number: res
-                    .chunk
-                    .metadata
-                    .as_ref()
+                page_number: storage_meta
                     .and_then(|m| m.page_number)
                     .map(|p| u32::try_from(p.max(0)).unwrap_or(0)),
                 source_file: res.document_filename,
+                section_title: storage_meta.and_then(|m| m.section_title.clone()),
+                source_reliability: storage_meta.and_then(|m| m.source_reliability),
+                verification_status: storage_meta.and_then(|m| m.verification_status),
+                similarity_score: Some(res.similarity_score),
+                chunk_index: Some(res.chunk.chunk_index),
+                document_id: Some(res.chunk.document_id),
             }),
         }
     }
@@ -534,9 +562,11 @@ mod tests {
                 embedding: None,
                 metadata: Some(StorageChunkMetadata {
                     page_number: Some(4),
-                    section_title: None,
+                    section_title: Some("Financial Highlights".to_string()),
                     char_offset_start: None,
                     char_offset_end: None,
+                    source_reliability: Some(SourceReliability::Primary),
+                    verification_status: Some(VerificationStatus::Verified),
                 }),
                 token_count: Some(4),
                 created_at: chrono::Utc::now(),
@@ -556,6 +586,21 @@ mod tests {
             meta.map(|m| m.source_file.as_str()),
             Some("annual_report.pdf")
         );
+        assert_eq!(
+            meta.and_then(|m| m.section_title.as_deref()),
+            Some("Financial Highlights")
+        );
+        assert_eq!(
+            meta.and_then(|m| m.source_reliability),
+            Some(SourceReliability::Primary)
+        );
+        assert_eq!(
+            meta.and_then(|m| m.verification_status),
+            Some(VerificationStatus::Verified)
+        );
+        assert_eq!(meta.and_then(|m| m.similarity_score), Some(0.91));
+        assert_eq!(meta.and_then(|m| m.chunk_index), Some(0));
+        assert_eq!(meta.and_then(|m| m.document_id.as_deref()), Some("d1"));
 
         // Negative page_number clamps safely to 0
         let sr_neg = SearchResult {
@@ -567,9 +612,7 @@ mod tests {
                 embedding: None,
                 metadata: Some(StorageChunkMetadata {
                     page_number: Some(-5),
-                    section_title: None,
-                    char_offset_start: None,
-                    char_offset_end: None,
+                    ..Default::default()
                 }),
                 token_count: Some(3),
                 created_at: chrono::Utc::now(),

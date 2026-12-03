@@ -1,4 +1,10 @@
+//! Core storage, embedding, ingestion, and provenance data contracts for cloud/local RAG.
+//!
+//! // ARCH: ARCHITECTURE.md §3.1, §3.2 — Canonical `RagDocument`, `RagChunk`, `ChunkMetadata`,
+//! // `SourceReliability`, and `VerificationStatus` contracts.
+
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 // ── Document ───────────────────────────────────────────────────────────────
 
@@ -60,13 +66,91 @@ pub struct RagChunk {
     pub model_version: String,
 }
 
+/// Source authority classification inferred from document filename and content provenance cues.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceReliability {
+    /// Authoritative primary source (e.g. statute, executed contract, audited filing, RFC/spec).
+    Primary,
+    /// Derivative or commentary source (e.g. summary, notes, memo, slide deck, review).
+    Secondary,
+    /// Source reliability could not be determined automatically.
+    #[default]
+    Unverified,
+}
+
+impl SourceReliability {
+    /// Returns the canonical `snake_case` string label for this reliability classification.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Secondary => "secondary",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+impl fmt::Display for SourceReliability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Verification status of a retrieved chunk's claims or text.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationStatus {
+    /// Derived from an authoritative primary source with no pending-verification markers.
+    Verified,
+    /// Explicitly flagged in source text as draft, under appeal, TBD, or pending verification.
+    PendingVerification,
+    /// Not yet verified against an authoritative primary record.
+    #[default]
+    Unverified,
+}
+
+impl VerificationStatus {
+    /// Returns the canonical `snake_case` string label for this verification status.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::PendingVerification => "pending_verification",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+impl fmt::Display for VerificationStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Metadata attached to each chunk for provenance tracking.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChunkMetadata {
+    /// 1-based page number inside the source document.
     pub page_number: Option<i64>,
+    /// Active section heading detected during boundary-aware chunking.
     pub section_title: Option<String>,
+    /// Inclusive UTF-8 byte offset start within the source page text.
     pub char_offset_start: Option<usize>,
+    /// Exclusive UTF-8 byte offset end within the source page text.
     pub char_offset_end: Option<usize>,
+    /// Source authority classification inferred for this chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_reliability: Option<SourceReliability>,
+    /// Verification status inferred for this chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<VerificationStatus>,
 }
 
 // ── Embedding ──────────────────────────────────────────────────────────────
@@ -86,15 +170,14 @@ pub fn embedding_to_bytes(embedding: &[f32]) -> Vec<u8> {
     embedding.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
-/// Deserializes bytes from SQLite BLOB back to Vec<f32>.
+/// Deserializes bytes from SQLite BLOB back to `Vec<f32>`.
+///
+/// # Panics
+/// Never.
+#[must_use]
 pub fn bytes_to_embedding(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| {
-            let arr: [u8; 4] = chunk.try_into().expect("chunk must be 4 bytes");
-            f32::from_le_bytes(arr)
-        })
-        .collect()
+    let (chunks, _) = bytes.as_chunks::<4>();
+    chunks.iter().copied().map(f32::from_le_bytes).collect()
 }
 
 // ── Search ─────────────────────────────────────────────────────────────────

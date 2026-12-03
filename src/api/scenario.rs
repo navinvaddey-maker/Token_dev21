@@ -32,6 +32,9 @@ pub struct ScenarioAskRequest {
     /// Local chunks supplied by the client companion when `data_source == "own"`.
     #[serde(default)]
     pub local_chunks: Option<Vec<crate::rag::local::LocalRetrievedChunk>>,
+    /// Optional detail level hint (`"auto"`, `"concise"`, or `"structured"`).
+    #[serde(default)]
+    pub detail_level: Option<String>,
 }
 
 /// Returns the available scenario domains and styles via `GET /api/scenario/registry`.
@@ -90,6 +93,12 @@ fn resolve_scenario_data_source(
                     metadata: Some(crate::types::ChunkMetadata {
                         page_number: Some(c.page_number),
                         source_file: c.source_file.trim().to_string(),
+                        section_title: c.section_title,
+                        source_reliability: c.source_reliability,
+                        verification_status: c.verification_status,
+                        similarity_score: Some(c.score),
+                        chunk_index: i64::try_from(c.chunk_index).ok(),
+                        document_id: None,
                     }),
                 });
             }
@@ -148,6 +157,15 @@ fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppErro
         }
     }
 
+    if let Some(ref dl) = req.detail_level {
+        let dl_lower = dl.trim().to_ascii_lowercase();
+        if !matches!(dl_lower.as_str(), "auto" | "concise" | "structured") {
+            return Err(AppError::Validation(format!(
+                "Invalid detail_level '{dl}'; expected one of: auto, concise, structured"
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -191,7 +209,7 @@ pub(crate) async fn scenario_ask(
 
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
-        state.scenario_router.route_and_execute_with_tenant(
+        state.scenario_router.route_and_execute_with_detail_level(
             &auth.tenant_id,
             &req.app_mode,
             req.domain.as_deref(),
@@ -204,6 +222,7 @@ pub(crate) async fn scenario_ask(
             &retriever,
             Some(&state.pipeline),
             scenario_source,
+            req.detail_level.as_deref(),
         ),
     )
     .await

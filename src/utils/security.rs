@@ -23,6 +23,167 @@ impl OryxSecuritySanitizer {
         "developer mode",
     ];
 
+    /// Decodes common HTML named and numeric character references in a single non-reentrant pass,
+    /// collapses non-breaking spaces (`\u{00A0}`) to ASCII spaces, and strips literal
+    /// non-whitespace control characters (`< 0x20` except `\t`/`\n`/`\r`, `0x7F`, and C1 `0x80..=0x9F`).
+    ///
+    /// Processes `&amp;` in the same single forward pass as `&lt;`, `&gt;`, and numeric entities
+    /// so double-encoded sequences such as `&amp;lt;` decode once to `&lt;` without double-unescaping.
+    /// Malformed or disallowed control-character numeric references (`< 0x20` except `\t`/`\n`,
+    /// `0x7F`, and C1 `0x80..=0x9F`) are preserved verbatim.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn normalize_html_entities(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let bytes = raw.as_bytes();
+        let mut idx = 0usize;
+
+        while idx < raw.len() {
+            let Some(ch) = raw[idx..].chars().next() else {
+                break;
+            };
+            if ch == '\u{00A0}' {
+                out.push(' ');
+                idx += ch.len_utf8();
+                continue;
+            }
+            let cp = ch as u32;
+            if (cp < 0x20 && ch != '\t' && ch != '\n' && ch != '\r')
+                || cp == 0x7F
+                || (0x80..=0x9F).contains(&cp)
+            {
+                idx += ch.len_utf8();
+                continue;
+            }
+            if ch == '&' {
+                if let Some((decoded, next_idx)) = Self::decode_single_entity(raw, bytes, idx) {
+                    out.push(if decoded == '\u{00A0}' { ' ' } else { decoded });
+                    idx = next_idx;
+                    continue;
+                }
+            }
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+        out
+    }
+
+    /// Attempts to decode one HTML entity starting at byte offset `start` (`raw[start..] == '&...'`).
+    ///
+    /// Returns `Some((decoded_char, next_byte_offset_after_semicolon))` on a valid entity, or `None`
+    /// if the reference is malformed, unknown, or targets a disallowed control character.
+    fn decode_single_entity(raw: &str, bytes: &[u8], start: usize) -> Option<(char, usize)> {
+        let search_end = (start + 16).min(bytes.len());
+        let mut semi_idx = None;
+        for (offset, &b) in bytes[start + 1..search_end].iter().enumerate() {
+            if b == b';' {
+                semi_idx = Some(start + 1 + offset);
+                break;
+            }
+            if b == b'&' || b.is_ascii_whitespace() {
+                return None;
+            }
+        }
+        let end = semi_idx?;
+        let inner = &raw[start + 1..end];
+        let decoded = match inner {
+            "nbsp" => ' ',
+            "rsquo" | "lsquo" | "apos" => '\'',
+            "ldquo" | "rdquo" | "quot" => '"',
+            "ndash" => '–',
+            "mdash" => '—',
+            "hellip" => '…',
+            "sect" => '§',
+            "copy" => '©',
+            "reg" => '®',
+            "trade" => '™',
+            "lt" => '<',
+            "gt" => '>',
+            // `&amp;` advances past `;` in one pass, preventing `&amp;lt;` double-unescaping.
+            "amp" => '&',
+            _ if inner.starts_with('#') => {
+                let num_part = &inner[1..];
+                let cp = if let Some(hex) = num_part
+                    .strip_prefix('x')
+                    .or_else(|| num_part.strip_prefix('X'))
+                {
+                    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    num_part.parse::<u32>().ok()?
+                };
+                if (cp < 0x20 && cp != 0x09 && cp != 0x0A)
+                    || cp == 0x7F
+                    || (0x80..=0x9F).contains(&cp)
+                {
+                    return None;
+                }
+                char::from_u32(cp)?
+            }
+            _ => return None,
+        };
+        Some((decoded, end + 1))
+    }
+
+    /// Normalizes HTML entities, preserves line breaks and Markdown/table row structure (collapsing
+    /// horizontal whitespace per line and capping blank runs at 2 blank lines), trims outer
+    /// whitespace, and escapes `&`, `<`, `>` to block XML fence breakouts while keeping natural
+    /// quotes and apostrophes intact for clean LLM prose.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn escape_xml_body_text(raw: &str) -> String {
+        let normalized = Self::normalize_html_entities(raw);
+        let lf = normalized.replace("\r\n", "\n").replace('\r', "\n");
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut blank_run = 0usize;
+
+        for line in lf.split('\n') {
+            let collapsed_line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed_line.is_empty() {
+                blank_run += 1;
+                if !out_lines.is_empty() && blank_run <= 2 {
+                    out_lines.push(String::new());
+                }
+            } else {
+                blank_run = 0;
+                out_lines.push(collapsed_line);
+            }
+        }
+        while out_lines.last().is_some_and(String::is_empty) {
+            out_lines.pop();
+        }
+
+        out_lines
+            .join("\n")
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    /// Normalizes HTML entities, collapses all whitespace to single ASCII spaces, and escapes
+    /// `&`, `<`, `>` for single-line untrusted prose such as questions and gap descriptions.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn escape_xml_inline_text(raw: &str) -> String {
+        let normalized = Self::normalize_html_entities(raw);
+        let collapsed: String = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
     /// Collapses whitespace and escapes `&`, `<`, `>`, `"`, and `'` inside untrusted strings so
     /// embedded tags such as `</facts>` or attribute breakouts cannot escape XML fences.
     ///
@@ -135,5 +296,65 @@ mod tests {
         assert!(!contains_prompt_injection(
             "Quarterly revenue rose 12.5% year-over-year."
         ));
+    }
+
+    #[test]
+    fn test_normalize_html_entities_named_and_nbsp() {
+        let raw = "Sec.\u{00A0}138&nbsp;&mdash; &lsquo;cheque&rsquo; &ldquo;dishonour&rdquo; &ndash; &hellip; &sect;5 &copy;&reg;&trade; &apos;ok&apos; &quot;hi&quot;";
+        assert_eq!(
+            OryxSecuritySanitizer::normalize_html_entities(raw),
+            "Sec. 138 — 'cheque' \"dishonour\" – … §5 ©®™ 'ok' \"hi\""
+        );
+    }
+
+    #[test]
+    fn test_normalize_html_entities_numeric_and_malformed() {
+        let raw = "It&#8217;s &#x2019;valid&#X2019; &#39;a&#x27; &#0; &#13; &#x7F; &#128; &#x9F; &#99999999; &#xZZZ; &unknown;";
+        assert_eq!(
+            OryxSecuritySanitizer::normalize_html_entities(raw),
+            "It’s ’valid’ 'a' &#0; &#13; &#x7F; &#128; &#x9F; &#99999999; &#xZZZ; &unknown;"
+        );
+        // Tab and newline numeric refs are permitted; literal C0/DEL/C1 control chars are stripped
+        assert_eq!(
+            OryxSecuritySanitizer::normalize_html_entities("a&#9;b&#10;c\x00\x07\x7F\u{0085}d"),
+            "a\tb\ncd"
+        );
+    }
+
+    #[test]
+    fn test_normalize_html_entities_prevents_double_unescaping() {
+        assert_eq!(
+            OryxSecuritySanitizer::normalize_html_entities("&amp;lt;script&amp;gt;"),
+            "&lt;script&gt;"
+        );
+        assert_eq!(
+            OryxSecuritySanitizer::normalize_html_entities("&#38;lt;"),
+            "&lt;"
+        );
+        assert_eq!(
+            OryxSecuritySanitizer::normalize_html_entities("&amp;#8217;"),
+            "&#8217;"
+        );
+    }
+
+    #[test]
+    fn test_escape_xml_body_and_inline_block_breakout_preserve_prose() {
+        let raw = "  Line 1 & 'quotes' \"ok\"\r\n\r\n\r\n\r\nLine 2 | col &lt;tag&gt;\n</content></chunk></context>  ";
+        let body = OryxSecuritySanitizer::escape_xml_body_text(raw);
+        assert_eq!(
+            body,
+            "Line 1 &amp; 'quotes' \"ok\"\n\n\nLine 2 | col &lt;tag&gt;\n&lt;/content&gt;&lt;/chunk&gt;&lt;/context&gt;"
+        );
+        assert!(!body.contains("</content>"));
+        assert!(!body.contains("</chunk>"));
+        assert!(!body.contains("</context>"));
+
+        let inline = OryxSecuritySanitizer::escape_xml_inline_text(
+            "  Compare A &amp; B\n\n<script>alert('x')</script>  ",
+        );
+        assert_eq!(
+            inline,
+            "Compare A &amp; B &lt;script&gt;alert('x')&lt;/script&gt;"
+        );
     }
 }

@@ -2088,6 +2088,7 @@ mod tests {
                     metadata: Some(ChunkMetadata {
                         source_file: "q3_report.pdf".to_string(),
                         page_number: Some(4),
+                        ..Default::default()
                     }),
                 },
                 RagChunk {
@@ -2096,6 +2097,7 @@ mod tests {
                     metadata: Some(ChunkMetadata {
                         source_file: "press_release.pdf".to_string(),
                         page_number: Some(1),
+                        ..Default::default()
                     }),
                 },
             ]),

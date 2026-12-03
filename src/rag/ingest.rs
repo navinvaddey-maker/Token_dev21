@@ -18,6 +18,7 @@ use super::types::{
     DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION,
 };
 use crate::npae::aggressive::config::{ConfigHandle, UnifiedConfig};
+use crate::utils::chunker::{ChunkingOptions, OryxTextChunker};
 
 /// RAII drop guard guaranteeing that a temporary file is deleted on exit, return, or panic.
 struct TempFileGuard {
@@ -202,6 +203,7 @@ impl DocumentIngester {
         }
 
         let sanitized_filename = sanitize_upload_filename(filename);
+        let filename_for_chunking = sanitized_filename.clone();
 
         // Calculate SHA-256 content hash
         let content_hash = crate::utils::hash::OryxHasher::compute_sha256_hex_digest(bytes);
@@ -330,7 +332,7 @@ impl DocumentIngester {
                     detect_domain(&first_two_pages_text, unified_cfg_opt.as_deref());
 
                 // Chunk the text and embed in bounded batches with cooperative cancellation
-                let mut chunks = chunk_text(&pages, &config_clone);
+                let mut chunks = chunk_text(&pages, &filename_for_chunking, &config_clone);
                 const EMBED_BATCH_SIZE: usize = 32;
                 for batch in chunks.chunks_mut(EMBED_BATCH_SIZE) {
                     if cancelled_worker.load(std::sync::atomic::Ordering::Relaxed) {
@@ -501,107 +503,50 @@ pub fn detect_domain(text: &str, config: Option<&UnifiedConfig>) -> Option<Strin
     best_domain
 }
 
-/// Chunking function using standard word splitting and sliding window
-fn chunk_text(pages: &[String], config: &ChunkingConfig) -> Vec<RagChunk> {
-    let mut chunks = Vec::new();
-    let mut chunk_index = 0;
+/// Boundary-aware chunking backed by [`OryxTextChunker::chunk_pages`].
+///
+/// Preserves sentence, citation, paragraph, and table boundaries while attaching active
+/// `section_title`, UTF-8 byte offsets, `source_reliability`, and `verification_status`.
+///
+/// # Panics
+/// Never.
+fn chunk_text(pages: &[String], source_file: &str, config: &ChunkingConfig) -> Vec<RagChunk> {
+    let target_words = config.chunk_size_tokens.max(1);
+    let max_words = target_words
+        .saturating_add((target_words * 3) / 10)
+        .max(target_words);
+    let opts = ChunkingOptions {
+        target_words,
+        max_words,
+        overlap_words: config.overlap_tokens,
+        min_chunk_words: 12,
+    };
 
-    for (page_idx, page_text) in pages.iter().enumerate() {
-        let page_num = (page_idx + 1) as i64;
-
-        // Split page text into words with start/end character offsets
-        let mut words = Vec::new();
-        let mut start_idx = None;
-        for (i, c) in page_text.char_indices() {
-            if c.is_whitespace() {
-                if let Some(start) = start_idx {
-                    words.push((start, i, &page_text[start..i]));
-                    start_idx = None;
-                }
-            } else if start_idx.is_none() {
-                start_idx = Some(i);
-            }
-        }
-        if let Some(start) = start_idx {
-            words.push((start, page_text.len(), &page_text[start..]));
-        }
-
-        if words.is_empty() {
-            continue;
-        }
-
-        let chunk_size = config.chunk_size_tokens;
-        let overlap = config.overlap_tokens;
-
-        let mut i = 0;
-        while i < words.len() {
-            let end = std::cmp::min(i + chunk_size, words.len());
-            let chunk_words = &words[i..end];
-
-            let chunk_content = chunk_words
-                .iter()
-                .map(|(_, _, w)| *w)
-                .collect::<Vec<_>>()
-                .join(" ");
-
-            let char_offset_start = chunk_words.first().map(|(s, _, _)| *s).unwrap_or(0);
-            let char_offset_end = chunk_words.last().map(|(_, e, _)| *e).unwrap_or(0);
-
-            let section_title = detect_section_title(&chunk_content);
-
+    OryxTextChunker::chunk_pages(pages, source_file, &opts)
+        .into_iter()
+        .map(|draft| {
             let metadata = ChunkMetadata {
-                page_number: Some(page_num),
-                section_title,
-                char_offset_start: Some(char_offset_start),
-                char_offset_end: Some(char_offset_end),
+                page_number: Some(i64::from(draft.page_number)),
+                section_title: draft.section_title,
+                char_offset_start: Some(draft.char_offset_start),
+                char_offset_end: Some(draft.char_offset_end),
+                source_reliability: Some(draft.source_reliability),
+                verification_status: Some(draft.verification_status),
             };
-
-            let chunk = RagChunk {
+            RagChunk {
                 id: Uuid::new_v4().to_string(),
                 document_id: String::new(), // Filled by caller
-                chunk_index: chunk_index as i64,
-                content: chunk_content,
+                chunk_index: i64::try_from(draft.chunk_index).unwrap_or(i64::MAX),
+                content: draft.content,
                 embedding: None, // Filled by caller
                 metadata: Some(metadata),
-                token_count: Some(chunk_words.len() as i64),
+                token_count: Some(i64::try_from(draft.word_count).unwrap_or(i64::MAX)),
                 created_at: chrono::Utc::now(),
                 embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
                 model_version: DEFAULT_MODEL_VERSION.to_string(),
-            };
-
-            chunks.push(chunk);
-            chunk_index += 1;
-
-            if end == words.len() {
-                break;
             }
-
-            if chunk_size > overlap {
-                i += chunk_size - overlap;
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    chunks
-}
-
-/// Simple heuristic to extract section header from chunk content
-fn detect_section_title(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.len() < 60
-            && (trimmed.chars().next()?.is_uppercase() || trimmed.to_uppercase() == trimmed)
-        {
-            return Some(trimmed.to_string());
-        }
-        break;
-    }
-    None
+        })
+        .collect()
 }
 
 #[cfg(test)]

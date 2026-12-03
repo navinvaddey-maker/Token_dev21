@@ -2150,6 +2150,7 @@ async fn test_phase_abc_llm_output_blueprint_entity_preservation_and_model_famil
             metadata: Some(ChunkMetadata {
                 page_number: Some(7),
                 source_file: "q3_audit.pdf".into(),
+                ..Default::default()
             }),
         }]),
         ..Default::default()

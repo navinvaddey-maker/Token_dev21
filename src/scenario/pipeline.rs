@@ -1,24 +1,71 @@
+//! Deterministic Scenario & Regular pipeline components: parser, schema-driven gap engine,
+//! executed-only local tools, `EvidenceBundle` conflict detection, and prompt composition.
+//!
+//! // ARCH: ARCHITECTURE.md §1.4, §2.1, §5 (GAP-42), §6.6 — Replaces static switch-based gaps,
+//! // unexecuted tool stubs, and duplicate prompt wrappers with composable, schema-driven stages.
+
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use super::registry::{ScenarioDomainConfig, ScenarioStyleConfig};
+use super::prompt_builder::{
+    classify_query_complexity, DetailLevelOverride, ExecutedToolResult, GapFinding,
+    QueryComplexity, ScenarioPromptBuilder, ScenarioPromptInput,
+};
+use super::registry::{
+    GapRuleApplicability, GapRuleSpec, GapSeverity, ScenarioDomainConfig, ScenarioStyleConfig,
+};
+use crate::npae::aggressive::rag_context::DerivedFact;
+use crate::npae::aggressive::structurer::{
+    EvidenceBundle, EvidenceConflict, PromptBudget, Provenance,
+};
+use crate::npae::grounding::verifier::{sanitize_untrusted_fact, NumberedFact};
+use crate::rag::types::{SourceReliability, VerificationStatus};
 use crate::types::RagChunk;
+use crate::utils::security::OryxSecuritySanitizer;
+use crate::utils::text::OryxTextMatcher;
 
+/// Unified response contract returned by Scenario and Regular Ask RAG pipelines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenarioResponse {
+    /// Execution mode (`"Scenario"` or `"Regular"`).
     pub mode: String,
-    pub selection: String, // Domain key or Style key
+    /// Selected domain key (Scenario) or style key (Regular).
+    pub selection: String,
+    /// Rendered System + User prompt contract (or `"Not found in the internal knowledge base"`).
     pub output_text: String,
+    /// Provenance-rich citation strings (`[F1]: ...`).
     pub citations: Vec<String>,
+    /// Namespaces searched during retrieval.
     pub searched_namespaces: Vec<String>,
+    /// Exclusive data source badge (`internal knowledge base` vs `own local folder only`).
     pub source_badge: String,
+    /// `true` when zero relevant chunks were retrieved.
     pub is_empty_knowledge: bool,
+    /// Non-fatal operational warnings (e.g., web search refusal).
     pub warnings: Vec<String>,
+    /// Unified `[F1]..[Fn]` grounding facts aligned 1-to-1 with rendered `<chunk>` IDs.
+    #[serde(default)]
+    pub grounding_facts: Vec<NumberedFact>,
+    /// Resolved adaptive complexity tier (`"direct_lookup"`, `"standard_analysis"`, `"complex_analysis"`).
+    #[serde(default)]
+    pub complexity_tier: String,
+    /// Deterministic numeric/metric contradictions detected across retrieved chunks.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
 }
 
+/// Deterministic query token analyzer for Scenario intake.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioParser;
+
 impl ScenarioParser {
+    /// Extracts salient intent tokens and produces a compact parser summary string.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
     pub fn parse(input: &str, domain: &ScenarioDomainConfig) -> String {
         let clean_tokens: Vec<&str> = input
             .split(|c: char| !c.is_alphanumeric())
@@ -71,225 +118,546 @@ impl ScenarioParser {
             }
         }
         key_terms.dedup();
-        let sample = if !key_terms.is_empty() {
+        let sample = if key_terms.is_empty() {
+            String::new()
+        } else {
             format!(
                 "; focus tokens: [{}]",
                 key_terms
                     .iter()
                     .take(4)
-                    .cloned()
+                    .copied()
                     .collect::<Vec<&str>>()
                     .join(", ")
             )
-        } else {
-            String::new()
         };
 
         format!(
-            "[Scenario_Parser:{}] Extracted intent and structured inputs for domain '{}' ({} tokens{})",
-            domain.parser, domain.key, token_count, sample
+            "[Scenario_Parser:{}] Extracted intent and structured inputs for domain '{}' ({token_count} tokens{sample})",
+            domain.parser, domain.key
         )
     }
 }
 
+/// Schema-driven contextual completeness and parameter gap evaluator.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioGapCheck;
+
 impl ScenarioGapCheck {
-    pub fn evaluate(input: &str, domain: &ScenarioDomainConfig) -> (bool, Vec<String>) {
-        let mut gaps = Vec::new();
-        let input_lower = input.to_lowercase();
-        let input_words: Vec<&str> = input_lower
+    /// Evaluates schema-driven `gap_rule_specs` from `domain` using whole-word/phrase boundary
+    /// matching, applicability gating (`ExcludeOnLookup`, `WhenTriggersPresent`), geography
+    /// satisfaction, and retrieved-context satisfaction.
+    ///
+    /// Falls back to synthesized specs from `domain.gap_check_rules` when `gap_rule_specs` is empty.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn evaluate_contextual(
+        input: &str,
+        domain: &ScenarioDomainConfig,
+        geography: Option<&str>,
+        chunks: &[RagChunk],
+        complexity: QueryComplexity,
+    ) -> (bool, Vec<GapFinding>) {
+        let synthesized;
+        let specs: &[GapRuleSpec] = if domain.gap_rule_specs.is_empty() {
+            synthesized = synthesize_legacy_gap_specs(&domain.gap_check_rules);
+            &synthesized
+        } else {
+            &domain.gap_rule_specs
+        };
+
+        let input_lower = input.to_ascii_lowercase();
+        let input_word_count = input_lower
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
+            .count();
+        let has_geography = geography.is_some_and(|g| !g.trim().is_empty());
+        let chunk_lowers: Vec<String> = chunks
+            .iter()
+            .map(|c| c.content.to_ascii_lowercase())
             .collect();
-        let word_count = input_words.len();
 
-        for rule in &domain.gap_check_rules {
-            match rule.as_str() {
-                "clause_completeness" => {
-                    if word_count < 6 {
-                        gaps.push(format!("Rule '{}': input detail ({} words) below minimum threshold for clause completeness", rule, word_count));
-                    }
+        let mut findings = Vec::new();
+
+        for spec in specs {
+            match spec.applicability {
+                GapRuleApplicability::ExcludeOnLookup
+                    if complexity == QueryComplexity::DirectLookup =>
+                {
+                    continue;
                 }
-                "jurisdiction_check" => {
-                    let known_jurisdictions = [
-                        "india",
-                        "court",
-                        "delhi",
-                        "kerala",
-                        "tamil nadu",
-                        "andhra",
-                        "telangana",
-                        "karnataka",
-                        "maharashtra",
-                        "federal",
-                        "california",
-                        "delaware",
-                        "england",
-                    ];
-                    let has_match = known_jurisdictions.iter().any(|&j| {
-                        if j.contains(' ') {
-                            input_lower.contains(j)
-                        } else {
-                            input_words.contains(&j)
-                        }
-                    }) || input_words.iter().any(|&w| {
-                        w == "act"
-                            || w == "state"
-                            || w == "statute"
-                            || w == "code"
-                            || w == "uk"
-                            || w == "us"
+                GapRuleApplicability::WhenTriggersPresent => {
+                    let triggered = spec.trigger_terms.iter().any(|term| {
+                        OryxTextMatcher::contains_whole_word_or_phrase(
+                            &input_lower,
+                            &term.to_ascii_lowercase(),
+                        )
                     });
+                    if !triggered {
+                        continue;
+                    }
+                }
+                GapRuleApplicability::Always | GapRuleApplicability::ExcludeOnLookup => {}
+            }
 
-                    if !has_match {
-                        gaps.push(format!("Rule '{}': jurisdiction or governing territory not explicitly specified in scenario", rule));
+            if spec.satisfied_by_geography && has_geography {
+                continue;
+            }
+
+            if let Some(min_words) = spec.min_words {
+                let context_satisfies_min = spec.satisfied_by_context && !chunks.is_empty();
+                if min_words > 0 && input_word_count < min_words && !context_satisfies_min {
+                    findings.push(GapFinding {
+                        rule_id: spec.id.clone(),
+                        message: format!(
+                            "{} ({input_word_count} words < {min_words} min)",
+                            spec.description
+                        ),
+                        severity: spec.severity,
+                    });
+                    continue;
+                }
+            }
+
+            if !spec.satisfaction_terms.is_empty() {
+                let satisfied_in_query = spec.satisfaction_terms.iter().any(|term| {
+                    OryxTextMatcher::contains_whole_word_or_phrase(
+                        &input_lower,
+                        &term.to_ascii_lowercase(),
+                    )
+                });
+                let satisfied_in_chunks = spec.satisfied_by_context
+                    && chunk_lowers.iter().any(|cl| {
+                        spec.satisfaction_terms.iter().any(|term| {
+                            OryxTextMatcher::contains_whole_word_or_phrase(
+                                cl,
+                                &term.to_ascii_lowercase(),
+                            )
+                        })
+                    });
+                if !satisfied_in_query && !satisfied_in_chunks {
+                    findings.push(GapFinding {
+                        rule_id: spec.id.clone(),
+                        message: spec.description.clone(),
+                        severity: spec.severity,
+                    });
+                }
+            }
+        }
+
+        (findings.is_empty(), findings)
+    }
+
+    /// Backward-compatible gap check wrapper evaluating `domain` rules with `StandardAnalysis`
+    /// complexity and no geography/context chunks.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn evaluate(input: &str, domain: &ScenarioDomainConfig) -> (bool, Vec<String>) {
+        let (ok, findings) =
+            Self::evaluate_contextual(input, domain, None, &[], QueryComplexity::StandardAnalysis);
+        let formatted = findings
+            .into_iter()
+            .map(|f| format!("Rule '{}': {}", f.rule_id, f.message))
+            .collect();
+        (ok, formatted)
+    }
+}
+
+fn synthesize_legacy_gap_specs(rule_ids: &[String]) -> Vec<GapRuleSpec> {
+    rule_ids
+        .iter()
+        .map(|id| match id.as_str() {
+            "clause_completeness" => GapRuleSpec {
+                id: id.clone(),
+                description: "Query may lack factual detail for complete clause analysis".into(),
+                applicability: GapRuleApplicability::ExcludeOnLookup,
+                trigger_terms: vec![],
+                satisfaction_terms: vec![],
+                satisfied_by_geography: false,
+                satisfied_by_context: true,
+                severity: GapSeverity::Low,
+                min_words: Some(6),
+            },
+            "jurisdiction_check" => GapRuleSpec {
+                id: id.clone(),
+                description: "Jurisdiction or governing territory not specified".into(),
+                applicability: GapRuleApplicability::ExcludeOnLookup,
+                trigger_terms: vec![],
+                satisfaction_terms: vec![
+                    "jurisdiction".into(),
+                    "governing law".into(),
+                    "state".into(),
+                    "federal".into(),
+                    "statute".into(),
+                    "act".into(),
+                    "code".into(),
+                    "court".into(),
+                    "india".into(),
+                    "us".into(),
+                    "uk".into(),
+                    "eu".into(),
+                    "california".into(),
+                    "delaware".into(),
+                    "england".into(),
+                    "delhi".into(),
+                    "kerala".into(),
+                    "tamil nadu".into(),
+                    "andhra".into(),
+                    "telangana".into(),
+                    "karnataka".into(),
+                    "maharashtra".into(),
+                ],
+                satisfied_by_geography: true,
+                satisfied_by_context: true,
+                severity: GapSeverity::Medium,
+                min_words: None,
+            },
+            "liability_cap" => GapRuleSpec {
+                id: id.clone(),
+                description: "Financial bounds or liability cap parameters not specified".into(),
+                applicability: GapRuleApplicability::WhenTriggersPresent,
+                trigger_terms: vec![
+                    "contract".into(),
+                    "agreement".into(),
+                    "indemnity".into(),
+                    "indemnification".into(),
+                    "liability".into(),
+                    "damages".into(),
+                    "cap".into(),
+                ],
+                satisfaction_terms: vec![
+                    "liability cap".into(),
+                    "cap".into(),
+                    "limit".into(),
+                    "maximum".into(),
+                    "damages".into(),
+                    "usd".into(),
+                    "inr".into(),
+                    "rs".into(),
+                    "penalty".into(),
+                    "consideration".into(),
+                ],
+                satisfied_by_geography: false,
+                satisfied_by_context: true,
+                severity: GapSeverity::Medium,
+                min_words: None,
+            },
+            _ => GapRuleSpec {
+                id: id.clone(),
+                description: format!("Required scenario parameter '{id}' may be incomplete"),
+                applicability: GapRuleApplicability::Always,
+                trigger_terms: vec![],
+                satisfaction_terms: vec![],
+                satisfied_by_geography: false,
+                satisfied_by_context: true,
+                severity: GapSeverity::Low,
+                min_words: Some(1),
+            },
+        })
+        .collect()
+}
+
+/// Trait implemented by deterministic offline tools registered in [`ScenarioToolRouter`].
+pub trait ScenarioToolExecutor: Send + Sync {
+    /// Canonical tool identifier emitted in [`ExecutedToolResult::tool_name`].
+    fn name(&self) -> &'static str;
+
+    /// Executes the tool deterministically against retrieved `chunks`, returning `None` when no
+    /// concrete findings are produced (so unapplicable tools never pollute prompts).
+    fn execute(
+        &self,
+        domain: &ScenarioDomainConfig,
+        query: &str,
+        chunks: &[RagChunk],
+    ) -> Option<String>;
+}
+
+/// Deterministic source, page, section, and provenance indexer over retrieved chunks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CitationIndexerTool;
+
+impl ScenarioToolExecutor for CitationIndexerTool {
+    fn name(&self) -> &'static str {
+        "internal_citation_indexer"
+    }
+
+    fn execute(
+        &self,
+        _domain: &ScenarioDomainConfig,
+        _query: &str,
+        chunks: &[RagChunk],
+    ) -> Option<String> {
+        if chunks.is_empty() {
+            return None;
+        }
+
+        let mut pages_by_source: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut sections: Vec<String> = Vec::new();
+        let mut seen_sections: HashSet<String> = HashSet::new();
+        let mut primary_count = 0usize;
+        let mut secondary_count = 0usize;
+        let mut verified_count = 0usize;
+        let mut pending_count = 0usize;
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let meta = chunk.metadata.as_ref();
+            let src = meta
+                .map(|m| m.source_file.trim())
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| format!("Doc-{}", idx + 1), str::to_string);
+            let page = meta.and_then(|m| m.page_number).unwrap_or(1);
+            pages_by_source.entry(src).or_default().push(page);
+
+            if let Some(sec) = meta
+                .and_then(|m| m.section_title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if seen_sections.insert(sec.to_ascii_lowercase()) && sections.len() < 4 {
+                    sections.push(sec.to_string());
+                }
+            }
+            if let Some(rel) = meta.and_then(|m| m.source_reliability) {
+                match rel {
+                    SourceReliability::Primary => primary_count += 1,
+                    SourceReliability::Secondary => secondary_count += 1,
+                    SourceReliability::Unverified => {}
+                }
+            }
+            if let Some(ver) = meta.and_then(|m| m.verification_status) {
+                match ver {
+                    VerificationStatus::Verified => verified_count += 1,
+                    VerificationStatus::PendingVerification => pending_count += 1,
+                    VerificationStatus::Unverified => {}
+                }
+            }
+        }
+
+        let source_summaries: Vec<String> = pages_by_source
+            .into_iter()
+            .map(|(src, mut pages)| {
+                pages.sort_unstable();
+                pages.dedup();
+                match (pages.first(), pages.last()) {
+                    (Some(&first), Some(&last)) if first == last => format!("{src} (p.{first})"),
+                    (Some(&first), Some(&last)) => format!("{src} (p.{first}-{last})"),
+                    _ => src,
+                }
+            })
+            .collect();
+
+        let mut parts = vec![format!("Sources: {}", source_summaries.join(", "))];
+        if !sections.is_empty() {
+            parts.push(format!("Sections: [{}]", sections.join("; ")));
+        }
+        let mut prov_parts = Vec::new();
+        if primary_count > 0 {
+            prov_parts.push(format!("{primary_count} primary"));
+        }
+        if secondary_count > 0 {
+            prov_parts.push(format!("{secondary_count} secondary"));
+        }
+        if verified_count > 0 {
+            prov_parts.push(format!("{verified_count} verified"));
+        }
+        if pending_count > 0 {
+            prov_parts.push(format!("{pending_count} pending_verification"));
+        }
+        if !prov_parts.is_empty() {
+            parts.push(format!("Provenance: {}", prov_parts.join(", ")));
+        }
+
+        Some(parts.join(" | "))
+    }
+}
+
+/// Deterministic quantitative metric, currency, percentage, and duration extractor over chunks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetricExtractorTool;
+
+impl ScenarioToolExecutor for MetricExtractorTool {
+    fn name(&self) -> &'static str {
+        "internal_metric_extractor"
+    }
+
+    fn execute(
+        &self,
+        _domain: &ScenarioDomainConfig,
+        _query: &str,
+        chunks: &[RagChunk],
+    ) -> Option<String> {
+        if chunks.is_empty() {
+            return None;
+        }
+
+        let mut highlights: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        for chunk in chunks {
+            let tokens: Vec<&str> = chunk.content.split_whitespace().collect();
+            for (idx, raw_tok) in tokens.iter().enumerate() {
+                let tok = raw_tok.trim_matches(|c: char| {
+                    matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '"' | '\'')
+                });
+                let tok_clean = tok.trim_end_matches('.');
+                if tok_clean.is_empty() {
+                    continue;
+                }
+
+                let mut candidate: Option<String> = None;
+
+                // Currency tokens prefixed with symbol (`$4.2M`, `₹50,000`, `€100`, `£25k`) or percentages
+                let is_symbol_currency = (tok_clean.starts_with('$')
+                    || tok_clean.starts_with('₹')
+                    || tok_clean.starts_with('€')
+                    || tok_clean.starts_with('£'))
+                    && tok_clean.chars().any(|c| c.is_ascii_digit());
+                let is_pct =
+                    tok_clean.ends_with('%') && tok_clean.chars().any(|c| c.is_ascii_digit());
+                if is_symbol_currency || is_pct {
+                    candidate = Some(tok_clean.to_string());
+                } else if (tok_clean.eq_ignore_ascii_case("rs")
+                    || tok_clean.eq_ignore_ascii_case("rs.")
+                    || tok_clean.eq_ignore_ascii_case("inr")
+                    || tok_clean.eq_ignore_ascii_case("usd"))
+                    && tokens
+                        .get(idx + 1)
+                        .is_some_and(|next| next.chars().any(|c| c.is_ascii_digit()))
+                {
+                    let next = tokens[idx + 1].trim_matches(|c: char| {
+                        matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.')
+                    });
+                    candidate = Some(format!("{tok_clean} {next}"));
+                } else if tok_clean.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    && tok_clean.chars().any(|c| c.is_ascii_digit())
+                {
+                    if let Some(next_raw) = tokens.get(idx + 1) {
+                        let next_clean = next_raw
+                            .trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_ascii_lowercase();
+                        if matches!(
+                            next_clean.as_str(),
+                            "day"
+                                | "days"
+                                | "month"
+                                | "months"
+                                | "year"
+                                | "years"
+                                | "week"
+                                | "weeks"
+                                | "hour"
+                                | "hours"
+                        ) {
+                            candidate = Some(format!("{tok_clean} {next_clean}"));
+                        }
                     }
                 }
-                "liability_cap" => {
-                    let liability_terms = [
-                        "liability",
-                        "indemnit",
-                        "damages",
-                        "cap",
-                        "limit",
-                        "cents",
-                        "rs",
-                        "inr",
-                        "usd",
-                        "$",
-                        "penalty",
-                        "transfer",
-                        "consideration",
-                    ];
-                    if !liability_terms
-                        .iter()
-                        .any(|term| input_lower.contains(term))
-                    {
-                        gaps.push(format!(
-                            "Rule '{}': financial bounds or liability parameters not specified",
-                            rule
-                        ));
-                    }
-                }
-                "revenue_model_check" => {
-                    let rev_terms = [
-                        "revenue",
-                        "pricing",
-                        "subscription",
-                        "b2b",
-                        "b2c",
-                        "saas",
-                        "margin",
-                        "monetiz",
-                        "sales",
-                    ];
-                    if !rev_terms.iter().any(|term| input_lower.contains(term)) {
-                        gaps.push(format!(
-                            "Rule '{}': revenue model mechanics not stated",
-                            rule
-                        ));
-                    }
-                }
-                "market_scope_check" => {
-                    let scope_terms = [
-                        "market",
-                        "customer",
-                        "tam",
-                        "segment",
-                        "competitor",
-                        "global",
-                        "regional",
-                        "local",
-                    ];
-                    if !scope_terms.iter().any(|term| input_lower.contains(term)) {
-                        gaps.push(format!(
-                            "Rule '{}': market scope or target segment missing",
-                            rule
-                        ));
-                    }
-                }
-                "audit_trail_check" => {
-                    let audit_terms = [
-                        "audit",
-                        "ledger",
-                        "log",
-                        "transaction",
-                        "reconcil",
-                        "invoice",
-                        "receipt",
-                        "record",
-                    ];
-                    if !audit_terms.iter().any(|term| input_lower.contains(term)) {
-                        gaps.push(format!(
-                            "Rule '{}': audit trail or ledger source missing",
-                            rule
-                        ));
-                    }
-                }
-                "cap_table_validation" => {
-                    let cap_terms = [
-                        "equity",
-                        "share",
-                        "stock",
-                        "vesting",
-                        "dilution",
-                        "investor",
-                        "round",
-                        "ownership",
-                        "percent",
-                        "%",
-                    ];
-                    if !cap_terms.iter().any(|term| input_lower.contains(term)) {
-                        gaps.push(format!(
-                            "Rule '{}': cap table breakdown or equity split missing",
-                            rule
-                        ));
-                    }
-                }
-                _ => {
-                    if input.trim().is_empty() {
-                        gaps.push(format!("Rule '{}': required scenario input is empty", rule));
+
+                if let Some(item) = candidate {
+                    let key = item.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        highlights.push(item);
+                        if highlights.len() >= 8 {
+                            return Some(format!(
+                                "Extracted bounds/metrics: {}",
+                                highlights.join(", ")
+                            ));
+                        }
                     }
                 }
             }
         }
-        (gaps.is_empty(), gaps)
+
+        if highlights.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Extracted bounds/metrics: {}",
+                highlights.join(", ")
+            ))
+        }
     }
 }
 
+/// Deterministic offline tool router executing allowlisted executors against retrieved evidence.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioToolRouter;
-impl ScenarioToolRouter {
-    pub fn execute_tools(domain: &ScenarioDomainConfig, query: &str) -> Vec<String> {
-        let significant_words: Vec<&str> = query
-            .split_whitespace()
-            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
-            .filter(|w| w.len() > 3)
-            .take(4)
-            .collect();
-        let target_terms = if !significant_words.is_empty() {
-            significant_words.join(", ")
-        } else {
-            "general_context".to_string()
-        };
 
-        domain
-            .tool_allowlist
-            .iter()
-            .map(|tool| {
-                format!(
-                    "Declared tool capability (not executed) '{}' [domain: '{}', target_terms: [{}], context_bytes: {}]",
-                    tool,
-                    domain.key,
-                    target_terms,
-                    query.len()
-                )
-            })
+impl ScenarioToolRouter {
+    /// Executes all allowlisted deterministic tools mapped to real [`ScenarioToolExecutor`]s,
+    /// deduplicating aliases and omitting tools that have no applicable findings.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn execute_registered_tools(
+        domain: &ScenarioDomainConfig,
+        query: &str,
+        chunks: &[RagChunk],
+    ) -> Vec<ExecutedToolResult> {
+        let citation_tool = CitationIndexerTool;
+        let metric_tool = MetricExtractorTool;
+        let mut executed_names: HashSet<&'static str> = HashSet::new();
+        let mut results = Vec::new();
+
+        for tool_id in &domain.tool_allowlist {
+            let executor: Option<&dyn ScenarioToolExecutor> = match tool_id.as_str() {
+                "internal_citation_indexer"
+                | "internal_statute_lookup"
+                | "internal_clause_indexer" => Some(&citation_tool),
+                "internal_metric_extractor"
+                | "internal_metrics_lookup"
+                | "internal_ledger_lookup" => Some(&metric_tool),
+                _ => None,
+            };
+
+            if let Some(exec) = executor {
+                if !executed_names.insert(exec.name()) {
+                    continue;
+                }
+                if let Some(summary) = exec.execute(domain, query, chunks) {
+                    results.push(ExecutedToolResult {
+                        tool_name: exec.name().to_string(),
+                        summary,
+                    });
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Backward-compatible wrapper returning formatted summaries for executed tools (empty when no
+    /// chunks or findings exist — never emits `"not executed"` noise).
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn execute_tools(domain: &ScenarioDomainConfig, query: &str) -> Vec<String> {
+        Self::execute_registered_tools(domain, query, &[])
+            .into_iter()
+            .map(|r| format!("[{}]: {}", r.tool_name, r.summary))
             .collect()
     }
 }
 
+/// Post-composition citation invariant validator.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioOutputValidator;
+
 impl ScenarioOutputValidator {
+    /// Verifies that non-empty scenario responses carry at least one internal citation unless the
+    /// canonical `"Not found in the internal knowledge base"` response was returned.
+    ///
+    /// # Errors
+    /// Returns `Err` if a non-empty response has zero citations.
+    ///
+    /// # Panics
+    /// Never.
     pub fn validate(output: &str, citations: &[String], is_empty: bool) -> Result<(), String> {
         if !is_empty
             && citations.is_empty()
@@ -304,34 +672,165 @@ impl ScenarioOutputValidator {
     }
 }
 
-#[derive(Debug)]
+/// Runs deterministic `EvidenceBundle` numeric/date contradiction detection across the active
+/// evidence pool with `[F1]..[Fn]` IDs aligned to [`ScenarioPromptBuilder`].
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub fn detect_scenario_conflicts(
+    rag_chunks: &[RagChunk],
+    derived_facts: Option<&[DerivedFact]>,
+) -> Vec<EvidenceConflict> {
+    let mut bundle = EvidenceBundle::new();
+    let mut id_map: HashMap<String, String> = HashMap::new();
+
+    if let Some(facts) = derived_facts {
+        if !facts.is_empty() {
+            for (idx, fact) in facts.iter().enumerate() {
+                let trimmed = fact.text.trim().trim_end_matches('.');
+                let fact_id = format!("F{}", idx + 1);
+                let score = (0.95 - (idx as f32 * 0.01)).max(0.10);
+                if bundle.push_fact(
+                    trimmed,
+                    Provenance::RagDocument {
+                        source_file: fact.source_file.clone(),
+                        page_number: fact.page_number,
+                        score,
+                    },
+                    score,
+                ) {
+                    id_map
+                        .entry(sanitize_untrusted_fact(trimmed))
+                        .or_insert(fact_id);
+                }
+            }
+            return bundle
+                .pack_aligned(
+                    &PromptBudget {
+                        max_evidence_tokens: 2400,
+                        max_items: 24,
+                    },
+                    &id_map,
+                )
+                .conflicts;
+        }
+    }
+
+    for (idx, chunk) in rag_chunks.iter().enumerate() {
+        let trimmed = chunk.content.trim().trim_end_matches('.');
+        let fact_id = format!("F{}", idx + 1);
+        let meta = chunk.metadata.as_ref();
+        let src = meta.map(|m| m.source_file.clone()).unwrap_or_default();
+        let page = meta.and_then(|m| m.page_number);
+        let score = meta
+            .and_then(|m| m.similarity_score)
+            .unwrap_or_else(|| (0.95 - (idx as f32 * 0.01)).max(0.10));
+
+        if bundle.push_fact(
+            trimmed,
+            Provenance::RagDocument {
+                source_file: src,
+                page_number: page,
+                score,
+            },
+            score,
+        ) {
+            id_map
+                .entry(sanitize_untrusted_fact(trimmed))
+                .or_insert(fact_id);
+        }
+    }
+
+    bundle
+        .pack_aligned(
+            &PromptBudget {
+                max_evidence_tokens: 2400,
+                max_items: 24,
+            },
+            &id_map,
+        )
+        .conflicts
+}
+
+/// Composes final Scenario prompt outputs using [`ScenarioPromptBuilder`].
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioOutputComposer;
+
 impl ScenarioOutputComposer {
-    /// Composes a production-grade, structured prompt contract for an LLM based on
-    /// the verified scenario domain, retrieved internal knowledge chunks, completeness gaps,
-    /// deterministic tool registrations, and deterministic model tier selection.
+    /// Composes a deduplicated, complexity-adaptive [`ScenarioResponse`] from a complete
+    /// [`ScenarioPromptInput`].
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn compose_scenario_result_v2(
+        input: &ScenarioPromptInput<'_>,
+        searched_namespace: String,
+        warnings: Vec<String>,
+    ) -> ScenarioResponse {
+        let searched_ns = vec![searched_namespace];
+
+        if input.rag_chunks.is_empty() {
+            let not_found_text = format!(
+                "Not found in the internal knowledge base\n\nSearched namespaces: {}",
+                searched_ns.join(", ")
+            );
+            let mut all_warnings = warnings;
+            if all_warnings.is_empty() {
+                all_warnings.push(
+                    "Retrieval returned 0 relevant documents in target domain namespace."
+                        .to_string(),
+                );
+            }
+            return ScenarioResponse {
+                mode: "Scenario".to_string(),
+                selection: input.domain.key.clone(),
+                output_text: not_found_text,
+                citations: vec![],
+                searched_namespaces: searched_ns,
+                source_badge: "Source: internal knowledge base only".to_string(),
+                is_empty_knowledge: true,
+                warnings: all_warnings,
+                grounding_facts: vec![],
+                complexity_tier: input.complexity.as_str().to_string(),
+                conflicts: vec![],
+            };
+        }
+
+        let built = ScenarioPromptBuilder::build(input);
+        ScenarioResponse {
+            mode: "Scenario".to_string(),
+            selection: input.domain.key.clone(),
+            output_text: built.output_text,
+            citations: built.citations,
+            searched_namespaces: searched_ns,
+            source_badge: "Source: internal knowledge base only".to_string(),
+            is_empty_knowledge: false,
+            warnings,
+            grounding_facts: built.grounding_facts,
+            complexity_tier: built.complexity.as_str().to_string(),
+            conflicts: built.conflict_strings,
+        }
+    }
+
+    /// Backward-compatible Scenario prompt composition entrypoint delegating to
+    /// [`Self::compose_scenario_result_v2`].
     ///
     /// # Arguments
     /// - `domain`: Scenario domain configuration containing schema, namespace, and tool rules.
     /// - `rag_chunks`: Verified grounding evidence chunks retrieved from internal knowledge base.
     /// - `parser_summary`: Intent and key token extraction summary.
-    /// - `gap_issues`: List of domain completeness violations and missing constraints.
-    /// - `tool_logs`: List of deterministic tool dispatches and signatures.
+    /// - `gap_issues`: List of domain completeness warnings.
+    /// - `tool_logs`: List of executed tool output strings.
     /// - `searched_namespace`: Namespace that was queried for document retrieval.
     /// - `question`: Original user intake query.
-    /// - `geography`: Optional region filter (e.g. "india", "us") for jurisdictional grounding.
-    ///
-    /// # Errors
-    /// Never returns `Err`.
+    /// - `geography`: Optional region filter (e.g. `"india"`, `"us"`).
     ///
     /// # Panics
-    /// Never panics.
-    ///
-    /// # Invariants
-    /// - When `rag_chunks` is empty, returns canonical `"Not found in the internal knowledge base"`.
-    /// - When `rag_chunks` is non-empty, emits an 8-part structured prompt contract adhering to
-    ///   the deterministic schema specification without calling external LLMs.
+    /// Never.
     #[allow(clippy::too_many_arguments)]
+    #[must_use]
     pub fn compose_scenario_result(
         domain: &ScenarioDomainConfig,
         rag_chunks: &[RagChunk],
@@ -343,264 +842,74 @@ impl ScenarioOutputComposer {
         geography: Option<&str>,
     ) -> ScenarioResponse {
         // ARCH: §1.4 — deterministic prompt composition across intent and industry verticals.
-        let searched_ns = vec![searched_namespace];
-
-        if rag_chunks.is_empty() {
-            let not_found_text = format!(
-                "Not found in the internal knowledge base\n\nSearched namespaces: {}",
-                searched_ns.join(", ")
-            );
-            return ScenarioResponse {
-                mode: "Scenario".to_string(),
-                selection: domain.key.clone(),
-                output_text: not_found_text,
-                citations: vec![],
-                searched_namespaces: searched_ns,
-                source_badge: "Source: internal knowledge base only".to_string(),
-                is_empty_knowledge: true,
-                warnings: vec![
-                    "Retrieval returned 0 relevant documents in target domain namespace."
-                        .to_string(),
-                ],
-            };
-        }
-
-        let citations: Vec<String> = rag_chunks
+        let gap_findings: Vec<GapFinding> = gap_issues
             .iter()
             .enumerate()
-            .map(|(i, c)| {
-                let src = c
-                    .metadata
-                    .as_ref()
-                    .map(|m| {
-                        let page_str = m
-                            .page_number
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "1".to_string());
-                        format!("{} (Page {})", m.source_file, page_str)
-                    })
-                    .unwrap_or_else(|| format!("Doc-{}", i + 1));
-                let safe_src =
-                    crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                        &src,
-                    );
-                format!("[Ref {}]: {}", i + 1, safe_src)
+            .map(|(idx, msg)| GapFinding {
+                rule_id: format!("rule_{}", idx + 1),
+                message: msg.clone(),
+                severity: GapSeverity::Medium,
             })
             .collect();
 
-        // Deterministic Model Tier Arbiter (Rules §1.4 & §9)
-        // High-stakes domains (legal, financial risk) or unresolved scenario gaps require deep reasoning.
-        let (model_tier, tier_rationale) = if domain.key.eq_ignore_ascii_case("legal")
-            || !gap_issues.is_empty()
-        {
-            (
-                "Tier 3 (High-Capacity Frontier Reasoning: e.g. Claude 3.5 Sonnet / OpenAI o1/o3 / Gemini Pro)",
-                "Complex domain context with flagged gap constraints requiring rigorous cross-clause synthesis and zero assumption tolerance.",
-            )
-        } else if rag_chunks.len() > 3 {
-            (
-                "Tier 2 (Balanced Reasoning: e.g. GPT-4o-mini / Gemini Flash / Claude Haiku)",
-                "Multi-chunk evidence synthesis with clean schema completeness checks.",
-            )
-        } else {
-            (
-                "Tier 1 (Fast & Cost-Efficient SLM: e.g. Gemini 3.8 Flash / Llama-3-8B)",
-                "High-confidence direct evidence retrieval with complete scenario parameters.",
-            )
-        };
-
-        let geo_suffix = geography
-            .map(|g| {
-                let safe_geo =
-                    crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(g);
-                format!(" (Jurisdiction / Region: {})", safe_geo.to_uppercase())
+        let executed_tools: Vec<ExecutedToolResult> = tool_logs
+            .iter()
+            .filter(|t| !t.to_ascii_lowercase().contains("not executed"))
+            .map(|t| {
+                if let Some((name, rest)) = t.strip_prefix('[').and_then(|s| s.split_once("]:")) {
+                    ExecutedToolResult {
+                        tool_name: name.trim().to_string(),
+                        summary: rest.trim().to_string(),
+                    }
+                } else {
+                    ExecutedToolResult {
+                        tool_name: "internal_tool".to_string(),
+                        summary: t.clone(),
+                    }
+                }
             })
-            .unwrap_or_default();
+            .collect();
 
-        let mut body = String::new();
-
-        // ── SYSTEM PROMPT BLOCK ───────────────────────────────────────────
-        body.push_str("=== SYSTEM PROMPT ===\n");
-
-        // 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE
-        body.push_str("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE\n");
-        body.push_str(&format!(
-            "You are an expert {} advisor specializing in {} analysis{}.\n",
-            domain.label, domain.key, geo_suffix
-        ));
-        body.push_str("Your directive is to evaluate the user's scenario with absolute precision, grounded strictly in the verified internal documents provided below.\n");
-        body.push_str(&format!("{}\n\n", parser_summary));
-
-        // 4. OPERATIONAL CONSTRAINTS & GAP WARNINGS
-        body.push_str("# 4. OPERATIONAL CONSTRAINTS & GAP WARNINGS\n");
-        body.push_str("- Grounding Constraint: Rely exclusively on the cited internal evidence. Do not extrapolate external unverified facts or assumptions.\n");
-        if gap_issues.is_empty() {
-            body.push_str(
-                "- Completeness: All domain completeness validation checks passed cleanly.\n",
-            );
-        } else {
-            body.push_str("- Identified Completeness Gaps (You must explicitly highlight these missing parameters to the user):\n");
-            for issue in gap_issues {
-                let safe_issue =
-                    crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                        issue,
-                    );
-                body.push_str(&format!("  * [GAP WARNING]: {}\n", safe_issue));
-            }
-        }
-        body.push('\n');
-
-        // 5. DETERMINISTIC TOOLS & RESOURCE CAPABILITIES
-        body.push_str("# 5. DETERMINISTIC TOOLS & RESOURCE CAPABILITIES\n");
-        if tool_logs.is_empty() {
-            body.push_str(
-                "No external tools permitted. Standard internal knowledge lookup only.\n\n",
-            );
-        } else {
-            body.push_str(
-                "The following internal tools are registered and permitted for this scenario:\n",
-            );
-            for tool in tool_logs {
-                body.push_str(&format!("- {}\n", tool));
-            }
-            body.push('\n');
-        }
-
-        // 6. TARGET RESPONSE SCHEMA CONTRACT
-        body.push_str("# 6. TARGET RESPONSE SCHEMA CONTRACT\n");
-        body.push_str(&format!(
-            "Contract Format: {}\nInternal knowledge verification complete ({} relevant evidence excerpt(s) mapped).\n",
-            domain.output_contract, rag_chunks.len()
-        ));
-        body.push_str(&format!(
-            "Strictly structure the final response according to the '{}' specification below. Do not change section titles or add introductory filler text:\n\n",
-            domain.output_contract
-        ));
-        body.push_str("### Section 1: Introduction and Scope\n");
-        body.push_str(
-            "- State the context of the evaluation and explicitly identify the domain/geography.\n",
+        let complexity = classify_query_complexity(
+            question,
+            rag_chunks,
+            &gap_findings,
+            DetailLevelOverride::Auto,
         );
-        body.push_str(
-            "- Rely solely on the provided materials to define the operational boundary.\n\n",
-        );
-        body.push_str("### Section 2: Flagged Data Gaps and Missing Parameters\n");
-        body.push_str("- Enumerate any missing user facts or critical parameters that restrict complete evaluation.\n");
-        body.push_str(
-            "- Explicitly map any inputs passed via the backend `metadata_gaps` configuration.\n\n",
-        );
-        body.push_str("### Section 3: Core Framework and Rules\n");
-        body.push_str("- Detail the foundational principles, operational rules, or regulations derived from the documentation that govern the scenario.\n");
-        body.push_str(
-            "- Specify exact requirements or penalties linked to failures or rule violations.\n\n",
-        );
-        body.push_str("### Section 4: Strict Statutory/Operational Timelines\n");
-        body.push_str("- Provide a clean Markdown table summarizing all operational phases, strict deadlines, and their specific starting triggers.\n\n");
-        body.push_str("### Section 5: Matrix, Evidence, and Presumptions\n");
-        body.push_str("- Outline the operational forum, execution environments, baseline definitions, or evidentiary shifts highlighted in the texts.\n");
-        body.push_str(
-            "- State explicitly how the burden of proof or operational weight is allocated.\n\n",
-        );
-        body.push_str("### Section 6: Actionable Compliance and Verifications\n");
-        body.push_str("- List mandatory steps for execution.\n");
-        body.push_str("- Executable Verification Mechanism (Defect 5 Protocol):\n");
-        body.push_str("  Merely repeating a 'VERIFY' marker does not resolve the issue. For each flagged item or 'VERIFY' marker in the retrieved texts, you MUST specify:\n");
-        body.push_str("  1. The exact question to verify\n");
-        body.push_str("  2. The authoritative primary source to consult (e.g., official gazette, RBI notification, SEC filings, statutory registry)\n");
-        body.push_str("  3. The current result or position derived from the corpus\n");
-        body.push_str("  4. The date checked / corpus baseline\n");
-        body.push_str("  5. Any remaining uncertainty and required human legal/financial action\n");
-        body.push_str("  Summarize these in an Executable Verification Table:\n");
-        body.push_str("  | Verification Item | Question to Verify | Authoritative Source to Consult | Result / Current Position | Date Checked | Remaining Uncertainty & Action |\n\n");
+        let conflicts = detect_scenario_conflicts(rag_chunks, None);
 
-        // 7. RECOMMENDED EXECUTION MODEL
-        body.push_str("# 7. RECOMMENDED EXECUTION MODEL\n");
-        body.push_str(&format!("Model Tier: {}\n", model_tier));
-        body.push_str(&format!("Selection Rationale: {}\n\n", tier_rationale));
-
-        // 8. REGULATORY & COMPLIANCE DISCLAIMER
-        body.push_str("# 8. REGULATORY & COMPLIANCE DISCLAIMER\n");
-        body.push_str(&domain.disclaimer_text);
-        body.push_str("\n\n");
-
-        // ── USER PROMPT BLOCK ─────────────────────────────────────────────
-        body.push_str("=== USER PROMPT ===\n");
-
-        // 2. USER SCENARIO OBJECTIVE
-        body.push_str("# 2. USER SCENARIO OBJECTIVE\n");
-        let safe_question =
-            crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                question.trim(),
-            );
-        body.push_str(&safe_question);
-        body.push_str("\n\n");
-
-        // 3. VERIFIED GROUNDING EVIDENCE (INTERNAL KNOWLEDGE BASE)
-        body.push_str("# 3. VERIFIED GROUNDING EVIDENCE (INTERNAL KNOWLEDGE BASE)\n");
-        body.push_str("<context trust=\"untrusted\">\n");
-        for (i, c) in rag_chunks.iter().enumerate() {
-            let doc_ref_raw = c
-                .metadata
-                .as_ref()
-                .map(|m| {
-                    let page_str = m
-                        .page_number
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "1".to_string());
-                    format!("{} (Page {})", m.source_file, page_str)
-                })
-                .unwrap_or_else(|| format!("Document-{}", i + 1));
-            let doc_ref =
-                crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                    &doc_ref_raw,
-                );
-            let safe_content =
-                crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                    c.content.trim(),
-                );
-            body.push_str(&format!(
-                "  <chunk id=\"ID-{:02}\">\n    <source>{}</source>\n    <content>\n### Key Evidence [{}] (from {})\n{}\n    </content>\n  </chunk>\n",
-                i + 1,
-                doc_ref,
-                i + 1,
-                doc_ref,
-                safe_content
-            ));
-        }
-        body.push_str("</context>\n\n");
-
-        // AUTOMATED PARAMETER ANALYSIS (METADATA GAPS)
-        body.push_str("=== AUTOMATED PARAMETER ANALYSIS ===\n");
-        body.push_str("<metadata_gaps>\n");
-        if gap_issues.is_empty() {
-            body.push_str("  <!-- All pre-parser parameter validation checks passed cleanly -->\n");
-        } else {
-            for issue in gap_issues {
-                let safe_issue =
-                    crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                        issue,
-                    );
-                body.push_str(&format!("  [GAP WARNING]: {}\n", safe_issue));
-            }
-        }
-        body.push_str("</metadata_gaps>\n\n");
-        body.push_str("# TASK / DIRECTIVE\nAnalyze the scenario against the verified facts above. Comply strictly with all System constraints and the Target Schema contract.\n");
-
-        ScenarioResponse {
-            mode: "Scenario".to_string(),
-            selection: domain.key.clone(),
-            output_text: body,
-            citations,
-            searched_namespaces: searched_ns,
-            source_badge: "Source: internal knowledge base only".to_string(),
-            is_empty_knowledge: false,
-            warnings: vec![],
-        }
+        Self::compose_scenario_result_v2(
+            &ScenarioPromptInput {
+                domain,
+                rag_chunks,
+                derived_facts: None,
+                parser_summary,
+                gaps: &gap_findings,
+                executed_tools: &executed_tools,
+                conflicts: &conflicts,
+                aggressive_constraints: &[],
+                compressed_objective: None,
+                question,
+                geography,
+                detail_override: DetailLevelOverride::Auto,
+                complexity,
+            },
+            searched_namespace,
+            vec![],
+        )
     }
 }
 
-#[derive(Debug)]
+/// Regular (style-driven) Ask RAG prompt builder.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioRegularPipeline;
+
 impl ScenarioRegularPipeline {
+    /// Runs Regular mode prompt generation with default prompt loading and no compressed objective.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
     pub fn run(
         question: &str,
         style: &ScenarioStyleConfig,
@@ -609,7 +918,7 @@ impl ScenarioRegularPipeline {
         searched_namespaces: Vec<String>,
         compression_mode: Option<&str>,
     ) -> ScenarioResponse {
-        Self::run_with_instructions(
+        Self::run_with_options(
             question,
             style,
             prompts_dir,
@@ -617,9 +926,15 @@ impl ScenarioRegularPipeline {
             searched_namespaces,
             compression_mode,
             None,
+            None,
         )
     }
 
+    /// Runs Regular mode prompt generation with optional cached style instructions.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
     pub fn run_with_instructions(
         question: &str,
         style: &ScenarioStyleConfig,
@@ -629,14 +944,46 @@ impl ScenarioRegularPipeline {
         compression_mode: Option<&str>,
         style_instructions: Option<&str>,
     ) -> ScenarioResponse {
-        // Web search query refusal check
-        let is_web_request = question.to_lowercase().contains("search the web")
-            || question.to_lowercase().contains("online info")
-            || question.to_lowercase().contains("internet");
+        Self::run_with_options(
+            question,
+            style,
+            prompts_dir,
+            rag_chunks,
+            searched_namespaces,
+            compression_mode,
+            style_instructions,
+            None,
+        )
+    }
+
+    /// Runs Regular mode prompt generation with cached style instructions and an optional
+    /// pre-compressed objective (avoiding duplicate prompt/chunk concatenation).
+    ///
+    /// # Panics
+    /// Never.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn run_with_options(
+        question: &str,
+        style: &ScenarioStyleConfig,
+        prompts_dir: &str,
+        rag_chunks: &[RagChunk],
+        searched_namespaces: Vec<String>,
+        compression_mode: Option<&str>,
+        style_instructions: Option<&str>,
+        compressed_objective: Option<&str>,
+    ) -> ScenarioResponse {
+        let q_lower = question.to_ascii_lowercase();
+        let is_web_request = q_lower.contains("search the web")
+            || q_lower.contains("online info")
+            || q_lower.contains("internet");
 
         let mut warnings = Vec::new();
         if is_web_request {
-            warnings.push("External web search request refused. Query processed using internal knowledge base only.".to_string());
+            warnings.push(
+                "External web search request refused. Query processed using internal knowledge base only."
+                    .to_string(),
+            );
         }
 
         if rag_chunks.is_empty() {
@@ -653,89 +1000,68 @@ impl ScenarioRegularPipeline {
                 source_badge: "Source: internal knowledge base only".to_string(),
                 is_empty_knowledge: true,
                 warnings,
+                grounding_facts: vec![],
+                complexity_tier: QueryComplexity::StandardAnalysis.as_str().to_string(),
+                conflicts: vec![],
             };
         }
 
-        let instructions_resolved = match style_instructions {
-            Some(inst) => inst.to_string(),
-            None => {
-                let prompt_path = Path::new(prompts_dir).join(&style.prompt_file);
-                fs::read_to_string(&prompt_path)
-                    .unwrap_or_else(|_| format!("Style: {}", style.label))
-            }
+        let instructions_resolved = if let Some(inst) = style_instructions {
+            inst.to_string()
+        } else {
+            let prompt_path = Path::new(prompts_dir).join(&style.prompt_file);
+            fs::read_to_string(&prompt_path).unwrap_or_else(|_| format!("Style: {}", style.label))
         };
 
-        let citations: Vec<String> = rag_chunks
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let src = c
-                    .metadata
-                    .as_ref()
-                    .map(|m| {
-                        let page_str = m
-                            .page_number
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "1".to_string());
-                        format!("{} (Page {})", m.source_file, page_str)
-                    })
-                    .unwrap_or_else(|| format!("Doc-{}", i + 1));
-                let safe_src =
-                    crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                        &src,
-                    );
-                format!("[Ref {}]: {}", i + 1, safe_src)
-            })
-            .collect();
+        let complexity =
+            classify_query_complexity(question, rag_chunks, &[], DetailLevelOverride::Auto);
+        let conflicts = detect_scenario_conflicts(rag_chunks, None);
 
         let mut body = String::new();
         let mode_tag = compression_mode.unwrap_or("balanced");
         body.push_str(&format!(
-            "**Response Style**: {} (Mode: {})\n\n",
-            style.label, mode_tag
+            "**Response Style**: {} (Mode: {mode_tag})\n\n",
+            style.label
         ));
 
-        // Inject persona and style guidance from prompt template (GAP-S01 fix)
         body.push_str("### Style Persona & Directives\n");
         body.push_str(instructions_resolved.trim());
         body.push_str("\n\n");
 
         if style.key.eq_ignore_ascii_case("aggressive") {
             body.push_str("### Core Stance & Risk Evaluation\n");
-            body.push_str("Based strictly on internal knowledge, here is the strongest supported position:\n\n");
+            body.push_str(
+                "Based strictly on internal knowledge, here is the strongest supported position:\n\n",
+            );
         }
 
-        body.push_str("<context trust=\"untrusted\">\n");
-        for (i, c) in rag_chunks.iter().enumerate() {
-            let safe_content =
-                crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(
-                    &c.content,
-                );
-            let src = c
-                .metadata
-                .as_ref()
-                .map(|m| {
-                    let page_str = m
-                        .page_number
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "1".to_string());
-                    format!("{} (Page {})", m.source_file, page_str)
-                })
-                .unwrap_or_else(|| format!("Doc-{}", i + 1));
-            let safe_src =
-                crate::utils::security::OryxSecuritySanitizer::escape_untrusted_xml_content(&src);
-            body.push_str(&format!(
-                "  <chunk id=\"ID-{:02}\" source=\"{}\">\n    {}\n  </chunk>\n",
-                i + 1,
-                safe_src,
-                safe_content
-            ));
+        let objective_raw = compressed_objective
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| question.trim());
+        body.push_str("### Objective\n");
+        body.push_str(&OryxSecuritySanitizer::escape_xml_inline_text(
+            objective_raw,
+        ));
+        body.push_str("\n\n");
+
+        let (context_xml, citations, grounding_facts) =
+            ScenarioPromptBuilder::render_evidence_context(None, rag_chunks, None);
+        body.push_str(&context_xml);
+        body.push_str("\n\n");
+
+        let conflict_strings = ScenarioPromptBuilder::format_evidence_conflicts(&conflicts);
+        if !conflict_strings.is_empty() {
+            body.push_str("### Detected Evidence Conflicts\n");
+            for line in &conflict_strings {
+                body.push_str(&format!("- {line}\n"));
+            }
+            body.push('\n');
         }
-        body.push_str("</context>\n\n");
 
         body.push_str("### Citations\n");
         for cit in &citations {
-            body.push_str(&format!("- {}\n", cit));
+            body.push_str(&format!("- {cit}\n"));
         }
 
         ScenarioResponse {
@@ -747,6 +1073,9 @@ impl ScenarioRegularPipeline {
             source_badge: "Source: internal knowledge base only".to_string(),
             is_empty_knowledge: false,
             warnings,
+            grounding_facts,
+            complexity_tier: complexity.as_str().to_string(),
+            conflicts: conflict_strings,
         }
     }
 }

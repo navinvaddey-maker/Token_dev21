@@ -1202,7 +1202,7 @@ class OryxLocalVaultEngine {
                     if (value && value.byteLength > 0) {
                         totalRead += value.byteLength;
                         if (totalRead > this.MAX_DOCX_XML_BYTES) {
-                            await reader.cancel('DOCX XML bomb size limit exceeded').catch(() => {});
+                            await reader.cancel('DOCX XML bomb size limit exceeded').catch(err => console.warn('[OryxLocalVault] cleanup warning:', err));
                             throw new Error(`DOCX word/document.xml decompressed size exceeds ${this.MAX_DOCX_XML_BYTES} byte safety limit.`);
                         }
                         chunks.push(value);
@@ -1210,7 +1210,7 @@ class OryxLocalVaultEngine {
                 }
                 await writePromise;
             } catch (streamErr) {
-                await writePromise.catch(() => {});
+                await writePromise.catch(err => console.warn('[OryxLocalVault] cleanup warning:', err));
                 throw streamErr;
             }
 
@@ -1353,11 +1353,26 @@ class OryxLocalVaultEngine {
             for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
                 const page = await doc.getPage(pageNum);
                 const textContent = await page.getTextContent();
-                const text = (textContent.items || [])
-                    .map(item => (item && typeof item.str === 'string' ? item.str : ''))
-                    .join(' ')
-                    .replace(/\s+/g, ' ')
-                    .trim();
+                let lastY = null;
+                let lineParts = [];
+                const lines = [];
+                for (const item of (textContent.items || [])) {
+                    if (!item || typeof item.str !== 'string') continue;
+                    const str = item.str;
+                    const y = Array.isArray(item.transform) ? item.transform[5] : 0;
+                    if (lastY !== null && Math.abs(y - lastY) > 4) {
+                        if (lineParts.length > 0) {
+                            lines.push(lineParts.join(' '));
+                            lineParts = [];
+                        }
+                    }
+                    lineParts.push(str);
+                    lastY = y;
+                }
+                if (lineParts.length > 0) {
+                    lines.push(lineParts.join(' '));
+                }
+                const text = lines.join('\n').trim();
                 totalChars += text.length;
                 if (totalChars > this.MAX_PDF_EXTRACTED_CHARS) {
                     throw new Error(`PDF extracted text exceeds ${this.MAX_PDF_EXTRACTED_CHARS} character safety limit.`);
@@ -1366,10 +1381,10 @@ class OryxLocalVaultEngine {
             }
         } finally {
             if (doc && typeof doc.destroy === 'function') {
-                await doc.destroy().catch(() => {});
+                await doc.destroy().catch(err => console.warn('[OryxLocalVault] cleanup warning:', err));
             }
             if (loadingTask && typeof loadingTask.destroy === 'function') {
-                await loadingTask.destroy().catch(() => {});
+                await loadingTask.destroy().catch(err => console.warn('[OryxLocalVault] cleanup warning:', err));
             }
         }
         return pages;
@@ -1396,35 +1411,164 @@ class OryxLocalVaultEngine {
     /**
      * Splits extracted pages into overlapping word chunks capped at `MAX_CHUNK_BYTES`.
      */
+    /**
+     * Infers source provenance (`source_reliability` and `verification_status`) for a chunk.
+     *
+     * # Arguments
+     * * `sourceFile` - Source file name
+     * * `content` - Chunk content text
+     */
+    _inferSourceProvenance(sourceFile, content) {
+        const fileLower = String(sourceFile || '').toLowerCase();
+        const contentLower = String(content || '').toLowerCase();
+        const fileTokens = fileLower.split(/[^a-z0-9-]+/).filter(Boolean);
+
+        const primaryHints = ['act', 'statute', 'code', 'contract', 'agreement', 'msa', 'nda', 'policy', 'audited', '10-k', '10-q', 'filing', 'spec', 'rfc', 'textbook', 'syllabus', 'executed', 'signed', 'judgment', 'order'];
+        const secondaryHints = ['memo', 'draft', 'note', 'temp', 'summary', 'commentary', 'presentation', 'slide'];
+        const unverifiedHints = ['external', 'third_party', 'web', 'unknown', 'scrape'];
+
+        const hasPending = /\b(unverified|draft|pending|tbd)\b/i.test(contentLower) || fileTokens.includes('draft') || fileTokens.includes('temp') || fileTokens.includes('unverified');
+
+        let source_reliability = 'unverified';
+        let verification_status = 'unverified';
+
+        const matchesAny = (hints) => hints.some(h => {
+            const re = new RegExp('\\b' + h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i');
+            return re.test(contentLower) || fileTokens.includes(h);
+        });
+
+        if (matchesAny(primaryHints)) {
+            source_reliability = hasPending ? 'secondary' : 'primary';
+            verification_status = hasPending ? 'pending_verification' : 'verified';
+        } else if (matchesAny(secondaryHints)) {
+            source_reliability = 'secondary';
+            verification_status = hasPending ? 'pending_verification' : 'unverified';
+        } else if (matchesAny(unverifiedHints)) {
+            source_reliability = 'unverified';
+            verification_status = 'unverified';
+        } else {
+            source_reliability = 'unverified';
+            verification_status = 'unverified';
+        }
+
+        return { source_reliability, verification_status };
+    }
+
+    /**
+     * Splits text into sentences without breaking on decimals or common abbreviations.
+     */
+    _splitSentencesSafe(text) {
+        const str = String(text || '').trim();
+        if (!str) return [];
+        const sentinel = '\uE000';
+        const protectedText = str
+            .replace(/\b(Sec|Art|No|v|vs|Rs|Dr|Mr|Mrs|Ms|Inc|Ltd|Corp|Co|Vol|Ch|p|pp|e\.g|i\.e|et al|etc|U\.S|U\.K)\./gi, `$1${sentinel}`)
+            .replace(/(\d+)\.(\d+)/g, `$1${sentinel}$2`);
+
+        const rawSegments = protectedText.split(/(?<=[.?!])\s+/);
+        return rawSegments.map(seg =>
+            seg.split(sentinel).join('.').trim()
+        ).filter(Boolean);
+    }
+
+    /**
+     * Splits extracted pages into boundary-aware sentence/paragraph/table chunks with sentence-aligned overlap and heading extraction.
+     */
     _chunkPages(sourceFile, fileExtension, pages) {
         const chunks = [];
         let globalChunkIdx = 0;
-        const stride = Math.max(1, this.CHUNK_WORDS - this.CHUNK_OVERLAP);
 
         for (const page of (pages || [])) {
             const pageNum = Number(page.page_number || 1);
-            const rawText = String(page.text || '').replace(/\s+/g, ' ').trim();
-            if (!rawText) continue;
+            const rawText = String(page.text || '');
+            if (!rawText.trim()) continue;
 
-            const words = rawText.split(' ').filter(Boolean);
-            if (words.length === 0) continue;
+            const lines = rawText.split(/\r?\n/);
+            let activeSectionTitle = null;
+            let currentSentences = [];
+            let currentWordCount = 0;
 
-            for (let start = 0; start < words.length; start += stride) {
-                const slice = words.slice(start, start + this.CHUNK_WORDS).join(' ');
-                const bounded = this._truncateUtf8Bytes(slice, this.MAX_CHUNK_BYTES);
+            const flushChunk = () => {
+                if (currentSentences.length === 0) return;
+                const chunkText = currentSentences.join(' ');
+                const trimmed = chunkText.replace(/\s+/g, ' ').trim();
+                if (trimmed.length === 0) return;
+
+                if (/^page\s+\d+(\s+of\s+\d+)?$/i.test(trimmed) || (trimmed.split(/\s+/).length < 4 && chunks.length > 0 && trimmed.length < 15)) {
+                    currentSentences = [];
+                    currentWordCount = 0;
+                    return;
+                }
+
+                const bounded = this._truncateUtf8Bytes(trimmed, this.MAX_CHUNK_BYTES);
                 if (bounded) {
-                    chunks.push({
+                    const provenance = this._inferSourceProvenance(sourceFile, bounded);
+                    const chunkObj = {
                         source_file: sourceFile,
                         file_extension: fileExtension,
                         page_number: pageNum,
                         chunk_index: globalChunkIdx++,
                         content: bounded,
-                    });
+                        source_reliability: provenance.source_reliability,
+                        verification_status: provenance.verification_status,
+                    };
+                    if (activeSectionTitle) {
+                        chunkObj.section_title = activeSectionTitle;
+                    }
+                    chunks.push(chunkObj);
                 }
-                if (start + this.CHUNK_WORDS >= words.length) {
-                    break;
+
+                const overlapSentences = [];
+                let overlapWords = 0;
+                for (let i = currentSentences.length - 1; i >= 0; i--) {
+                    const s = currentSentences[i];
+                    const sWords = s.split(/\s+/).filter(Boolean).length;
+                    if (overlapWords + sWords > this.CHUNK_OVERLAP && overlapSentences.length > 0) {
+                        break;
+                    }
+                    overlapSentences.unshift(s);
+                    overlapWords += sWords;
+                }
+                currentSentences = overlapSentences;
+                currentWordCount = overlapWords;
+            };
+
+            for (let line of lines) {
+                const lineTrim = line.trim();
+                if (!lineTrim) continue;
+
+                if (lineTrim.length < 90 && !lineTrim.endsWith('.')) {
+                    if (/^(#+\s+|section\s+|article\s+|chapter\s+|\d+(\.\d+)*\s+[a-zA-Z])/i.test(lineTrim) ||
+                        (lineTrim === lineTrim.toUpperCase() && lineTrim.length >= 4) ||
+                        /^[A-Z][a-zA-Z0-9\s,\-_]{3,80}$/.test(lineTrim)) {
+                        activeSectionTitle = lineTrim.replace(/^#+\s*/, '');
+                        continue;
+                    }
+                }
+
+                if (lineTrim.includes('|') || lineTrim.includes('\t')) {
+                    currentSentences.push(lineTrim);
+                    currentWordCount += lineTrim.split(/\s+/).filter(Boolean).length;
+                    if (currentWordCount >= this.CHUNK_WORDS) {
+                        flushChunk();
+                    }
+                    continue;
+                }
+
+                const rawParts = this._splitSentencesSafe(lineTrim);
+                for (const part of rawParts) {
+                    const partTrim = part.trim();
+                    if (!partTrim) continue;
+                    const pWords = partTrim.split(/\s+/).filter(Boolean).length;
+                    currentSentences.push(partTrim);
+                    currentWordCount += pWords;
+
+                    if (currentWordCount >= this.CHUNK_WORDS) {
+                        flushChunk();
+                    }
                 }
             }
+            flushChunk();
         }
         return chunks;
     }
@@ -1559,18 +1703,98 @@ class OryxLocalVaultEngine {
                     chunk_index: Number(item.chunk.chunk_index || 0),
                     score: totalScore,
                     content: this._truncateUtf8Bytes(item.chunk.content, this.MAX_CHUNK_BYTES),
+                    section_title: item.chunk.section_title || null,
                 });
             }
         }
 
         scored.sort((a, bScore) => bScore.score - a.score);
-        const topChunks = scored.slice(0, clampedK);
+        const maxScore = scored.length > 0 ? scored[0].score : 1;
+        const isComparisonQuery = /\b(compare|versus|vs|difference|between)\b/i.test(queryStr);
+
+        const tokenJaccard = (tokensA, tokensB) => {
+            if (tokensA.size === 0 && tokensB.size === 0) return 1;
+            let intersection = 0;
+            for (const t of tokensA) {
+                if (tokensB.has(t)) intersection++;
+            }
+            const union = tokensA.size + tokensB.size - intersection;
+            return union === 0 ? 0 : intersection / union;
+        };
+
+        const filteredScored = [];
+        for (const cand of scored) {
+            if (cand.score < maxScore * 0.25) continue;
+
+            const candTokens = new Set(this._tokenize(cand.content));
+            let isDuplicate = false;
+            for (const existing of filteredScored) {
+                const existingTokens = new Set(this._tokenize(existing.content));
+                const jaccard = tokenJaccard(candTokens, existingTokens);
+                if (jaccard >= 0.78 || cand.content.includes(existing.content) || existing.content.includes(cand.content)) {
+                    isDuplicate = true;
+                    break;
+                }
+            }
+            if (!isDuplicate) {
+                const prov = this._inferSourceProvenance(cand.source_file, cand.content);
+                const outChunk = {
+                    source_file: cand.source_file,
+                    file_extension: cand.file_extension,
+                    page_number: cand.page_number,
+                    chunk_index: cand.chunk_index,
+                    score: cand.score,
+                    content: cand.content,
+                    source_reliability: prov.source_reliability,
+                    verification_status: prov.verification_status,
+                };
+                if (cand.section_title) {
+                    outChunk.section_title = cand.section_title;
+                }
+                filteredScored.push(outChunk);
+            }
+        }
+
+        const fileChunksMap = new Map();
+        for (const chunk of filteredScored) {
+            const f = chunk.source_file || 'unknown';
+            if (!fileChunksMap.has(f)) fileChunksMap.set(f, []);
+            fileChunksMap.get(f).push(chunk);
+        }
+
+        let finalChunks = [];
+        const diversityCap = Math.max(2, Math.ceil(clampedK / 2));
+
+        if (isComparisonQuery && fileChunksMap.size >= 2) {
+            const fileEntries = Array.from(fileChunksMap.entries());
+            let round = 0;
+            while (finalChunks.length < clampedK) {
+                let addedAny = false;
+                for (const [file, fChunks] of fileEntries) {
+                    if (fChunks[round]) {
+                        finalChunks.push(fChunks[round]);
+                        addedAny = true;
+                        if (finalChunks.length >= clampedK) break;
+                    }
+                }
+                if (!addedAny) break;
+                round++;
+            }
+        } else {
+            for (const [file, fChunks] of fileChunksMap.entries()) {
+                fChunks.sort((a, b) => b.score - a.score);
+                const allowed = fChunks.slice(0, diversityCap);
+                finalChunks.push(...allowed);
+            }
+            finalChunks.sort((a, b) => b.score - a.score);
+            finalChunks = finalChunks.slice(0, clampedK);
+        }
 
         const elapsed = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
         return {
             status: 'ok',
             query: queryStr,
-            chunks: topChunks,
+            chunks: finalChunks,
             indexed_files: this.files.size,
             latency_ms: elapsed,
             source_tier: this.tier || 'disconnected',

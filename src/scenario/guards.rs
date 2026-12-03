@@ -94,6 +94,7 @@ impl ScenarioNamespaceGuard {
                 "legal_docs".to_string(),
                 "business_strategy".to_string(),
                 "financial_records".to_string(),
+                "academic_notes".to_string(),
                 "general".to_string(),
             ];
         }
@@ -107,6 +108,7 @@ impl ScenarioNamespaceGuard {
                 permitted.push("legal_docs".to_string());
                 permitted.push("business_strategy".to_string());
                 permitted.push("financial_records".to_string());
+                permitted.push("academic_notes".to_string());
             }
             _ => {}
         }

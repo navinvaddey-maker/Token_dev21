@@ -329,6 +329,7 @@ fn test_pdf_validation_and_indirect_prompt_injection_fencing() {
         metadata: Some(ChunkMetadata {
             page_number: Some(1),
             source_file: "../../secret<tag>.pdf".to_string(),
+            ..Default::default()
         }),
     };
 

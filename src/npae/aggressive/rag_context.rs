@@ -95,18 +95,18 @@ impl DerivedRagContext {
 
             for line in chunk.content.lines() {
                 let cleaned_line = line.trim();
+                let cleaned_lower = cleaned_line.to_ascii_lowercase();
                 if cleaned_line.is_empty()
                     || cleaned_line.starts_with("[Source:")
-                    || cleaned_line.starts_with("legal_docs_india |")
-                    || cleaned_line.contains("| Reference corpus for retrieval")
+                    || is_generic_corpus_banner_line(&cleaned_lower)
                 {
                     continue;
                 }
 
-                // FIX: G-04 — use `split_sentences_preserving_decimals` so `$4.2M` and `99.95%`
-                // remain intact instead of splitting on every `.` character.
+                // FIX: G-04 & Medium #4 — use `OryxTextChunker::split_sentences_boundary_safe` so
+                // `$4.2M`, `99.95%`, and citations (`Sec. 138`, `Art. 21`, `v.`, `Rs.`) stay intact.
                 for sentence in
-                    crate::npae::grounding::verifier::split_sentences_preserving_decimals(
+                    crate::utils::chunker::OryxTextChunker::split_sentences_boundary_safe(
                         cleaned_line,
                     )
                 {
@@ -215,7 +215,12 @@ impl DerivedRagContext {
                     || (sentence_lower.contains("scenarios") && sentence_lower.contains("chunks"))
                     || (sentence_lower.starts_with("page ") && sentence_lower.contains("version"))
                     || (sentence_lower.contains("compiled") && sentence_lower.contains("202"))
-                    || sentence_lower.starts_with("forum magistrate related")
+                    || sentence_lower.starts_with("index:")
+                    || sentence_lower.starts_with("contents:")
+                    || (sentence_lower.matches('|').count() >= 2
+                        && (sentence_lower.contains("v0.")
+                            || sentence_lower.contains("v1.")
+                            || sentence_lower.contains("corpus")))
                     || sentence_lower.starts_with("part a -")
                     || sentence_lower.starts_with("part b -")
                     || sentence_lower.starts_with("part c -")
@@ -393,4 +398,18 @@ impl DerivedRagContext {
             tokens_added: current_tokens as u32,
         }
     }
+}
+
+/// Detects generic pipe-delimited corpus/version banners and table-of-contents header lines
+/// without hardcoding dataset-specific filenames.
+fn is_generic_corpus_banner_line(lower: &str) -> bool {
+    lower.contains("| v0.")
+        || lower.contains("| v1.")
+        || lower.contains("| reference corpus")
+        || lower.contains("| draft corpus")
+        || lower.starts_with("table of contents")
+        || (lower.matches('|').count() >= 2
+            && (lower.contains("reference corpus")
+                || lower.contains("draft corpus")
+                || lower.contains("corpus for retrieval")))
 }

@@ -5,7 +5,7 @@ Project      : token_compress_engine
 Stack        : Rust | Axum | SQLite → PostgreSQL (GAP-15 migration path)
 Scale        : Monolithic service, designed for millions of records
 Owner        : navinvaddey
-Version      : 3.10.0 (3-Tier On-Device Own Data Local Folder Architecture, OryxLocalVault & Self-Hosted PDF.js Worker)
+Version      : 3.11.0 (Boundary-Aware Generic RAG, Applicability-Aware Gap Engine, Modular ScenarioPromptBuilder & Unified [F#] Grounding Trust Loop)
 Last updated : 2026-12-03 by Antigravity
 Status       : Single Canonical Source of Truth (consolidated from v1, v2, v3, and recent implementations)
 ```
@@ -256,8 +256,8 @@ The Ask (RAG) workspace (`static/index.html`, `static/app.js`, `static/rag_works
 | **Two incompatible embedding spaces** | ✅ **FIXED (GAP-32)** | Both RAG and ORY now share `crate::rag::embeddings::EmbeddingEngine` (384-dim FNV-1a feature hashing + TF-IDF term weighting). Vectors across RAG & ORY are 100% compatible. |
 | **Full-table cosine scan** | 🟠 High | `RagStore::search()` loads ALL user embeddings into memory. Self-documented limit: <10K chunks. No ANN index. |
 | **RAG injection is caller-side only** | ✅ **FIXED (GAP-31)** | RAG chunks are automatically retrieved in `src/domain/` when `rag_enabled` is true, and automatically injected into prompt context during Stage 6A output generation. |
-| **No re-ranking** | 🟡 Medium | Top-K by cosine similarity only. No cross-encoder, no BM25 hybrid, no diversity filter. |
-| **No chunk quality filter** | 🟡 Medium | Very short chunks and near-empty pages are not filtered during ingestion. |
+| **No re-ranking** | ✅ **RESOLVED** | `OryxTextChunker` (`src/utils/chunker.rs`), hybrid sparse-dense scoring, Jaccard/containment deduplication, per-doc diversity capping, and comparison subquery fusion across Cloud RAG, Local Companion (`src/rag/local.rs`), and Browser Vault (`static/local_vault.js`). |
+| **No chunk quality filter** | ✅ **RESOLVED** | `OryxTextChunker` filters stub/boilerplate pages, short fragments (<4 words), and applies sentence-boundary parsing with `±1` sibling window context expansion. |
 | **Config re-read on every ingest** | 🟡 Medium | `detect_domain()` opens and parses `config/unified.json` on every PDF ingest. No caching. |
 
 ### 3.3 RAG Data Flow (Current vs Required)
@@ -647,4 +647,10 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
   3-Tier On-Device Own Data Local Folder Architecture:
     - Documented `OryxLocalVault` (`static/local_vault.js`) with Tier 1 (Desktop OS folder via File System Access API), Tier 2 (Mobile & Cross-Browser OPFS with `navigator.storage.persist()`), and Tier 3 (Optional Desktop Neural Accelerator via `src/bin/rag.rs` on `127.0.0.1:49152`).
     - Added self-hosted `pdf.js` (`pdf.min.mjs` + `pdf.worker.min.mjs`) extraction under strict `worker-src 'self'` CSP.
+
+[2026-12-03] [Antigravity] ARCHITECTURE.md
+  Option 2 RAG + Gap Detection + Modular Prompt Builder Upgrade (v3.11.0):
+    - OryxTextChunker (`src/utils/chunker.rs`) + OryxSecuritySanitizer normalize/escape helpers (`src/utils/security.rs`) + SourceReliability/VerificationStatus provenance metadata across Cloud, Local Companion (`local.rs`), and Browser Vault (`static/local_vault.js`).
+    - Schema-driven, applicability-aware GapRuleSpec (`config/scenario/domains.json`, `registry.rs`, `pipeline.rs`), `academic` & `general` domain packs, and executed-only ScenarioToolExecutor hooks (`CitationIndexerTool`, `MetricExtractorTool`).
+    - Single-source-of-truth ScenarioPromptBuilder (`src/scenario/prompt_builder.rs`) with adaptive `QueryComplexity` contracts, zero prompt/chunk/gap duplication across modes, `EvidenceBundle` conflict detection, and unified `[F#]` `grounding_facts` for `/api/npae/verify`.
 ```

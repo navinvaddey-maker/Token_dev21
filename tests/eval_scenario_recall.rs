@@ -461,30 +461,23 @@ async fn eval_scenario_compression_benchmark() {
         total_raw_tokens += u64::from(raw_tokens);
         total_comp_tokens += u64::from(comp_tokens);
 
-        // Verify Contract Integrity: all 8 sections must exist in both
+        // Verify Contract Integrity: unified ScenarioPromptBuilder sections must exist in both
         let contract_valid = comp_resp.output_text.contains("=== SYSTEM PROMPT ===")
             && comp_resp
                 .output_text
                 .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE")
             && comp_resp
                 .output_text
-                .contains("# 4. OPERATIONAL CONSTRAINTS & GAP WARNINGS")
+                .contains("# 2. OPERATIONAL CONSTRAINTS & GAP WARNINGS")
             && comp_resp
                 .output_text
-                .contains("# 5. DETERMINISTIC TOOLS & RESOURCE CAPABILITIES")
+                .contains("TARGET RESPONSE SCHEMA CONTRACT")
             && comp_resp
                 .output_text
-                .contains("# 6. TARGET RESPONSE SCHEMA CONTRACT")
-            && comp_resp
-                .output_text
-                .contains("# 7. RECOMMENDED EXECUTION MODEL")
-            && comp_resp
-                .output_text
-                .contains("# 8. REGULATORY & COMPLIANCE DISCLAIMER")
+                .contains("RECOMMENDED EXECUTION MODEL")
+            && comp_resp.output_text.contains("DISCLAIMER")
             && comp_resp.output_text.contains("=== USER PROMPT ===")
-            && comp_resp
-                .output_text
-                .contains("# 2. USER SCENARIO OBJECTIVE");
+            && comp_resp.output_text.contains("# USER SCENARIO OBJECTIVE");
 
         if !contract_valid {
             all_contracts_valid = false;
@@ -493,7 +486,7 @@ async fn eval_scenario_compression_benchmark() {
         // Verify Aggressive Compressed Fact Matrix clean synthesis (no raw scaffold markers)
         let fact_matrix_clean = comp_resp
             .output_text
-            .contains("# 3. VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)")
+            .contains("# VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)")
             && !comp_resp.output_text.contains("### Key Evidence [");
 
         if !fact_matrix_clean {
@@ -1416,6 +1409,7 @@ async fn eval_own_data_local_rag(
                 metadata: Some(PromptChunkMetadata {
                     page_number: Some(c.page_number),
                     source_file: c.source_file,
+                    ..Default::default()
                 }),
             })
             .collect();

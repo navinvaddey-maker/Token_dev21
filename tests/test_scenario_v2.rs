@@ -266,6 +266,7 @@ fn test_domain_config_has_configurable_min_similarity() {
 #[test]
 fn test_scenario_pipeline_components_generic() {
     use token_compress_engine::scenario::{ScenarioGapCheck, ScenarioParser, ScenarioToolRouter};
+    use token_compress_engine::types::{ChunkMetadata, RagChunk};
 
     let domain_reg =
         ScenarioDomainRegistry::load_from_file("config/scenario/domains.json").unwrap();
@@ -283,11 +284,25 @@ fn test_scenario_pipeline_components_generic() {
     // jurisdiction was not stated in the question
     assert!(gaps.iter().any(|g| g.contains("jurisdiction")));
 
-    // Structured tool dispatch
-    let tools = ScenarioToolRouter::execute_tools(legal, question);
-    assert_eq!(tools.len(), 2);
-    assert!(tools[0].contains("target_terms:"));
-    assert!(tools[0].contains("context_bytes:"));
+    // Executed-only tool dispatch: no chunks => zero noise; with chunks => real citation & metric outputs
+    let empty_tools = ScenarioToolRouter::execute_tools(legal, question);
+    assert!(empty_tools.is_empty());
+
+    let chunk = RagChunk {
+        domain_tag: "legal".to_string(),
+        content: "Section 8 notice must be served within 30 days with Rs 50,000 fee.".to_string(),
+        metadata: Some(ChunkMetadata {
+            page_number: Some(2),
+            source_file: "succession_act.pdf".to_string(),
+            ..Default::default()
+        }),
+    };
+    let executed = ScenarioToolRouter::execute_registered_tools(legal, question, &[chunk]);
+    assert_eq!(executed.len(), 2);
+    assert_eq!(executed[0].tool_name, "internal_citation_indexer");
+    assert!(executed[0].summary.contains("succession_act.pdf"));
+    assert_eq!(executed[1].tool_name, "internal_metric_extractor");
+    assert!(executed[1].summary.contains("30 days"));
 }
 
 #[tokio::test]
@@ -385,31 +400,26 @@ async fn test_scenario_aggressive_mode_strips_raw_evidence_and_preserves_contrac
     println!("\n================ ACTUAL OUTPUT TEXT ================\n{}\n==================================================\n", resp.output_text);
 
     // Invariants:
-    // 1. Must preserve the System Prompt Contract
+    // 1. Must preserve the single-pass System Prompt Contract
     assert!(resp.output_text.contains("=== SYSTEM PROMPT ==="));
     assert!(resp
         .output_text
         .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE"));
-    assert!(resp
-        .output_text
-        .contains("# 6. TARGET RESPONSE SCHEMA CONTRACT"));
+    assert!(resp.output_text.contains("TARGET RESPONSE SCHEMA CONTRACT"));
 
-    // 2. Must contain User Prompt with Compressed Fact Matrix
+    // 2. Must contain User Prompt with Compressed Fact Matrix and unified [F1] IDs
     assert!(resp.output_text.contains("=== USER PROMPT ==="));
-    assert!(resp.output_text.contains("# 2. USER SCENARIO OBJECTIVE"));
+    assert!(resp.output_text.contains("# USER SCENARIO OBJECTIVE"));
     assert!(resp
         .output_text
-        .contains("# 3. VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)"));
+        .contains("# VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)"));
+    assert!(resp.output_text.contains("<chunk id=\"F1\""));
 
-    // 3. Raw chunk markup `### Key Evidence [` must be removed from User Prompt
+    // 3. Duplicate wrappers & unexecuted tool stubs must be eliminated
     assert!(!resp.output_text.contains("### Key Evidence ["));
-
-    // 4. Defect 5 Protocol: Executable Verification Mechanism must be explicitly specified in contract
-    assert!(resp
-        .output_text
-        .contains("Executable Verification Mechanism (Defect 5 Protocol)"));
-    assert!(resp.output_text.contains("Authoritative Source to Consult"));
-    assert!(resp.output_text.contains("Remaining Uncertainty & Action"));
+    assert!(!resp.output_text.contains("<metadata_gaps>"));
+    assert!(!resp.output_text.contains("not executed"));
+    assert!(!resp.grounding_facts.is_empty());
 }
 
 #[tokio::test]
@@ -545,7 +555,7 @@ async fn test_cheque_bounce_grounding_has_no_divorce_or_corpus_metadata() {
     // Assert fact matrix is present
     assert!(resp
         .output_text
-        .contains("# 3. VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)"));
+        .contains("# VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)"));
 
     // Assert NO divorce leakage into cheque bounce query
     assert!(
