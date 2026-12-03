@@ -15,8 +15,8 @@
     <link
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap"
         rel="stylesheet" />
-    <link rel="stylesheet" href="styles/tokens.css?v=20261127-oryx2" />
-    <link rel="stylesheet" href="styles/studio.css?v=20261127-oryx2" />
+    <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx3" />
+    <link rel="stylesheet" href="styles/studio.css?v=20261203-oryx3" />
     <style>
         /* Critical-path desktop container & responsive breakpoints */
         .glass-card {
@@ -77,7 +77,7 @@
     <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
     <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
 
-    <div class="tc-root">
+    <div class="tc-root studio-full-viewport">
         <!-- Subtle ambient canvas accents -->
         <div class="bubble bubble-1" aria-hidden="true"></div>
         <div class="bubble bubble-2" aria-hidden="true"></div>
@@ -214,6 +214,11 @@
                         <!-- Compact Workbench Title + Preset Bar (.workbench-top-strip) -->
                         <div class="workbench-top-strip">
                             <div class="workbench-heading-group">
+                                <button type="button" class="rail-toggle-btn oryx-icon" id="btn-toggle-rail"
+                                    data-action="toggleStudioRail" data-icon="menu"
+                                    aria-expanded="true" aria-controls="studio-rail"
+                                    aria-label="Toggle Sessions and Privacy Rail"
+                                    title="Toggle Sessions &amp; Privacy Rail"></button>
                                 <h1 class="tc-headline">Oryx Studio</h1>
                                 <p class="tc-sub">Shorter, clearer, hallucination-free prompts for ChatGPT, Claude &amp; Gemini</p>
                             </div>
@@ -232,7 +237,42 @@
                             </div>
                         </div>
 
-                        <div class="workbench-split" data-workbench-split id="workbench-container">
+                        <div class="studio-workspace-grid" id="studio-workspace-grid">
+                            <aside id="studio-rail" class="studio-rail" aria-label="Workspace Sessions and Privacy">
+                                <div class="rail-card rail-privacy-card" id="rail-privacy-card">
+                                    <div class="rail-section-head">
+                                        <span class="rail-section-title">Privacy Posture</span>
+                                        <span class="rail-status-dot" id="rail-privacy-dot" aria-hidden="true"></span>
+                                    </div>
+                                    <div class="rail-privacy-label" id="rail-privacy-label">Zero-Upload Local Ready</div>
+                                    <div class="rail-privacy-meta" id="rail-privacy-meta">Local RAG on 127.0.0.1:49152</div>
+                                    <button type="button" class="rail-action-btn oryx-icon-start" id="rail-open-privacy-btn"
+                                        data-action="showPrivacyLocalInfo" data-icon="lock">Inspect Local Docs</button>
+                                </div>
+
+                                <div class="rail-card rail-chains-card" id="rail-chains-section">
+                                    <div class="rail-section-head">
+                                        <span class="rail-section-title">Multi-Turn Chains</span>
+                                        <button type="button" class="rail-mini-btn" id="rail-new-chain-btn"
+                                            data-action="resetContinuationChain" title="Start a fresh prompt chain">+ New</button>
+                                    </div>
+                                    <div id="rail-chains-list" class="rail-chains-list">
+                                        <div class="rail-empty-note">Sign in to save &amp; resume multi-turn chains.</div>
+                                    </div>
+                                </div>
+
+                                <div class="rail-card rail-shortcuts-card">
+                                    <div class="rail-section-head">
+                                        <span class="rail-section-title">Quick Tools</span>
+                                    </div>
+                                    <div class="rail-shortcut-group">
+                                        <button type="button" class="rail-action-btn oryx-icon-start" data-action="openPlaybookModal" data-icon="book">Domain Playbooks</button>
+                                        <button type="button" class="rail-action-btn oryx-icon-start" data-action="openWorkbenchVerifyModal" data-icon="shield-check">Verify AI Reply</button>
+                                    </div>
+                                </div>
+                            </aside>
+
+                            <div class="workbench-split" data-workbench-split id="workbench-container">
                             <!-- Left Column: Raw Input Pane -->
                             <div class="pane-column pane-left macos-pane-card" id="input-pane">
                                 <div class="pane-header">
@@ -285,7 +325,7 @@
                                             class="visually-hidden" data-change="handleFileSelect">
                                     </label>
                                     <div class="domain-chip" id="domain-chip" data-domain>
-                                        Detected lens: <strong id="domain-name">General</strong> · <span id="perspective-badge" style="color: var(--accent-text); font-weight: 600;">Consumer</span>
+                                        Detected lens: <strong id="domain-name">General</strong> · <button type="button" id="perspective-badge" class="perspective-cycle-btn" data-action="cyclePerspectiveOverride" aria-label="Actor perspective lens preview" aria-pressed="false" title="Lens: Auto-detect (click to preview Consumer / Practitioner / Investor)">Consumer</button>
                                     </div>
                                 </div>
 
@@ -564,6 +604,7 @@
                                     </div>
                                 </div>
                             </div>
+                        </div>
                         </div>
                     </div>
 
@@ -990,10 +1031,10 @@
         </div>
     </dialog>
 
-    <script src="oryx_dom_utils.js?v=20261202-oryx3"></script>
-    <script src="mock_api.js?v=20261202-oryx3"></script>
-    <script src="rag_workspace.js?v=20261202-oryx3"></script>
-    <script src="app.js?v=20261202-oryx3"></script>
+    <script src="oryx_dom_utils.js?v=20261203-oryx3"></script>
+    <script src="mock_api.js?v=20261203-oryx3"></script>
+    <script src="rag_workspace.js?v=20261203-oryx3"></script>
+    <script src="app.js?v=20261203-oryx3"></script>
 </body>
 
 </html>

@@ -8,12 +8,12 @@
     <link rel="icon" type="image/svg+xml" href="favicon.svg?v=20261127">
     <link rel="alternate icon" type="image/png" href="logo-1x.png?v=20261127">
     <link rel="apple-touch-icon" href="logo.png?v=20261127">
-    <link rel="stylesheet" href="styles/tokens.css?v=20261127-oryx2">
-    <link rel="stylesheet" href="admin.css?v=20261127-oryx2">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx3">
+    <link rel="stylesheet" href="admin.css?v=20261203-oryx3">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
-<body class="theme-dark">
+<body class="theme-light">
     <a href="#admin-main" class="skip-link visually-hidden">Skip to main content</a>
     <nav class="sidebar" id="admin-sidebar" aria-label="Admin navigation">
         <div class="logo" id="admin-logo-wrap">
@@ -37,26 +37,26 @@
         </ul>
         <div class="sidebar-footer">
             <a href="/" class="back-studio-link">← Back to Studio</a>
-            <button id="logout-btn">Logout</button>
+            <button type="button" id="logout-btn">Logout</button>
         </div>
     </nav>
 
     <main class="content" id="admin-main" tabindex="-1">
         <header class="hud-header-bar">
             <div class="hud-title-group">
-                <button type="button" id="mobile-menu-btn" class="mobile-menu-btn oryx-icon" data-icon="menu" aria-label="Toggle Menu"></button>
+                <button type="button" id="mobile-menu-btn" class="mobile-menu-btn oryx-icon" data-icon="menu" aria-label="Toggle Menu" aria-expanded="false" aria-controls="admin-sidebar"></button>
                 <h1 id="section-title">Overview</h1>
             </div>
             <div class="hud-telemetry-strip">
                 <span class="hud-status-pill" id="hud-status-pill">
                     <span class="hud-pulse-dot" aria-hidden="true"></span>
-                    <span>SYSTEM NOMINAL</span>
+                    <span>Operational</span>
                 </span>
                 <span class="hud-mono-chip" id="hud-latency">RTT -- ms</span>
                 <span class="hud-mono-chip" id="hud-utc-clock">--:--:-- UTC</span>
-                <button type="button" class="hud-cmd-btn" id="btn-auto-sync" title="Toggle 10s Live Telemetry Auto-Sync">AUTO-SYNC: ON</button>
-                <button type="button" class="hud-cmd-btn" id="btn-cmd-palette" title="Open Command Palette (⌘K)">⌘K Jump</button>
-                <button type="button" class="hud-cmd-btn oryx-icon" id="btn-admin-theme" title="Toggle Light/Dark Theme" aria-label="Switch to Light Theme"></button>
+                <button type="button" class="hud-cmd-btn" id="btn-auto-sync" title="Toggle 10s Live Telemetry Auto-Sync">Live Sync: On</button>
+                <button type="button" class="hud-cmd-btn" id="btn-cmd-palette" title="Open Command Palette (⌘K)">Search ⌘K</button>
+                <button type="button" class="hud-cmd-btn oryx-icon" id="btn-admin-theme" title="Toggle Light/Dark Theme" aria-label="Switch to Dark Theme"></button>
                 <div class="user-info">
                     <span id="admin-username">Admin</span>
                     <div class="avatar" id="admin-avatar">A</div>
@@ -78,8 +78,8 @@
                 </div>
                 <div class="hud-kpi-mini">
                     <h3>Tokens Saved</h3>
-                    <p id="stat-total-tokens-saved" style="color:#34d399;">0</p>
-                    <div class="hud-kpi-sub" id="hud-cost-sub">~$0.00 est. savings</div>
+                    <p id="stat-total-tokens-saved" class="kpi-positive">0</p>
+                    <div class="hud-kpi-sub" id="hud-cost-sub">~$0.00 est. API savings</div>
                 </div>
                 <div class="hud-kpi-mini">
                     <h3>Learning Updates</h3>
@@ -89,77 +89,72 @@
                 <div class="hud-kpi-mini">
                     <h3>Error Rate</h3>
                     <p id="stat-error-rate">0%</p>
-                    <div class="hud-kpi-sub" id="hud-error-sub">NOMINAL</div>
+                    <div class="hud-kpi-sub" id="hud-error-sub">Healthy</div>
                 </div>
             </div>
 
-            <div class="hollywood-grid">
-                <!-- Left Column: Neural Pipeline Radar & System Vitals -->
-                <div class="hollywood-col">
-                    <div class="hud-panel">
-                        <div class="hud-panel-head">
-                            <span class="hud-panel-title">Neural Core Radar</span>
-                            <span class="hud-panel-tag">STAGE 0–6B</span>
+            <div class="admin-ops-grid">
+                <!-- Primary Column: Compression Activity & Recent Pipeline Runs -->
+                <div class="admin-ops-main">
+                    <div class="ops-card">
+                        <div class="ops-card-head">
+                            <span class="ops-card-title">Compression Activity</span>
+                            <span class="ops-tag">Telemetry</span>
                         </div>
-                        <div class="hud-radar-wrap">
-                            <canvas id="hud-radar-canvas" width="260" height="220"></canvas>
-                        </div>
-                    </div>
-
-                    <div class="hud-panel">
-                        <div class="hud-panel-head">
-                            <span class="hud-panel-title">System Vitals</span>
-                            <span class="hud-panel-tag">LIVE</span>
-                        </div>
-                        <div class="hud-meter-list" id="hud-perf-panel">
-                            <div class="hud-kpi-sub">Calibrating telemetry sensors...</div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Center Column: Compression Trajectory + Oscilloscope Waveform -->
-                <div class="hollywood-col hollywood-col-center">
-                    <div class="chart-container glass hud-panel" style="margin-top:0; height: 320px;">
-                        <div class="hud-panel-head">
-                            <span class="hud-panel-title">Compression Trajectory</span>
-                            <span class="hud-panel-tag">TELEMETRY STREAM</span>
-                        </div>
-                        <div style="height: 245px; position: relative;">
+                        <div class="ops-chart-wrap">
                             <canvas id="usageChart"></canvas>
                         </div>
                     </div>
 
-                    <div class="hud-panel">
-                        <div class="hud-panel-head">
-                            <span class="hud-panel-title">Signal Waveform &amp; Throughput</span>
-                            <span class="hud-panel-tag">REAL-TIME PULSE</span>
+                    <div class="ops-card">
+                        <div class="ops-card-head">
+                            <span class="ops-card-title">Recent Pipeline Runs</span>
+                            <button type="button" class="btn-refresh btn-refresh-sm" data-admin-action="loadOverview">↻ Sync</button>
                         </div>
-                        <canvas id="hud-wave-canvas" width="540" height="92"></canvas>
+                        <div class="ops-feed" id="hud-live-feed">
+                            <div class="hud-kpi-sub">Awaiting pipeline telemetry...</div>
+                        </div>
                     </div>
                 </div>
 
-                <!-- Right Column: Live Ops Terminal & Guardrail Matrix -->
-                <div class="hollywood-col">
-                    <div class="hud-panel">
-                        <div class="hud-panel-head">
-                            <span class="hud-panel-title">Ops Terminal</span>
-                            <button type="button" class="btn-refresh" data-admin-action="loadOverview" style="padding:3px 9px; font-size:11px;">↻ Sync</button>
+                <!-- Secondary Column: System Health & Guardrails Posture -->
+                <div class="admin-ops-side">
+                    <div class="ops-card">
+                        <div class="ops-card-head">
+                            <span class="ops-card-title">System Health &amp; Latency</span>
+                            <span class="ops-tag">Live</span>
                         </div>
-                        <div class="hud-ops-terminal" id="hud-live-feed">
-                            <div class="hud-kpi-sub">Awaiting pipeline telemetry... <span class="hud-cursor"></span></div>
+                        <div class="ops-meter-list" id="hud-perf-panel">
+                            <div class="hud-kpi-sub">Loading system telemetry...</div>
                         </div>
                     </div>
 
-                    <div class="hud-panel">
-                        <div class="hud-panel-head">
-                            <span class="hud-panel-title">Defense Matrix</span>
-                            <span class="hud-panel-tag">ARMED</span>
+                    <div class="ops-card">
+                        <div class="ops-card-head">
+                            <span class="ops-card-title">Guardrails &amp; Privacy Posture</span>
+                            <span class="ops-tag">Enforced</span>
                         </div>
-                        <div class="hud-guard-matrix" id="hud-guard-matrix">
-                            <div class="hud-guard-cell"><span>NPAE GUARD</span><span class="hud-guard-state">● ACTIVE</span></div>
-                            <div class="hud-guard-cell"><span>HALLUCINATION</span><span class="hud-guard-state">● SHIELDED</span></div>
-                            <div class="hud-guard-cell"><span>RAG VECTOR</span><span class="hud-guard-state">● ONLINE</span></div>
-                            <div class="hud-guard-cell"><span>INTENT TENSOR</span><span class="hud-guard-state">● LOCKED</span></div>
+                        <div class="ops-guard-list" id="hud-guard-matrix">
+                            <div class="ops-guard-row">
+                                <span class="ops-guard-label">NPAE Prompt Guard</span>
+                                <span class="ops-guard-pill">Active</span>
+                            </div>
+                            <div class="ops-guard-row">
+                                <span class="ops-guard-label">Hallucination Verifier</span>
+                                <span class="ops-guard-pill">Enforced</span>
+                            </div>
+                            <div class="ops-guard-row">
+                                <span class="ops-guard-label">Tenant-Scoped RAG</span>
+                                <span class="ops-guard-pill">Isolated</span>
+                            </div>
+                            <div class="ops-guard-row">
+                                <span class="ops-guard-label">3-Axis Intent Tensor</span>
+                                <span class="ops-guard-pill">Active</span>
+                            </div>
+                            <div class="ops-guard-row">
+                                <span class="ops-guard-label">Local Companion IPC</span>
+                                <span class="ops-guard-pill">Zero-Upload</span>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -170,7 +165,7 @@
             <div class="table-container glass hud-panel">
                 <div class="table-header">
                     <h2>Manage Users</h2>
-                    <input type="text" id="user-search" placeholder="Search by ID, username, email...">
+                    <input type="text" id="user-search" aria-label="Search users by ID, username, or email" placeholder="Search by ID, username, email...">
                 </div>
                 <table id="users-table">
                     <caption class="visually-hidden">Registered users and business types</caption>
@@ -196,8 +191,8 @@
                 <div class="table-header" style="gap:10px; flex-wrap:wrap;">
                     <h2>Global Compression History</h2>
                     <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-                        <input type="text" id="admin-history-search" placeholder="Filter by user ID or mode..." style="padding:7px 11px; border-radius:8px; background:rgba(15,23,42,0.8); border:1px solid rgba(255,255,255,0.12); color:#f8fafc; font-size:12px;">
-                        <select id="admin-history-mode" style="padding:7px 11px; border-radius:8px; background:rgba(15,23,42,0.8); border:1px solid rgba(255,255,255,0.12); color:#f8fafc; font-size:12px;">
+                        <input type="text" id="admin-history-search" class="admin-input" aria-label="Filter compression history by user ID or mode" placeholder="Filter by user ID or mode...">
+                        <select id="admin-history-mode" class="admin-select" aria-label="Filter compression history by mode">
                             <option value="all">All Modes</option>
                             <option value="gentle">Gentle</option>
                             <option value="balanced">Balanced</option>
@@ -306,7 +301,7 @@
                     <div class="file-chip hidden" id="file-chip">
                         <span class="chip-icon oryx-icon" data-icon="paperclip" aria-hidden="true"></span>
                         <span id="chip-name">filename.pdf</span>
-                        <button class="chip-remove" id="chip-remove" title="Remove">✕</button>
+                        <button type="button" class="chip-remove" id="chip-remove" title="Remove">✕</button>
                     </div>
                 </div>
 
@@ -333,7 +328,7 @@
             <div class="table-container glass" style="margin-top: 2rem;">
                 <div class="table-header">
                     <h2>All RAG Documents</h2>
-                    <button class="btn-refresh" id="rag-refresh-btn">↻ Refresh</button>
+                    <button type="button" class="btn-refresh" id="rag-refresh-btn">↻ Refresh</button>
                 </div>
                 <table id="rag-docs-table">
                     <caption class="visually-hidden">All uploaded RAG knowledge base documents</caption>
@@ -433,12 +428,12 @@
     <!-- Command Palette Modal (⌘K) -->
     <div id="cmd-palette-modal" class="cmd-palette-backdrop" role="dialog" aria-modal="true" aria-label="Admin Command Palette">
         <div class="cmd-palette-box">
-            <input type="text" id="cmd-palette-input" class="cmd-palette-input" placeholder="Type a command or section (e.g. users, rag, overview, sync)...">
+            <input type="text" id="cmd-palette-input" class="cmd-palette-input" aria-label="Search admin commands and sections" placeholder="Type a command or section (e.g. users, rag, overview, sync)...">
             <div class="cmd-palette-list" id="cmd-palette-list"></div>
         </div>
     </div>
 
-    <script src="oryx_dom_utils.js?v=20261127-oryx2"></script>
-    <script src="admin.js?v=20261127-oryx2"></script>
+    <script src="oryx_dom_utils.js?v=20261203-oryx3"></script>
+    <script src="admin.js?v=20261203-oryx3"></script>
 </body>
 </html>

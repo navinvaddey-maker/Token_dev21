@@ -117,7 +117,9 @@ const State = {
     resolvedSlots: {},
     outputView: 'rehydrated',
     pendingClarifySlot: null,
-    recentLedgers: []
+    recentLedgers: [],
+    perspectiveOverride: null,
+    railCollapsed: false
 };
 
 /**
@@ -449,6 +451,13 @@ function syncGuestFeatureAccess() {
             switchTab('compress');
         }
     }
+
+    if (typeof renderStudioRailChains === 'function') {
+        renderStudioRailChains();
+    }
+    if (typeof updateRailPrivacyStatus === 'function') {
+        updateRailPrivacyStatus(lastLocalRagHealth);
+    }
 }
 
 /**
@@ -526,6 +535,7 @@ function toggleAuthSection() {
  * Handles 401 expiration from protected backend calls.
  */
 function onAuthExpired() {
+    if (!State.token) return;
     State.token = null;
     State.userId = null;
     State.username = null;
@@ -925,18 +935,51 @@ function detectPerspective(text) {
     return 'Consumer';
 }
 
+const PERSPECTIVE_CYCLE = [null, 'Consumer', 'Practitioner', 'Investor'];
+
 function updateDetectedDomain(text) {
-    const domain = detectDomain(text);
-    const perspective = detectPerspective(text);
+    const domain = detectDomain(text || '');
+    const detectedPerspective = detectPerspective(text || '');
+    const activePerspective = State.perspectiveOverride || detectedPerspective;
     const domainNameEl = document.getElementById('domain-name');
     if (domainNameEl) {
         domainNameEl.textContent = domain;
     }
     const perspEl = document.getElementById('perspective-badge');
     if (perspEl) {
-        perspEl.textContent = perspective;
+        perspEl.textContent = activePerspective;
+        perspEl.setAttribute('aria-pressed', State.perspectiveOverride ? 'true' : 'false');
+        if (State.perspectiveOverride) {
+            perspEl.classList.add('is-override');
+            perspEl.title = `Lens preview: ${State.perspectiveOverride} (auto-detected from prompt on server)`;
+        } else {
+            perspEl.classList.remove('is-override');
+            perspEl.title = 'Lens: Auto-detect (click to preview Consumer / Practitioner / Investor)';
+        }
     }
     return domain;
+}
+
+/**
+ * Cycles the interactive Actor Perspective lens preview (`Auto -> Consumer -> Practitioner -> Investor -> Auto`).
+ */
+function cyclePerspectiveOverride() {
+    const currentIdx = PERSPECTIVE_CYCLE.indexOf(State.perspectiveOverride ?? null);
+    const nextOverride = PERSPECTIVE_CYCLE[(currentIdx + 1) % PERSPECTIVE_CYCLE.length];
+    State.perspectiveOverride = nextOverride;
+
+    const promptInput = document.getElementById('prompt-input');
+    const sourceText = (promptInput && promptInput.value) ? promptInput.value : (State.parentRawPrompt || '');
+    updateDetectedDomain(sourceText);
+
+    if (typeof showToast === 'function') {
+        showToast(
+            nextOverride
+                ? `Lens preview: ${nextOverride} (auto-detected from prompt on server)`
+                : 'Lens: Auto-detect',
+            'success'
+        );
+    }
 }
 
 // ── Multi-Format File Ingestion (R4) ────────────────────────────────────────
@@ -1092,6 +1135,8 @@ function clearInput() {
     }
     State.lastResult = null;
     State.outputView = 'rehydrated';
+    State.perspectiveOverride = null;
+    updateDetectedDomain(State.parentId ? (State.parentRawPrompt || '') : '');
     const resultOutput = document.getElementById('result-output');
     if (resultOutput) {
         resultOutput.innerHTML = '<span class="text-placeholder" style="color: var(--text-muted); opacity: 0.85;">Enter a prompt on the left to preview CRISP compression...</span>';
@@ -1176,6 +1221,19 @@ function clearInput() {
         verifyBtn.style.display = 'inline-flex';
         verifyBtn.classList.remove('verify-ready');
     }
+
+    const verifyFactsInput = document.getElementById('verify-facts-input');
+    if (verifyFactsInput) verifyFactsInput.value = '';
+    const verifyAnswerInput = document.getElementById('verify-answer-input');
+    if (verifyAnswerInput) verifyAnswerInput.value = '';
+    const verifyResultBox = document.getElementById('verify-result-box');
+    if (verifyResultBox) {
+        verifyResultBox.style.display = 'none';
+        verifyResultBox.innerHTML = '';
+    }
+    if (typeof RagWorkspace !== 'undefined') {
+        RagWorkspace.lastVerifyReport = null;
+    }
 }
 
 // ── Multi-Turn Continuation UI Lifecycle (Phase 4) ─────────────────────────
@@ -1198,6 +1256,8 @@ function resetParentSession(silent = false) {
     State.resolvedSlots = {};
     State.outputView = 'rehydrated';
     State.pendingClarifySlot = null;
+    State.perspectiveOverride = null;
+    updateDetectedDomain(document.getElementById('prompt-input')?.value || '');
 
     const recentSel = document.getElementById('recent-ledgers-select');
     if (recentSel) recentSel.value = '';
@@ -1224,6 +1284,9 @@ function resetParentSession(silent = false) {
     setCompressButtonLabel('Update Prompt');
 
     validatePromptLength();
+    if (typeof renderStudioRailChains === 'function') {
+        renderStudioRailChains();
+    }
     if (!silent) {
         showToast('Started a fresh prompt session', 'success');
     }
@@ -1301,6 +1364,9 @@ function syncContinuationLockUi() {
     updateContinuationModePill();
     renderContinuationStrip();
     validatePromptLength();
+    if (typeof renderStudioRailChains === 'function') {
+        renderStudioRailChains();
+    }
 }
 
 /**
@@ -1325,6 +1391,7 @@ async function loadRecentLedgers() {
     const select = document.getElementById('recent-ledgers-select');
     if (!State.token) {
         if (bar) bar.style.display = 'none';
+        renderStudioRailChains();
         return;
     }
 
@@ -1374,6 +1441,7 @@ async function loadRecentLedgers() {
         if (bar) {
             bar.style.display = ledgers.length > 0 ? 'flex' : 'none';
         }
+        renderStudioRailChains();
     } catch (err) {
         console.warn('Failed to load recent ledgers:', err);
     }
@@ -1405,7 +1473,103 @@ function resumeSavedLedger() {
         : {};
 
     syncContinuationLockUi();
+    renderStudioRailChains();
     showToast(`Resumed multi-turn chain (Turn ${turnCount})`, 'success');
+}
+
+/**
+ * Toggles or explicitly sets the collapsed state of the left Studio Session & Privacy Rail.
+ *
+ * # Arguments
+ * * `forceCollapsed` - Optional boolean state; toggles `State.railCollapsed` when omitted.
+ */
+function toggleStudioRail(forceCollapsed) {
+    const nextCollapsed = typeof forceCollapsed === 'boolean'
+        ? forceCollapsed
+        : !State.railCollapsed;
+    State.railCollapsed = nextCollapsed;
+
+    const grid = document.getElementById('studio-workspace-grid');
+    if (grid) {
+        grid.classList.toggle('rail-collapsed', nextCollapsed);
+    }
+    const btn = document.getElementById('btn-toggle-rail');
+    if (btn) {
+        btn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true');
+    }
+
+    try {
+        localStorage.setItem('oryx_rail_collapsed', nextCollapsed ? '1' : '0');
+    } catch (err) {
+        console.warn('Failed to persist studio rail state:', err);
+    }
+}
+
+/**
+ * Renders saved multi-turn continuation chains from `State.recentLedgers` into `#rail-chains-list`.
+ */
+function renderStudioRailChains() {
+    const listEl = document.getElementById('rail-chains-list');
+    if (!listEl) return;
+
+    if (!State.token) {
+        listEl.innerHTML = '<div class="rail-empty-note">Sign in to save &amp; resume multi-turn chains.</div>';
+        return;
+    }
+
+    const ledgers = Array.isArray(State.recentLedgers) ? State.recentLedgers : [];
+    if (ledgers.length === 0) {
+        listEl.innerHTML = '<div class="rail-empty-note">Run a prompt to start your first multi-turn chain.</div>';
+        return;
+    }
+
+    listEl.innerHTML = ledgers
+        .filter(item => item && item.ledger_id)
+        .map(item => {
+            const idStr = String(item.ledger_id);
+            const isActive = Boolean(State.parentId) && String(State.parentId) === idStr;
+            const rawPreview = String(item.objective || item.parent_raw_prompt || idStr)
+                .replace(/\s+/g, ' ')
+                .trim();
+            const preview = rawPreview.length > 52 ? rawPreview.slice(0, 49) + '...' : rawPreview;
+            const turnCount = Number(item.turn_count) || 1;
+            const domainLabel = String(item.domain || 'General').trim() || 'General';
+            return `<button type="button" class="rail-chain-item${isActive ? ' active' : ''}" data-action="selectRailLedger" data-arg="${escapeHtml(idStr)}">`
+                + `<span class="rail-chain-title">${escapeHtml(preview)}</span>`
+                + `<span class="rail-chain-meta"><span>Turn ${escapeHtml(String(turnCount))}</span><span class="rail-chain-domain">${escapeHtml(domainLabel)}</span></span>`
+                + `</button>`;
+        })
+        .join('');
+}
+
+/**
+ * Selects a ledger from `#rail-chains-list` and resumes it via `#recent-ledgers-select`.
+ *
+ * # Arguments
+ * * `ledgerId` - Target ledger identifier.
+ */
+function selectRailLedger(ledgerId) {
+    if (!ledgerId) return;
+    const select = document.getElementById('recent-ledgers-select');
+    if (select) {
+        const idStr = String(ledgerId);
+        const hasOption = Array.from(select.options || []).some(opt => opt.value === idStr);
+        if (!hasOption) {
+            const matched = (State.recentLedgers || []).find(l => String(l.ledger_id) === idStr);
+            if (matched) {
+                const opt = document.createElement('option');
+                opt.value = idStr;
+                const rawPreview = String(matched.objective || matched.parent_raw_prompt || idStr)
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                const preview = rawPreview.length > 56 ? rawPreview.slice(0, 53) + '...' : rawPreview;
+                opt.textContent = `Turn ${Number(matched.turn_count) || 1} · ${preview}`;
+                select.appendChild(opt);
+            }
+        }
+        select.value = idStr;
+    }
+    resumeSavedLedger();
 }
 
 /**
@@ -2308,7 +2472,9 @@ function openWorkbenchVerifyModal() {
             factsEl.value = State.activeConstraints
                 .map((c, idx) => {
                     const label = typeof c === 'string' ? c : (c && (c.text || c.label || c.id)) || '';
-                    return `[C${idx + 1}] ${label}`;
+                    if (!label) return '';
+                    const isExclusion = typeof c === 'object' && c !== null && c.kind === 'exclusion';
+                    return isExclusion ? `[C${idx + 1}] Exclude: ${label}` : `[C${idx + 1}] ${label}`;
                 })
                 .filter(Boolean)
                 .join('\n');
@@ -2362,12 +2528,25 @@ function launchInExternalAi(provider) {
         return showToast('Compress a prompt first before launching.', 'error');
     }
 
+    const providerName = provider === 'gemini'
+        ? 'Gemini'
+        : (provider === 'claude' ? 'Claude' : 'ChatGPT');
+
     if (provider === 'gemini') {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-            navigator.clipboard.writeText(text).catch(err => console.warn('Clipboard copy failed:', err));
-        }
         window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
-        showToast('Prompt copied to clipboard! Paste into Gemini and bring the reply back to Verify Reply.', 'success');
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(text)
+                .then(() => {
+                    showToast('Prompt copied to clipboard! Paste into Gemini and bring the reply back to Verify Reply.', 'success');
+                })
+                .catch(err => {
+                    console.warn('Clipboard copy failed:', err);
+                    showToast('Opened Gemini — use Copy to paste manually.', 'error');
+                });
+        } else {
+            console.warn('Clipboard API unavailable for Gemini launch.');
+            showToast('Opened Gemini — use Copy to paste manually.', 'error');
+        }
         return;
     }
 
@@ -2375,16 +2554,28 @@ function launchInExternalAi(provider) {
     const encoded = encodeURIComponent(text);
     const targetUrl = encoded.length <= 1800 ? `${baseUrl}?q=${encoded}` : baseUrl;
 
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(text).catch(err => console.warn('Clipboard copy failed:', err));
-    }
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
-    showToast(
-        encoded.length <= 1800
-            ? `Opened ${provider === 'claude' ? 'Claude' : 'ChatGPT'}! Bring the reply back to Verify Reply.`
-            : `Prompt copied to clipboard! Paste into ${provider === 'claude' ? 'Claude' : 'ChatGPT'} and verify the reply here.`,
-        'success'
-    );
+    if (encoded.length <= 1800) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(text).catch(err => console.warn('Clipboard copy failed:', err));
+        }
+        showToast(`Opened ${providerName}! Bring the reply back to Verify Reply.`, 'success');
+        return;
+    }
+
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(text)
+            .then(() => {
+                showToast(`Prompt copied to clipboard! Paste into ${providerName} and verify the reply here.`, 'success');
+            })
+            .catch(err => {
+                console.warn('Clipboard copy failed:', err);
+                showToast(`Opened ${providerName} — use Copy to paste manually.`, 'error');
+            });
+    } else {
+        console.warn(`Clipboard API unavailable for ${providerName} launch.`);
+        showToast(`Opened ${providerName} — use Copy to paste manually.`, 'error');
+    }
 }
 
 const DOMAIN_PLAYBOOKS = [
@@ -2481,6 +2672,45 @@ function closePrivacyLocalModal() {
     }
 }
 
+let lastLocalRagHealth = null;
+
+/**
+ * Updates `#rail-privacy-dot`, `#rail-privacy-label`, and `#rail-privacy-meta`
+ * safely using `textContent` from local companion health or auth posture.
+ *
+ * # Arguments
+ * * `health` - Local companion health payload object, `false` when offline, or `null` when unknown.
+ */
+function updateRailPrivacyStatus(health) {
+    const dot = document.getElementById('rail-privacy-dot');
+    const label = document.getElementById('rail-privacy-label');
+    const meta = document.getElementById('rail-privacy-meta');
+    if (!dot && !label && !meta) return;
+
+    if (health && typeof health === 'object') {
+        const files = health.indexed_files ?? 0;
+        const chunks = health.indexed_chunks ?? 0;
+        if (dot) dot.classList.add('is-online');
+        if (label) label.textContent = 'Local Companion Online';
+        if (meta) meta.textContent = `${files} files · ${chunks} chunks on 127.0.0.1:49152`;
+        return;
+    }
+
+    if (dot) dot.classList.remove('is-online');
+    if (health === false) {
+        if (label) label.textContent = 'Local Companion Offline';
+        if (meta) meta.textContent = 'Start companion on 127.0.0.1:49152';
+        return;
+    }
+
+    if (label) label.textContent = 'Zero-Upload Local Ready';
+    if (meta) {
+        meta.textContent = State.token
+            ? 'Own Data RAG · 127.0.0.1:49152'
+            : 'Local RAG on 127.0.0.1:49152';
+    }
+}
+
 /**
  * Checks the local companion health endpoint (`127.0.0.1:49152`) and updates the
  * status pill and summary inside `#privacy-local-modal`.
@@ -2502,6 +2732,8 @@ async function checkPrivacyLocalModalHealth() {
             throw new Error('Local companion API client unavailable');
         }
         const health = await API.localRagHealth();
+        lastLocalRagHealth = health;
+        updateRailPrivacyStatus(health);
         if (pill) {
             pill.className = 'rag-status-pill status-ready';
             pill.textContent = 'connected';
@@ -2515,6 +2747,8 @@ async function checkPrivacyLocalModalHealth() {
         return health;
     } catch (err) {
         console.warn('Local companion health check failed:', err);
+        lastLocalRagHealth = false;
+        updateRailPrivacyStatus(false);
         if (pill) {
             pill.className = 'rag-status-pill status-failed';
             pill.textContent = 'offline';
@@ -3540,6 +3774,7 @@ function getStudioCommands() {
         { label: 'Format: Claude XML', hint: 'Format', action: () => { switchTab('compress'); selectTargetModelFormat('claude_xml'); } },
         { label: 'Format: Reasoning Minimal', hint: 'Format', action: () => { switchTab('compress'); selectTargetModelFormat('reasoning_minimal'); } },
         { label: 'Local-First Privacy & Own Data', hint: 'Privacy', action: () => showPrivacyLocalInfo() },
+        { label: 'Toggle Sessions & Privacy Rail', hint: 'Layout', action: () => { switchTab('compress'); toggleStudioRail(); } },
         { label: 'Toggle Inspector Popover', hint: 'Inspector', action: () => { switchTab('compress'); toggleQualityBreakdown(); } },
         { label: 'Mode: Fact-Checked', hint: 'Preset', action: () => { switchTab('compress'); selectOutcomePreset('factchecked'); } },
         { label: 'Mode: Token Saver', hint: 'Preset', action: () => { switchTab('compress'); selectOutcomePreset('saver'); } },
@@ -3812,6 +4047,9 @@ function initStudioDeclarativeEvents() {
         clearInput: () => clearInput(),
         resetParentSession: () => resetParentSession(),
         resetContinuationChain: () => resetContinuationChain(),
+        toggleStudioRail: () => toggleStudioRail(),
+        selectRailLedger: (arg) => selectRailLedger(arg),
+        cyclePerspectiveOverride: () => cyclePerspectiveOverride(),
         revokeInheritedConstraint: (arg) => revokeInheritedConstraint(arg),
         selectActivePhase: (arg) => selectActivePhase(arg),
         setOutputView: (arg) => setOutputView(arg),
@@ -3826,7 +4064,7 @@ function initStudioDeclarativeEvents() {
         exportAuditSvg: () => exportAuditSvg(),
         openWorkbenchVerifyModal: () => openWorkbenchVerifyModal(),
         submitFeedback: (arg) => submitFeedback(arg),
-        copyStartCommand: () => RagWorkspace.copyStartCommand(),
+        copyStartCommand: (arg, e, el) => RagWorkspace.copyStartCommand(el),
         checkLocalHealth: () => RagWorkspace.checkLocalHealth(),
         openVerifyModal: () => RagWorkspace.openVerifyModal(),
         closeVerifyModal: () => RagWorkspace.closeVerifyModal(),
@@ -3895,6 +4133,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     loadRecentPromptRuns();
     syncPlatformShortcutBadges();
     initStudioDeclarativeEvents();
+    try {
+        const savedRail = localStorage.getItem('oryx_rail_collapsed');
+        const isCollapsed = savedRail === '1';
+        State.railCollapsed = isCollapsed;
+        const studioGrid = document.getElementById('studio-workspace-grid');
+        if (studioGrid) studioGrid.classList.toggle('rail-collapsed', isCollapsed);
+        const railBtn = document.getElementById('btn-toggle-rail');
+        if (railBtn) railBtn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+    } catch (err) {
+        console.warn('Failed to restore studio rail state:', err);
+    }
     syncTargetModelFormat();
     initTheme();
     initCustomSkinModal();
@@ -4234,6 +4483,10 @@ if (typeof window !== 'undefined') {
     window.updateCostMetrics = updateCostMetrics;
     window.detectDomain = detectDomain;
     window.updateDetectedDomain = updateDetectedDomain;
+    window.cyclePerspectiveOverride = cyclePerspectiveOverride;
+    window.toggleStudioRail = toggleStudioRail;
+    window.renderStudioRailChains = renderStudioRailChains;
+    window.selectRailLedger = selectRailLedger;
     window.setupDragAndDrop = setupDragAndDrop;
     window.handleFileSelect = handleFileSelect;
     window.processIngestedFile = processIngestedFile;
@@ -4298,6 +4551,10 @@ if (typeof globalThis !== 'undefined') {
     globalThis.updateCostMetrics = updateCostMetrics;
     globalThis.detectDomain = detectDomain;
     globalThis.updateDetectedDomain = updateDetectedDomain;
+    globalThis.cyclePerspectiveOverride = cyclePerspectiveOverride;
+    globalThis.toggleStudioRail = toggleStudioRail;
+    globalThis.renderStudioRailChains = renderStudioRailChains;
+    globalThis.selectRailLedger = selectRailLedger;
     globalThis.setupDragAndDrop = setupDragAndDrop;
     globalThis.handleFileSelect = handleFileSelect;
     globalThis.processIngestedFile = processIngestedFile;

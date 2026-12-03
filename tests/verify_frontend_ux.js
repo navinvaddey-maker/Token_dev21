@@ -1418,6 +1418,273 @@ async function runTestSuite() {
         `Phase 1 CSP: Zero inline onclick= or onchange= handlers in static/index.html (found ${inlineClickOrChange.length})`
     );
 
+    // =========================================================================
+    // Suite 13: Phase 2 — Full-Viewport Studio, Collapsible Session & Privacy Rail,
+    //           Interactive Perspective Lens
+    // =========================================================================
+    console.log('\n--- Suite 13: Phase 2 Studio Full-Viewport, Rail & Perspective Lens ---');
+    {
+
+    const tcRoot = doc.querySelector('.tc-root');
+    assert(
+        tcRoot !== null && tcRoot.classList.contains('studio-full-viewport'),
+        'Phase 2: .tc-root has class studio-full-viewport'
+    );
+
+    const workspaceGrid = doc.getElementById('studio-workspace-grid');
+    const studioRail = doc.getElementById('studio-rail');
+    const toggleRailBtn = doc.getElementById('btn-toggle-rail');
+    const railPrivacyCard = doc.getElementById('rail-privacy-card');
+    const railChainsList = doc.getElementById('rail-chains-list');
+    const railNewChainBtn = doc.getElementById('rail-new-chain-btn');
+    assert(
+        workspaceGrid !== null &&
+        studioRail !== null &&
+        toggleRailBtn !== null &&
+        toggleRailBtn.getAttribute('data-action') === 'toggleStudioRail' &&
+        toggleRailBtn.getAttribute('aria-controls') === 'studio-rail' &&
+        Boolean(toggleRailBtn.getAttribute('aria-label')) &&
+        railPrivacyCard !== null &&
+        railChainsList !== null &&
+        railNewChainBtn !== null,
+        'Phase 2: Studio workspace grid, collapsible rail, toggle button (with aria-label), privacy card, and chains list exist'
+    );
+
+    // Rail collapse/expand + localStorage persistence
+    win.toggleStudioRail(true);
+    const collapsedStored = win.localStorage.getItem('oryx_rail_collapsed');
+    assert(
+        workspaceGrid.classList.contains('rail-collapsed') &&
+        toggleRailBtn.getAttribute('aria-expanded') === 'false' &&
+        collapsedStored === '1',
+        'Phase 2: toggleStudioRail() collapses #studio-workspace-grid, sets aria-expanded="false", and persists oryx_rail_collapsed="1"'
+    );
+    win.toggleStudioRail(false);
+    const expandedStored = win.localStorage.getItem('oryx_rail_collapsed');
+    assert(
+        !workspaceGrid.classList.contains('rail-collapsed') &&
+        toggleRailBtn.getAttribute('aria-expanded') === 'true' &&
+        expandedStored === '0',
+        'Phase 2: toggleStudioRail(false) expands #studio-workspace-grid and restores aria-expanded="true"'
+    );
+
+    // Rail chains rendering (guest vs authenticated + XSS escaping + selectRailLedger)
+    const prevRailToken = win.State.token;
+    const prevRailLedgers = win.State.recentLedgers;
+    win.State.token = null;
+    win.resetParentSession(true);
+    win.renderStudioRailChains();
+    assert(
+        railChainsList.textContent.includes('Sign in to save'),
+        'Phase 2: renderStudioRailChains() renders guest prompt when logged out'
+    );
+
+    win.State.token = 'phase2-test-token';
+    win.State.recentLedgers = [
+        {
+            ledger_id: 'rail-led-1',
+            objective: '<img src=x onerror=alert(1)> Auth refactor',
+            turn_count: 3,
+            domain: 'Software Engineering',
+            parent_raw_prompt: 'Refactor auth middleware cleanly'
+        }
+    ];
+    win.renderStudioRailChains();
+    const railItemBtn = railChainsList.querySelector('.rail-chain-item');
+    assert(
+        railItemBtn !== null &&
+        railChainsList.querySelector('img') === null &&
+        !railChainsList.innerHTML.includes('<img') &&
+        railChainsList.innerHTML.includes('&lt;img') &&
+        railItemBtn.textContent.includes('Auth refactor') &&
+        railItemBtn.textContent.includes('Turn 3'),
+        'Phase 2: renderStudioRailChains() renders clickable .rail-chain-item buttons with XSS-escaped objective text'
+    );
+
+    win.selectRailLedger('rail-led-1');
+    const parentLockBarEl = doc.getElementById('parent-lock-bar');
+    assert(
+        win.State.parentId === 'rail-led-1' &&
+        parentLockBarEl &&
+        parentLockBarEl.style.display === 'flex' &&
+        railChainsList.querySelector('.rail-chain-item.active') !== null,
+        'Phase 2: selectRailLedger("rail-led-1") resumes chain (State.parentId & #parent-lock-bar)'
+    );
+    win.resetParentSession(true);
+    win.State.token = prevRailToken;
+    win.State.recentLedgers = prevRailLedgers;
+    win.renderStudioRailChains();
+
+    // Interactive Perspective Lens cycling & clearInput / resetParentSession reset
+    const perspBadge = doc.getElementById('perspective-badge');
+    assert(
+        perspBadge !== null &&
+        perspBadge.tagName === 'BUTTON' &&
+        perspBadge.getAttribute('data-action') === 'cyclePerspectiveOverride' &&
+        perspBadge.getAttribute('aria-pressed') === 'false',
+        'Phase 2: #perspective-badge is a <button> with data-action="cyclePerspectiveOverride" and aria-pressed="false"'
+    );
+
+    win.clearInput();
+    win.cyclePerspectiveOverride();
+    const c1 = win.State.perspectiveOverride === 'Consumer' && perspBadge.textContent === 'Consumer' && perspBadge.classList.contains('is-override') && perspBadge.getAttribute('aria-pressed') === 'true';
+    win.cyclePerspectiveOverride();
+    const c2 = win.State.perspectiveOverride === 'Practitioner' && perspBadge.textContent === 'Practitioner' && perspBadge.classList.contains('is-override');
+    win.cyclePerspectiveOverride();
+    const c3 = win.State.perspectiveOverride === 'Investor' && perspBadge.textContent === 'Investor' && perspBadge.classList.contains('is-override');
+    win.cyclePerspectiveOverride();
+    const c4 = win.State.perspectiveOverride === null && !perspBadge.classList.contains('is-override') && perspBadge.getAttribute('aria-pressed') === 'false';
+    assert(
+        c1 && c2 && c3 && c4,
+        'Phase 2: cyclePerspectiveOverride() cycles Consumer -> Practitioner -> Investor -> Auto and toggles .is-override + aria-pressed'
+    );
+
+    win.cyclePerspectiveOverride();
+    win.clearInput();
+    assert(
+        win.State.perspectiveOverride === null && !perspBadge.classList.contains('is-override'),
+        'Phase 2: clearInput() resets State.perspectiveOverride to null'
+    );
+
+    win.cyclePerspectiveOverride();
+    win.resetParentSession(true);
+    assert(
+        win.State.perspectiveOverride === null && !perspBadge.classList.contains('is-override') && perspBadge.getAttribute('aria-pressed') === 'false',
+        'Phase 2: resetParentSession() clears State.perspectiveOverride'
+    );
+
+    // Guest Verify Reply preview, onAuthExpired safety & copyStartCommand(modalBtn)
+    const ragWorkspacePath = path.resolve(__dirname, '../static/rag_workspace.js');
+    if (!win.RagWorkspace) {
+        injectScript(fs.readFileSync(ragWorkspacePath, 'utf8'));
+    }
+    const verifyPromptText = 'Verify PostgreSQL 16 requirement without dropping guest prompt text';
+    doc.getElementById('prompt-input').value = verifyPromptText;
+    win.State.token = null;
+    let authExpiredCalled = false;
+    const origOnAuthExpired = win.onAuthExpired;
+    win.onAuthExpired = () => {
+        authExpiredCalled = true;
+        origOnAuthExpired();
+    };
+    doc.getElementById('verify-facts-input').value = '[F1] PostgreSQL 16 is required';
+    doc.getElementById('verify-answer-input').value = 'You must use PostgreSQL 16 for this deployment.';
+    await win.RagWorkspace.runVerify();
+    const verifyOutBox = doc.getElementById('verify-result-box');
+    assert(
+        !authExpiredCalled &&
+        doc.getElementById('prompt-input').value === verifyPromptText &&
+        verifyOutBox &&
+        verifyOutBox.style.display === 'block' &&
+        verifyOutBox.textContent.includes('Guest Preview'),
+        'Phase 2: Guest RagWorkspace.runVerify() renders Guest Preview without calling onAuthExpired() or clearing #prompt-input'
+    );
+    win.onAuthExpired = origOnAuthExpired;
+
+    win.clearInput();
+    assert(
+        doc.getElementById('verify-facts-input').value === '' &&
+        doc.getElementById('verify-answer-input').value === '' &&
+        verifyOutBox.style.display === 'none' &&
+        win.RagWorkspace.lastVerifyReport === null,
+        'Phase 2: clearInput() clears verify inputs, hides #verify-result-box, and resets RagWorkspace.lastVerifyReport'
+    );
+
+    const modalCopyBtn = doc.querySelector('#privacy-local-modal [data-action="copyStartCommand"]');
+    const privacyCmdText = doc.getElementById('privacy-local-start-cmd')?.textContent?.trim();
+    let copiedCmd = '';
+    const origClipboard = win.navigator.clipboard;
+    Object.defineProperty(win.navigator, 'clipboard', {
+        configurable: true,
+        value: {
+            writeText: async (txt) => {
+                copiedCmd = txt;
+            }
+        }
+    });
+    win.RagWorkspace.copyStartCommand(modalCopyBtn);
+    await new Promise(r => setTimeout(r, 15));
+    win.RagWorkspace.copyStartCommand(modalCopyBtn);
+    await new Promise(r => setTimeout(r, 15));
+    assert(
+        modalCopyBtn !== null &&
+        copiedCmd === privacyCmdText &&
+        modalCopyBtn.dataset.origLabel === 'Copy Command' &&
+        modalCopyBtn.textContent === '✓ Command Copied',
+        'Phase 2: copyStartCommand(modalBtn) reads #privacy-local-start-cmd and preserves dataset.origLabel on double-click'
+    );
+    if (modalCopyBtn._copyResetTimer) clearTimeout(modalCopyBtn._copyResetTimer);
+    Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: origClipboard });
+    win.clearInput();
+    }
+
+    // =========================================================================
+    // Suite 14: Phase 3 — Enterprise Apple HIG Admin Console Unification
+    // =========================================================================
+    console.log('\n--- Suite 14: Phase 3 Admin Console Apple HIG Unification ---');
+    {
+
+    const adminHtmlPath = path.resolve(__dirname, '../static/admin.html');
+    const adminCssPath = path.resolve(__dirname, '../static/admin.css');
+    const adminJsPath = path.resolve(__dirname, '../static/admin.js');
+    const phase3AdminHtml = fs.readFileSync(adminHtmlPath, 'utf8');
+    const phase3AdminCss = fs.readFileSync(adminCssPath, 'utf8');
+    const phase3AdminJs = fs.readFileSync(adminJsPath, 'utf8');
+
+    const adminDom = new JSDOM(phase3AdminHtml, { url: 'http://localhost:8081/admin.html' });
+    const adminDoc = adminDom.window.document;
+
+    const adminInlineHandlers = phase3AdminHtml.match(/\son(?:click|change|input|submit)\s*=/gi) || [];
+    assert(
+        adminInlineHandlers.length === 0,
+        `Phase 3 CSP: static/admin.html has zero inline onclick=/onchange= handlers (found ${adminInlineHandlers.length})`
+    );
+
+    assert(
+        adminDoc.body !== null &&
+        adminDoc.body.classList.contains('theme-light') &&
+        adminDoc.querySelector('.admin-ops-grid') !== null &&
+        adminDoc.getElementById('usageChart') !== null &&
+        adminDoc.getElementById('hud-live-feed') !== null &&
+        adminDoc.getElementById('hud-perf-panel') !== null &&
+        adminDoc.getElementById('hud-guard-matrix') !== null &&
+        adminDoc.querySelectorAll('#hud-guard-matrix .ops-guard-row').length === 5 &&
+        adminDoc.getElementById('hud-radar-canvas') === null &&
+        adminDoc.getElementById('hud-wave-canvas') === null &&
+        adminDoc.querySelector('.hollywood-grid') === null,
+        'Phase 3: static/admin.html uses theme-light, .admin-ops-grid, 5-row #hud-guard-matrix, and removes legacy HUD canvases/.hollywood-grid'
+    );
+
+    const requiredAdminIds = [
+        'users-tbody',
+        'history-tbody',
+        'feedback-type-tbody',
+        'rag-docs-tbody',
+        'edit-user-modal',
+        'cmd-palette-modal'
+    ];
+    assert(
+        requiredAdminIds.every(id => adminDoc.getElementById(id) !== null),
+        'Phase 3: static/admin.html preserves all required section & table IDs'
+    );
+
+    const adminJsWithoutBlockComments = phase3AdminJs.replace(/\/\*[\s\S]*?\*\//g, '');
+    assert(
+        !/\brequestAnimationFrame\b/.test(adminJsWithoutBlockComments) &&
+        !/\brequestAnimationFrame\s*\(/.test(phase3AdminJs) &&
+        /\bgetComputedStyle\b/.test(phase3AdminJs),
+        'Phase 3: static/admin.js has zero requestAnimationFrame calls and uses getComputedStyle for Light/Dark Chart.js parity'
+    );
+
+    assert(
+        phase3AdminCss.includes('--bg-canvas') &&
+        phase3AdminCss.includes('--surface-card') &&
+        phase3AdminCss.includes('--border-hairline') &&
+        !phase3AdminCss.includes('.hollywood-grid'),
+        'Phase 3: static/admin.css consumes Apple HIG tokens (--bg-canvas, --surface-card, --border-hairline) with zero .hollywood-grid rules'
+    );
+    }
+
     // Final Summary
     console.log('\n======================================================');
     console.log(` Results: ${passed} PASSED | ${failed} FAILED`);

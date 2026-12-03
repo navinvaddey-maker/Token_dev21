@@ -111,21 +111,34 @@ const RagWorkspace = {
         }
     },
 
-    copyStartCommand() {
-        const cmd = document.getElementById('local-rag-start-cmd')?.textContent?.trim() || 'cargo run --bin rag -- --watch ./docs';
+    copyStartCommand(triggerBtn) {
+        const isPrivacyModal = Boolean(
+            triggerBtn &&
+            typeof triggerBtn.closest === 'function' &&
+            triggerBtn.closest('#privacy-local-modal')
+        );
+        const cmdElId = isPrivacyModal ? 'privacy-local-start-cmd' : 'local-rag-start-cmd';
+        const cmd = document.getElementById(cmdElId)?.textContent?.trim()
+            || 'cargo run --bin rag -- --watch ./docs';
+        const btn = triggerBtn || document.getElementById('local-rag-copy-cmd-btn');
         if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
             showToast('Clipboard unavailable in this browser context', 'error');
             return;
         }
         navigator.clipboard.writeText(cmd).then(() => {
-            const btn = document.getElementById('local-rag-copy-cmd-btn');
             if (btn) {
-                const prev = btn.textContent;
+                if (!btn.dataset.origLabel) {
+                    btn.dataset.origLabel = btn.textContent;
+                }
+                if (btn._copyResetTimer) {
+                    clearTimeout(btn._copyResetTimer);
+                }
                 btn.textContent = '✓ Command Copied';
                 btn.classList.add('btn-copied');
-                setTimeout(() => {
-                    btn.textContent = prev;
+                btn._copyResetTimer = setTimeout(() => {
+                    btn.textContent = btn.dataset.origLabel || 'Copy Command';
                     btn.classList.remove('btn-copied');
+                    btn._copyResetTimer = null;
                 }, 1800);
             }
             showToast('Local companion start command copied.', 'success');
@@ -302,6 +315,9 @@ const RagWorkspace = {
 
         const badgeBg = passed ? 'rgba(16,185,129,0.16)' : 'rgba(239,68,68,0.16)';
         const badgeFg = passed ? '#10b981' : '#ef4444';
+        const guestPreviewPill = report.is_guest_preview
+            ? '<span style="padding:0.18rem 0.5rem;border-radius:999px;font-size:0.7rem;font-weight:600;background:var(--accent-tint);color:var(--accent-text);border:1px solid var(--accent-border);">Guest Preview · Sign in for full server grounding audit</span>'
+            : '';
 
         let html = `
             <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.65rem;">
@@ -310,6 +326,7 @@ const RagWorkspace = {
                         ${passed ? '✓ GROUNDED' : '✕ ISSUES FOUND'}
                     </span>
                     <span style="font-size:0.76rem;color:var(--head-text);font-weight:600;">Score: ${scorePct}%</span>
+                    ${guestPreviewPill}
                     <span style="font-size:0.72rem;color:var(--text-muted);">Grounded: ${grounded.length} · Partial: ${partial.length} · Not Found: ${notFound.length} · Unsupported: ${unsupported.length} · Missing: ${missing.length}</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
@@ -377,21 +394,142 @@ const RagWorkspace = {
         }).catch(err => showToast('Copy failed: ' + err.message, 'error'));
     },
 
-    async runVerify() {
-        const factsRaw = document.getElementById('verify-facts-input')?.value.trim() || '';
-        const answerRaw = document.getElementById('verify-answer-input')?.value.trim() || '';
+    evaluateGuestVerifyPreview(numberedFacts, answerRaw) {
+        const stopWords = new Set([
+            'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'our',
+            'are', 'was', 'were', 'been', 'being', 'have', 'has', 'had', 'will', 'would',
+            'could', 'should', 'must', 'only', 'than', 'then', 'when', 'where', 'what',
+            'which', 'while', 'about', 'against', 'between', 'after', 'before'
+        ]);
+        const tokenize = (s) => String(s || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9.\-_]+/g, ' ')
+            .split(/\s+/)
+            .filter(w => w.length >= 3 && !stopWords.has(w));
+        const hasNegation = (s) => /\b(not|no|never|without|don't|dont|doesn't|doesnt|cannot|can't|cant|exclude|excludes|avoid|prohibit|prohibited)\b/i.test(String(s || ''));
 
-        if (!answerRaw) {
-            return showToast('Paste the LLM reply to verify.', 'error');
+        const facts = Array.isArray(numberedFacts) ? numberedFacts : [];
+        if (facts.length === 0) {
+            return {
+                is_guest_preview: true,
+                passed: false,
+                grounding_score: 0,
+                grounded: [],
+                partial: [],
+                not_found: [],
+                unsupported_claims: [{ issue: 'NO_SOURCE_FACTS', detail: 'Paste at least one source fact line above to preview grounding.' }],
+                missing_items: []
+            };
         }
 
-        const numbered_facts = factsRaw
-            .split(/\r?\n/)
-            .map(l => l.trim())
-            .filter(Boolean)
-            .map((text, idx) => ({ id: `F${idx + 1}`, text }));
+        const answerSentences = String(answerRaw || '')
+            .split(/[\r\n.!?]+/)
+            .map(s => s.trim())
+            .filter(Boolean);
+        const answerAllTokens = new Set(tokenize(answerRaw));
 
+        const grounded = [];
+        const partial = [];
+        const notFound = [];
+        const unsupportedClaims = [];
+        const missingItems = [];
+
+        facts.forEach((f) => {
+            const rawFact = String(f.text || '');
+            const strippedFact = rawFact
+                .replace(/^\[[FC]\d+\]\s*/i, '')
+                .replace(/^Exclude:\s*/i, '')
+                .trim();
+            const isExclusion = /^\[C\d+\]\s*Exclude:/i.test(rawFact) || hasNegation(rawFact);
+            const factTokens = tokenize(strippedFact);
+
+            if (factTokens.length === 0) {
+                notFound.push({ status: 'NOT_FOUND', item: rawFact, cited_facts: [f.id] });
+                missingItems.push(f.id);
+                return;
+            }
+
+            let bestScore = 0;
+            let bestSentence = '';
+            answerSentences.forEach((sent) => {
+                const sentTokens = new Set(tokenize(sent));
+                let hits = 0;
+                factTokens.forEach((t) => {
+                    if (sentTokens.has(t)) hits++;
+                });
+                const ratio = hits / factTokens.length;
+                if (ratio > bestScore) {
+                    bestScore = ratio;
+                    bestSentence = sent;
+                }
+            });
+
+            if (bestScore === 0) {
+                let globalHits = 0;
+                factTokens.forEach((t) => {
+                    if (answerAllTokens.has(t)) globalHits++;
+                });
+                bestScore = globalHits / factTokens.length;
+            }
+
+            const targetForPolarity = bestSentence || answerRaw;
+            const answerHasNeg = hasNegation(targetForPolarity);
+            if (bestScore >= 0.4 && isExclusion !== answerHasNeg) {
+                notFound.push({ status: 'NOT_FOUND', item: rawFact, cited_facts: [f.id] });
+                unsupportedClaims.push({
+                    issue: 'POLARITY_CONFLICT',
+                    detail: `Negation/exclusion mismatch for ${f.id}: "${strippedFact}"`
+                });
+                return;
+            }
+
+            if (bestScore >= 0.55) {
+                grounded.push({ status: 'FOUND', item: rawFact, cited_facts: [f.id] });
+            } else if (bestScore >= 0.25) {
+                partial.push({ status: 'PARTIAL_MATCH', item: rawFact, cited_facts: [f.id] });
+            } else {
+                notFound.push({ status: 'NOT_FOUND', item: rawFact, cited_facts: [f.id] });
+                missingItems.push(f.id);
+            }
+        });
+
+        const score = Math.max(0, Math.min(1, (grounded.length + 0.5 * partial.length) / facts.length));
+        const passed = unsupportedClaims.length === 0 && notFound.length === 0 && grounded.length > 0;
+        return {
+            is_guest_preview: true,
+            passed,
+            grounding_score: score,
+            grounded,
+            partial,
+            not_found: notFound,
+            unsupported_claims: unsupportedClaims,
+            missing_items: missingItems
+        };
+    },
+
+    async runVerify() {
         try {
+            const factsRaw = document.getElementById('verify-facts-input')?.value.trim() || '';
+            const answerRaw = document.getElementById('verify-answer-input')?.value.trim() || '';
+
+            if (!answerRaw) {
+                return showToast('Paste the LLM reply to verify.', 'error');
+            }
+
+            const numbered_facts = factsRaw
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(Boolean)
+                .map((text, idx) => ({ id: `F${idx + 1}`, text }));
+
+            const isAuthed = typeof State !== 'undefined' && Boolean(State.token);
+            if (!isAuthed) {
+                const previewReport = this.evaluateGuestVerifyPreview(numbered_facts, answerRaw);
+                this.renderVerifyReport(previewReport);
+                showToast('Guest grounding preview complete.', 'success');
+                return;
+            }
+
             const report = await API.verifyGrounding({
                 llm_answer: answerRaw,
                 numbered_facts,

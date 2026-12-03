@@ -91,12 +91,41 @@ const State = {
     users: [],
     history: [],
     ragDocs: [],
-    selectedFile: null
+    selectedFile: null,
+    lastAnalytics: null
 };
+
+// ── Storage Helpers ─────────────────────────────────────────────────────────
+
+function safeStorageGet(key) {
+    try {
+        return localStorage.getItem(key);
+    } catch (err) {
+        console.warn(`[Admin] Failed to read localStorage key "${key}":`, err);
+        return null;
+    }
+}
+
+function safeStorageSet(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch (err) {
+        console.warn(`[Admin] Failed to write localStorage key "${key}":`, err);
+    }
+}
+
+function safeStorageRemove(key) {
+    try {
+        localStorage.removeItem(key);
+    } catch (err) {
+        console.warn(`[Admin] Failed to remove localStorage key "${key}":`, err);
+    }
+}
 
 // ── Init ────────────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', async () => {
+    initAdminTheme();
     // Authoritative session verification via HttpOnly cookie (`GET /api/me`).
     try {
         const meRes = await fetch('/api/me', { credentials: 'same-origin' });
@@ -115,7 +144,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         State.username = me.username;
         State.businessType = me.business_type;
         State.role = me.role;
-    } catch (_) {
+    } catch (err) {
+        console.warn('Admin auth verification failed:', err);
         window.location.href = '/';
         return;
     }
@@ -125,12 +155,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (avatarEl && State.username) {
         avatarEl.textContent = State.username.charAt(0).toUpperCase();
     }
-    initAdminTheme();
     OryxDomUtils.initHoverTiltEmblem('admin-logo-3d');
     initEventListeners();
     initHudClock();
     initCommandPalette();
-    initHollywoodCanvases();
     initAutoSync();
     loadOverview();
 });
@@ -139,6 +167,8 @@ function applyAdminTheme(themeClass) {
     const normalized = (themeClass === 'theme-light') ? 'theme-light' : 'theme-dark';
     const scheme = normalized === 'theme-dark' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-theme', scheme);
+    document.documentElement.classList.toggle('dark', scheme === 'dark');
+    document.documentElement.classList.toggle('light', scheme === 'light');
     document.documentElement.style.colorScheme = scheme;
     document.body.classList.remove('theme-light', 'theme-dark', 'theme-night');
     document.body.classList.add(normalized);
@@ -150,13 +180,13 @@ function applyAdminTheme(themeClass) {
 }
 
 function initAdminTheme() {
-    const saved = localStorage.getItem('oryx_theme');
+    const saved = safeStorageGet('oryx_theme');
     if (saved) {
         applyAdminTheme(saved);
     } else {
         const prefersDark = typeof window.matchMedia === 'function'
             ? window.matchMedia('(prefers-color-scheme: dark)').matches
-            : true;
+            : false;
         applyAdminTheme(prefersDark ? 'theme-dark' : 'theme-light');
     }
 }
@@ -164,8 +194,11 @@ function initAdminTheme() {
 function toggleAdminTheme() {
     const isDark = document.body.classList.contains('theme-dark');
     const next = isDark ? 'theme-light' : 'theme-dark';
-    localStorage.setItem('oryx_theme', next);
+    safeStorageSet('oryx_theme', next);
     applyAdminTheme(next);
+    if (State.lastAnalytics !== undefined && document.getElementById('usageChart') && typeof Chart !== 'undefined') {
+        renderUsageChart(State.lastAnalytics);
+    }
 }
 
 function initEventListeners() {
@@ -182,12 +215,14 @@ function initEventListeners() {
     document.getElementById('logout-btn').addEventListener('click', async () => {
         try {
             await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
-        } catch (_) {}
-        localStorage.removeItem('tce_token');
-        localStorage.removeItem('tce_user_id');
-        localStorage.removeItem('tce_username');
-        localStorage.removeItem('tce_business_type');
-        localStorage.removeItem('tce_role');
+        } catch (err) {
+            console.warn('Logout request failed:', err);
+        }
+        safeStorageRemove('tce_token');
+        safeStorageRemove('tce_user_id');
+        safeStorageRemove('tce_username');
+        safeStorageRemove('tce_business_type');
+        safeStorageRemove('tce_role');
         window.location.href = '/';
     });
 
@@ -232,7 +267,10 @@ function initEventListeners() {
     const mobileBtn = document.getElementById('mobile-menu-btn');
     const sidebar = document.getElementById('admin-sidebar');
     if (mobileBtn && sidebar) {
-        mobileBtn.addEventListener('click', () => sidebar.classList.toggle('open'));
+        mobileBtn.addEventListener('click', () => {
+            const isOpen = sidebar.classList.toggle('open');
+            mobileBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        });
     }
 
     // Shared Light/Dark Theme toggle
@@ -320,8 +358,8 @@ async function apiFetch(url, options = {}) {
     }
 
     if (!response.ok) {
-        const err = await response.json();
-        throw new Error(err.error?.message || 'API request failed');
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.error?.message || `API request failed (${response.status})`);
     }
 
     if (response.status === 204) return null;
@@ -349,13 +387,13 @@ function initCommandPalette() {
     if (!modal || !input || !list) return;
 
     const commands = [
-        { label: 'Overview — Mission Control HUD', hint: 'Section', action: () => switchSection('overview') },
+        { label: 'Overview — Operations & Telemetry', hint: 'Section', action: () => switchSection('overview') },
         { label: 'User Management — Accounts & Roles', hint: 'Section', action: () => switchSection('users') },
         { label: 'Global History — Pipeline Runs', hint: 'Section', action: () => switchSection('history') },
         { label: 'Feedback Signals — Quality & Sentiment', hint: 'Section', action: () => switchSection('feedback') },
         { label: 'RAG Knowledge Base — Vector Docs', hint: 'Section', action: () => switchSection('rag') },
         { label: 'Ask (RAG) — Internal Query Console', hint: 'Section', action: () => switchSection('ask') },
-        { label: 'Sync HUD Telemetry Now', hint: 'Action', action: () => loadOverview() },
+        { label: 'Sync Telemetry Now', hint: 'Action', action: () => loadOverview() },
         { label: 'Return to Oryx Studio', hint: 'Link', action: () => { window.location.href = '/'; } },
     ];
 
@@ -366,7 +404,7 @@ function initCommandPalette() {
         matches.forEach((cmd, idx) => {
             const row = document.createElement('div');
             row.className = 'cmd-palette-item' + (idx === 0 ? ' selected' : '');
-            row.innerHTML = `<span>${cmd.label}</span><span class="hud-panel-tag">${cmd.hint}</span>`;
+            row.innerHTML = `<span>${escapeHtml(cmd.label)}</span><span class="ops-tag">${escapeHtml(cmd.hint)}</span>`;
             row.addEventListener('click', () => {
                 close();
                 cmd.action();
@@ -421,7 +459,9 @@ function copyHudValue(text, el) {
             el.textContent = '✓ Copied';
             setTimeout(() => { el.textContent = prev; }, 1200);
         }
-    }).catch(() => { });
+    }).catch((err) => {
+        console.warn('Clipboard copy failed:', err);
+    });
 }
 
 function renderHudPerformance(sysPerf, engagement, errMetrics) {
@@ -442,19 +482,20 @@ function renderHudPerformance(sysPerf, engagement, errMetrics) {
     const errRate = Number(errMetrics?.error_rate ?? errMetrics?.percentage_with_warnings ?? 0);
     const healthPct = Math.max(0, Math.min(100, Math.round(100 - errRate)));
     const latencyPct = Math.min(100, Math.max(8, Math.round((avgLatencyMs / 500) * 100)));
+    const latencyText = avgLatencyMs > 0 ? `${avgLatencyMs.toFixed(0)} ms` : 'Healthy';
 
     panel.innerHTML = `
-        <div class="hud-meter-row">
-            <div class="hud-meter-label"><span>Pipeline Health</span><span>${healthPct}%</span></div>
-            <div class="hud-meter-track"><div class="hud-meter-fill" style="width:${healthPct}%; background: linear-gradient(90deg, #10b981, #22d3ee);"></div></div>
+        <div class="ops-meter-row">
+            <div class="ops-meter-label"><span>Pipeline Health</span><strong>${escapeHtml(healthPct)}%</strong></div>
+            <div class="ops-meter-track"><div class="ops-meter-fill is-healthy" style="width:${healthPct}%;"></div></div>
         </div>
-        <div class="hud-meter-row">
-            <div class="hud-meter-label"><span>Avg Engine Latency</span><span>${avgLatencyMs > 0 ? `${avgLatencyMs.toFixed(0)} ms` : 'Nominal'}</span></div>
-            <div class="hud-meter-track"><div class="hud-meter-fill" style="width:${latencyPct}%;"></div></div>
+        <div class="ops-meter-row">
+            <div class="ops-meter-label"><span>Avg Engine Latency</span><strong>${escapeHtml(latencyText)}</strong></div>
+            <div class="ops-meter-track"><div class="ops-meter-fill is-accent" style="width:${latencyPct}%;"></div></div>
         </div>
-        <div class="hud-meter-row">
-            <div class="hud-meter-label"><span>Active User Engagement</span><span>${activeUsers} active (${engPct}%)</span></div>
-            <div class="hud-meter-track"><div class="hud-meter-fill" style="width:${Math.max(6, engPct)}%; background: linear-gradient(90deg, #a855f7, #3b82f6);"></div></div>
+        <div class="ops-meter-row">
+            <div class="ops-meter-label"><span>Active User Engagement</span><strong>${escapeHtml(activeUsers)} active (${escapeHtml(engPct)}%)</strong></div>
+            <div class="ops-meter-track"><div class="ops-meter-fill is-accent" style="width:${Math.max(6, engPct)}%;"></div></div>
         </div>
     `;
 }
@@ -470,180 +511,77 @@ function initAutoSync() {
     if (btn) {
         btn.addEventListener('click', () => {
             State.autoSync = !State.autoSync;
-            btn.textContent = State.autoSync ? 'AUTO-SYNC: ON' : 'AUTO-SYNC: OFF';
-            btn.style.opacity = State.autoSync ? '1' : '0.6';
+            btn.textContent = State.autoSync ? 'Live Sync: On' : 'Live Sync: Off';
+            btn.style.opacity = State.autoSync ? '1' : '0.65';
         });
     }
 }
 
 function initHollywoodCanvases() {
-    const reduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const radar = document.getElementById('hud-radar-canvas');
-    const wave = document.getElementById('hud-wave-canvas');
-
-    let angle = 0;
-    let phase = 0;
-    const stageNodes = ['S0', 'S1', 'S2', 'NPAE', 'ORY', 'GUARD'];
-
-    const drawRadar = () => {
-        if (!radar || !radar.getContext) return;
-        const ctx = radar.getContext('2d');
-        if (!ctx) return;
-        const w = radar.width;
-        const h = radar.height;
-        const cx = w / 2;
-        const cy = h / 2;
-        const maxR = Math.min(cx, cy) - 18;
-
-        ctx.clearRect(0, 0, w, h);
-
-        // Concentric rings
-        [0.33, 0.66, 1].forEach(frac => {
-            ctx.beginPath();
-            ctx.arc(cx, cy, maxR * frac, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(34, 211, 238, 0.16)';
-            ctx.lineWidth = 1;
-            ctx.stroke();
-        });
-
-        // Crosshairs
-        ctx.beginPath();
-        ctx.moveTo(cx - maxR, cy);
-        ctx.lineTo(cx + maxR, cy);
-        ctx.moveTo(cx, cy - maxR);
-        ctx.lineTo(cx, cy + maxR);
-        ctx.strokeStyle = 'rgba(34, 211, 238, 0.1)';
-        ctx.stroke();
-
-        // Sweep sector
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(angle);
-        const grad = ctx.createLinearGradient(0, 0, maxR, 0);
-        grad.addColorStop(0, 'rgba(34, 211, 238, 0.35)');
-        grad.addColorStop(1, 'rgba(34, 211, 238, 0.02)');
-        ctx.beginPath();
-        ctx.moveTo(0, 0);
-        ctx.arc(0, 0, maxR, -0.45, 0);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
-        ctx.restore();
-
-        // Pipeline stage nodes around perimeter
-        stageNodes.forEach((lbl, idx) => {
-            const a = (idx / stageNodes.length) * Math.PI * 2 - Math.PI / 2;
-            const nx = cx + Math.cos(a) * (maxR * 0.78);
-            const ny = cy + Math.sin(a) * (maxR * 0.78);
-            const dist = Math.abs(((angle % (Math.PI * 2)) - (a + Math.PI * 2) % (Math.PI * 2)));
-            const active = dist < 0.55;
-
-            ctx.beginPath();
-            ctx.arc(nx, ny, active ? 4.5 : 3, 0, Math.PI * 2);
-            ctx.fillStyle = active ? '#34d399' : '#22d3ee';
-            ctx.fill();
-
-            ctx.fillStyle = active ? '#f8fafc' : '#94a3b8';
-            ctx.font = '600 9px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.fillText(lbl, nx, ny - 8);
-        });
-
-        // Core pulse
-        ctx.beginPath();
-        ctx.arc(cx, cy, 4, 0, Math.PI * 2);
-        ctx.fillStyle = '#22d3ee';
-        ctx.fill();
-    };
-
-    const drawWave = () => {
-        if (!wave || !wave.getContext) return;
-        const ctx = wave.getContext('2d');
-        if (!ctx) return;
-        const w = wave.width;
-        const h = wave.height;
-        ctx.clearRect(0, 0, w, h);
-
-        // Center baseline
-        ctx.beginPath();
-        ctx.moveTo(0, h / 2);
-        ctx.lineTo(w, h / 2);
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        // Primary cyan carrier + secondary emerald savings harmonic
-        [
-            { amp: 20, freq: 0.025, speed: 1, color: '#22d3ee' },
-            { amp: 13, freq: 0.04, speed: 1.6, color: '#34d399' },
-        ].forEach(ch => {
-            ctx.beginPath();
-            for (let x = 0; x <= w; x += 4) {
-                const env = Math.sin((x / w) * Math.PI);
-                const y = h / 2 + Math.sin(x * ch.freq + phase * ch.speed) * ch.amp * env;
-                if (x === 0) ctx.moveTo(x, y);
-                else ctx.lineTo(x, y);
-            }
-            ctx.strokeStyle = ch.color;
-            ctx.lineWidth = 1.6;
-            ctx.stroke();
-        });
-    };
-
-    drawRadar();
-    drawWave();
-    if (!reduced && typeof requestAnimationFrame === 'function') {
-        const tick = () => {
-            angle += 0.025;
-            phase += 0.08;
-            drawRadar();
-            drawWave();
-            requestAnimationFrame(tick);
-        };
-        requestAnimationFrame(tick);
-    }
+    // Retired in Phase 3: legacy radar/oscilloscope canvas animation removed for Apple HIG parity.
 }
 
 function renderHudLiveFeed(records) {
     const feed = document.getElementById('hud-live-feed');
     if (!feed) return;
     if (!Array.isArray(records) || records.length === 0) {
-        feed.innerHTML = '<div class="hud-kpi-sub">Awaiting pipeline executions... <span class="hud-cursor"></span></div>';
+        feed.innerHTML = '<div class="hud-kpi-sub">No recent pipeline runs recorded.</div>';
         return;
     }
     feed.innerHTML = records.slice(0, 6).map(r => {
-        const uid = escapeHtml(String(r.user_id || '').slice(0, 8));
+        const uid = escapeHtml(String(r.user_id || '').slice(0, 8) || 'system');
         const orig = Number(r.token_original) || 0;
         const fin = Number(r.token_final) || 0;
         const saved = Number(r.tokens_saved) || 0;
-        const mode = escapeHtml(String(r.mode || 'balanced').toUpperCase());
-        const t = escapeHtml(r.created_at ? new Date(r.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '--:--');
+        const mode = escapeHtml(String(r.mode || 'balanced'));
+        const t = escapeHtml(formatHudDate(r.created_at));
         return `
-            <div class="hud-ops-line">
-                <div class="hud-ops-top">
-                    <span>[OK] USR:${uid}</span>
-                    <span class="hud-panel-tag">${mode}</span>
+            <div class="ops-feed-row">
+                <div class="ops-feed-meta">
+                    <span class="ops-feed-user">${uid}</span>
+                    <span class="ops-tag">${mode}</span>
                 </div>
-                <div class="hud-ops-detail">
-                    <span>${orig} → ${fin} tok <strong style="color:#34d399;">(+${saved})</strong></span>
-                    <span>${t}</span>
+                <div class="ops-feed-stats">
+                    <span>${escapeHtml(orig)} → ${escapeHtml(fin)} <span class="ops-feed-saved">(+${escapeHtml(saved)})</span></span>
+                    <span class="ops-feed-time">${t}</span>
                 </div>
             </div>`;
-    }).join('') + '<div class="hud-kpi-sub" style="margin-top:4px;">STREAMING LIVE <span class="hud-cursor"></span></div>';
+    }).join('');
 }
 
 async function loadOverview() {
     const t0 = performance.now();
+    const statusTextEl = document.querySelector('#hud-status-pill span:last-child');
     try {
         const [stats, analytics, learning, errMetrics, sysPerf, engagement, recentHist] = await Promise.all([
             apiFetch('/api/admin/stats'),
-            apiFetch('/api/admin/compression-analytics').catch(() => null),
-            apiFetch('/api/admin/learning-engine-stats').catch(() => null),
-            apiFetch('/api/admin/error-metrics').catch(() => null),
-            apiFetch('/api/admin/system-performance').catch(() => null),
-            apiFetch('/api/admin/user-engagement').catch(() => null),
-            apiFetch('/api/admin/history?limit=6').catch(() => [])
+            apiFetch('/api/admin/compression-analytics').catch(err => {
+                console.warn('[Admin] Telemetry endpoint unavailable:', err);
+                return null;
+            }),
+            apiFetch('/api/admin/learning-engine-stats').catch(err => {
+                console.warn('[Admin] Telemetry endpoint unavailable:', err);
+                return null;
+            }),
+            apiFetch('/api/admin/error-metrics').catch(err => {
+                console.warn('[Admin] Telemetry endpoint unavailable:', err);
+                return null;
+            }),
+            apiFetch('/api/admin/system-performance').catch(err => {
+                console.warn('[Admin] Telemetry endpoint unavailable:', err);
+                return null;
+            }),
+            apiFetch('/api/admin/user-engagement').catch(err => {
+                console.warn('[Admin] Telemetry endpoint unavailable:', err);
+                return null;
+            }),
+            apiFetch('/api/admin/history?limit=6').catch(err => {
+                console.warn('[Admin] Telemetry endpoint unavailable:', err);
+                return [];
+            })
         ]);
+
+        if (statusTextEl) statusTextEl.textContent = 'Operational';
 
         const rtt = Math.max(1, Math.round(performance.now() - t0));
         const latEl = document.getElementById('hud-latency');
@@ -656,7 +594,7 @@ async function loadOverview() {
 
         const costSub = document.getElementById('hud-cost-sub');
         if (costSub) {
-            costSub.textContent = `~$${((totalSaved / 1000) * 0.005).toFixed(2)} est. GPT-4o savings`;
+            costSub.textContent = `~$${((totalSaved / 1000) * 0.005).toFixed(2)} est. API savings`;
         }
 
         const learningEl = document.getElementById('stat-learning-updates');
@@ -672,20 +610,31 @@ async function loadOverview() {
         if (errEl && errMetrics) {
             const rateNum = Number(errMetrics.error_rate ?? errMetrics.percentage_with_warnings ?? 0);
             errEl.textContent = `${rateNum.toFixed(1)}%`;
-            if (errSub) errSub.textContent = rateNum < 2 ? 'NOMINAL' : 'ELEVATED';
+            if (errSub) errSub.textContent = rateNum < 2 ? 'Healthy' : 'Elevated';
         }
 
+        State.lastAnalytics = analytics;
         renderUsageChart(analytics);
         renderHudPerformance(sysPerf, engagement, errMetrics);
         renderHudLiveFeed(recentHist);
     } catch (err) {
         console.error('Failed to load stats:', err);
+        if (statusTextEl) statusTextEl.textContent = 'Degraded';
     }
 }
 
 function renderUsageChart(analytics) {
-    const ctx = document.getElementById('usageChart').getContext('2d');
+    const canvas = document.getElementById('usageChart');
+    if (!canvas || typeof Chart === 'undefined') return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     if (window.myChart) window.myChart.destroy();
+
+    const styles = getComputedStyle(document.documentElement);
+    const accentPrimary = styles.getPropertyValue('--accent-primary').trim() || '#007AFF';
+    const accentTint = styles.getPropertyValue('--accent-tint').trim() || 'rgba(0, 122, 255, 0.10)';
+    const borderHairline = styles.getPropertyValue('--border-hairline').trim() || 'rgba(0, 0, 0, 0.09)';
+    const textSecondary = styles.getPropertyValue('--text-secondary').trim() || '#6E6E73';
 
     let series = [];
     if (Array.isArray(analytics?.daily_counts) && analytics.daily_counts.length > 0) {
@@ -710,10 +659,13 @@ function renderUsageChart(analytics) {
             datasets: [{
                 label: 'Compressions',
                 data: series.map(s => s.count),
-                borderColor: '#22d3ee',
-                backgroundColor: 'rgba(34, 211, 238, 0.12)',
+                borderColor: accentPrimary,
+                backgroundColor: accentTint,
+                pointBackgroundColor: accentPrimary,
+                pointBorderColor: accentPrimary,
+                borderWidth: 2,
                 fill: true,
-                tension: 0.4
+                tension: 0.35
             }]
         },
         options: {
@@ -723,8 +675,16 @@ function renderUsageChart(analytics) {
                 legend: { display: false }
             },
             scales: {
-                y: { grid: { color: 'rgba(255, 255, 255, 0.05)' }, border: { display: false } },
-                x: { grid: { display: false }, border: { display: false } }
+                y: {
+                    ticks: { color: textSecondary },
+                    grid: { color: borderHairline },
+                    border: { display: false }
+                },
+                x: {
+                    ticks: { color: textSecondary },
+                    grid: { display: false },
+                    border: { display: false }
+                }
             }
         }
     });
@@ -741,7 +701,7 @@ async function loadUsers() {
         renderUsers(document.getElementById('user-search')?.value || '');
     } catch (err) {
         console.error('Failed to load users:', err);
-        if (tbody) tbody.innerHTML = `<tr><td colspan="6" class="empty-row" style="color:#f87171;">Failed to load users: ${escapeHtml(err.message)}</td></tr>`;
+        if (tbody) tbody.innerHTML = `<tr><td colspan="6" class="empty-row" style="color:var(--danger);">Failed to load users: ${escapeHtml(err.message)}</td></tr>`;
     }
 }
 
@@ -828,7 +788,7 @@ async function loadHistory() {
         renderHistory();
     } catch (err) {
         console.error('Failed to load history:', err);
-        if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="empty-row" style="color:#f87171;">Failed to load history: ${escapeHtml(err.message)}</td></tr>`;
+        if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="empty-row" style="color:var(--danger);">Failed to load history: ${escapeHtml(err.message)}</td></tr>`;
     }
 }
 
@@ -859,7 +819,7 @@ function renderHistory() {
             <td><span class="badge">${escapeHtml(h.use_case || 'generic')}</span></td>
             <td style="font-variant-numeric:tabular-nums;">${Number(h.token_original || 0).toLocaleString()}</td>
             <td style="font-variant-numeric:tabular-nums;">${Number(h.token_final || 0).toLocaleString()}</td>
-            <td style="color: #34d399; font-weight:600; font-variant-numeric:tabular-nums;">+${Number(h.tokens_saved || 0).toLocaleString()}</td>
+            <td style="color: var(--success); font-weight:600; font-variant-numeric:tabular-nums;">+${Number(h.tokens_saved || 0).toLocaleString()}</td>
             <td><span class="badge">${escapeHtml(h.mode || 'balanced')}</span></td>
             <td style="font-family:'JetBrains Mono',monospace; font-size:12px;">${escapeHtml(formatHudDate(h.created_at))}</td>
         </tr>`;
@@ -879,8 +839,8 @@ async function loadFeedback() {
         renderFeedback(data);
     } catch (err) {
         console.error('Failed to load feedback analysis:', err);
-        if (tbodyType) tbodyType.innerHTML = `<tr><td colspan="3" class="empty-row" style="color: #f87171;">Failed: ${escapeHtml(err.message)}</td></tr>`;
-        if (tbodyUseCase) tbodyUseCase.innerHTML = `<tr><td colspan="4" class="empty-row" style="color: #f87171;">Failed: ${escapeHtml(err.message)}</td></tr>`;
+        if (tbodyType) tbodyType.innerHTML = `<tr><td colspan="3" class="empty-row" style="color: var(--danger);">Failed: ${escapeHtml(err.message)}</td></tr>`;
+        if (tbodyUseCase) tbodyUseCase.innerHTML = `<tr><td colspan="4" class="empty-row" style="color: var(--danger);">Failed: ${escapeHtml(err.message)}</td></tr>`;
     }
 }
 
@@ -898,10 +858,10 @@ function renderFeedback(data) {
             tbodyType.innerHTML = data.feedback_by_type.map(item => {
                 const avgNum = Number(item.avg_value || 0);
                 const avg = avgNum.toFixed(2);
-                const avgColor = avgNum > 0 ? '#4ade80' : (avgNum < 0 ? '#f87171' : '#94a3b8');
+                const avgColor = avgNum > 0 ? 'var(--success)' : (avgNum < 0 ? 'var(--danger)' : 'var(--text-secondary)');
                 return `
                     <tr>
-                        <td><span class="badge" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8;">${escapeHtml(item.signal_type || 'unknown')}</span></td>
+                        <td><span class="badge" style="background: var(--accent-tint); color: var(--accent-primary); border-color: var(--accent-border);">${escapeHtml(item.signal_type || 'unknown')}</span></td>
                         <td style="font-variant-numeric:tabular-nums;">${Number(item.signal_count || 0).toLocaleString()}</td>
                         <td style="color: ${avgColor}; font-weight: 600; font-variant-numeric:tabular-nums;">${avgNum > 0 ? '+' + avg : avg}</td>
                     </tr>
@@ -918,7 +878,7 @@ function renderFeedback(data) {
             tbodyUseCase.innerHTML = data.feedback_by_use_case.map(item => {
                 const avgNum = Number(item.avg_value || 0);
                 const avg = avgNum.toFixed(2);
-                const avgColor = avgNum > 0 ? '#4ade80' : (avgNum < 0 ? '#f87171' : '#94a3b8');
+                const avgColor = avgNum > 0 ? 'var(--success)' : (avgNum < 0 ? 'var(--danger)' : 'var(--text-secondary)');
                 return `
                     <tr>
                         <td><strong>${escapeHtml(item.use_case || 'general')}</strong></td>
@@ -1092,8 +1052,8 @@ async function handleRagUpload() {
         progressLabel.textContent = 'Processing PDF chunks...';
 
         if (!response.ok) {
-            const err = await response.json();
-            throw new Error(err.error?.message || 'Upload failed');
+            const err = await response.json().catch(() => ({}));
+            throw new Error(err.error?.message || `Upload failed (${response.status})`);
         }
 
         const data = await response.json();
@@ -1128,7 +1088,7 @@ async function loadRag() {
         renderRagDocs();
     } catch (err) {
         console.error('Failed to load RAG documents:', err);
-        tbody.innerHTML = `<tr><td colspan="8" class="empty-row" style="color: #f87171;">Failed to load documents: ${escapeHtml(err.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-row" style="color: var(--danger);">Failed to load documents: ${escapeHtml(err.message)}</td></tr>`;
     }
 }
 
@@ -1159,7 +1119,7 @@ function renderRagDocs() {
             <tr>
                 <td title="${escapeHtml(doc.filename || '')}">${escapeHtml(doc.filename || '')}</td>
                 <td title="${escapeHtml(doc.user_id || '')}">${escapeHtml(String(doc.user_id || '').substring(0, 8))}...</td>
-                <td><span class="badge" style="background: rgba(129, 140, 248, 0.15); color: #818cf8; border: 1px solid rgba(129, 140, 248, 0.3);">${escapeHtml(domainVal)}</span></td>
+                <td><span class="badge" style="background: var(--accent-tint); color: var(--accent-primary); border-color: var(--accent-border);">${escapeHtml(domainVal)}</span></td>
                 <td>${escapeHtml(String(pageCountVal))}</td>
                 <td>${escapeHtml(String(chunkCountVal))}</td>
                 <td><span class="status-badge ${escapeHtml(statusClass)}">${escapeHtml(statusText)}</span></td>
