@@ -197,8 +197,19 @@ pub async fn security_headers_middleware(
     req: axum::http::Request<axum::body::Body>,
     next: middleware::Next,
 ) -> axum::response::Response {
+    let is_mjs = std::path::Path::new(req.uri().path())
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mjs"));
     let mut resp = next.run(req).await;
+    let is_ok_mjs = is_mjs && resp.status().is_success();
     let headers = resp.headers_mut();
+    // ARCH: §2.1 — Guarantee JavaScript MIME type for self-hosted ES modules/workers under nosniff.
+    if is_ok_mjs {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/javascript; charset=utf-8"),
+        );
+    }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -208,10 +219,11 @@ pub async fn security_headers_middleware(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    // ARCH: §2.1 — Allow same-origin PDF.js worker for on-device Own Data extraction.
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' http://127.0.0.1:49152; frame-ancestors 'none'; object-src 'none'",
+            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; worker-src 'self'; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' http://127.0.0.1:49152; frame-ancestors 'none'; object-src 'none'",
         ),
     );
     resp

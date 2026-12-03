@@ -42,6 +42,8 @@ async function runTestSuite() {
     const appJsPath = path.resolve(__dirname, '../static/app.js');
     const oryxDomUtilsPath = path.resolve(__dirname, '../static/oryx_dom_utils.js');
     const mockJsPath = path.resolve(__dirname, '../static/mock_api.js');
+    const localVaultJsPath = path.resolve(__dirname, '../static/local_vault.js');
+    const ragWorkspaceJsPath = path.resolve(__dirname, '../static/rag_workspace.js');
     const optJsPath = path.resolve(__dirname, '../static/prompt_optimizer.js');
     const devJsPath = path.resolve(__dirname, '../static/dev_engine.js');
 
@@ -49,6 +51,8 @@ async function runTestSuite() {
     const appJs = fs.readFileSync(appJsPath, 'utf8');
     const oryxDomUtilsJs = fs.readFileSync(oryxDomUtilsPath, 'utf8');
     const mockJs = fs.readFileSync(mockJsPath, 'utf8');
+    const localVaultJs = fs.readFileSync(localVaultJsPath, 'utf8');
+    const ragWorkspaceJs = fs.readFileSync(ragWorkspaceJsPath, 'utf8');
     const optJs = fs.readFileSync(optJsPath, 'utf8');
     const devJs = fs.readFileSync(devJsPath, 'utf8');
 
@@ -219,6 +223,8 @@ async function runTestSuite() {
 
     injectScript(oryxDomUtilsJs);
     injectScript(mockJs);
+    injectScript(localVaultJs);
+    injectScript(ragWorkspaceJs);
     injectScript(optJs);
     injectScript(devJs);
     injectScript(appJs);
@@ -1683,6 +1689,605 @@ async function runTestSuite() {
         !phase3AdminCss.includes('.hollywood-grid'),
         'Phase 3: static/admin.css consumes Apple HIG tokens (--bg-canvas, --surface-card, --border-hairline) with zero .hollywood-grid rules'
     );
+    }
+
+    // =========================================================================
+    // Suite 15: On-Device Local Folder (OryxLocalVault) & Cross-Platform Permission Flows
+    // =========================================================================
+    console.log('\n--- Suite 15: On-Device Local Folder (OryxLocalVault) & Permission Flows ---');
+    {
+        const zlib = require('zlib');
+        const vault = win.OryxLocalVault;
+        assert(Boolean(vault), 'Suite 15: OryxLocalVault global is loaded before RagWorkspace');
+
+        // Ensure DecompressionStream / TextEncoder / TextDecoder are bridged into JSDOM window if missing
+        if (typeof win.DecompressionStream === 'undefined' && typeof globalThis.DecompressionStream !== 'undefined') {
+            win.DecompressionStream = globalThis.DecompressionStream;
+        }
+        if (typeof win.TextEncoder === 'undefined' && typeof globalThis.TextEncoder !== 'undefined') {
+            win.TextEncoder = globalThis.TextEncoder;
+        }
+        if (typeof win.TextDecoder === 'undefined' && typeof globalThis.TextDecoder !== 'undefined') {
+            win.TextDecoder = globalThis.TextDecoder;
+        }
+
+        // 15.1 Guest Sign-In Gate
+        win.State.token = null;
+        await vault.disconnectFolder({ clearLocalData: true });
+        win.RagWorkspace.renderOwnDataState();
+        const signInGate = doc.getElementById('local-rag-signin-gate');
+        const setupControls = doc.getElementById('local-rag-setup-controls');
+        const localPill = doc.getElementById('local-rag-status-pill');
+        assert(
+            signInGate && signInGate.style.display === 'flex' &&
+            setupControls && setupControls.style.display === 'none' &&
+            localPill && localPill.textContent === 'sign in',
+            'Suite 15: Guest mode renders #local-rag-signin-gate and hides folder creation controls'
+        );
+        const guestCreateRes = await win.RagWorkspace.createLocalFolder('rag-own-folder-name');
+        assert(
+            guestCreateRes === null && !vault.isConnected(),
+            'Suite 15: Guest cannot create or connect a local folder'
+        );
+
+        // 15.2 Folder & Filename Sanitization
+        const sanitizedTraversal = vault.sanitizeFolderName('../../etc/passwd<>:"|?*');
+        assert(
+            !sanitizedTraversal.includes('..') &&
+            !sanitizedTraversal.includes('/') &&
+            !sanitizedTraversal.includes('\\') &&
+            !sanitizedTraversal.includes('<') &&
+            sanitizedTraversal.length > 0,
+            `Suite 15: sanitizeFolderName strips traversal and OS-reserved chars ("${sanitizedTraversal}")`
+        );
+        assert(
+            vault.sanitizeFolderName('  ...  ') === 'Oryx-Docs' &&
+            vault.sanitizeFolderName('') === 'Oryx-Docs',
+            'Suite 15: sanitizeFolderName defaults blank or dot-only names to Oryx-Docs'
+        );
+        assert(
+            vault.sanitizeFileName('../nested/folder/Contract_2026.pdf') === 'Contract_2026.pdf',
+            'Suite 15: sanitizeFileName extracts safe basename for supported extension'
+        );
+        let extRejected = false;
+        try {
+            vault.sanitizeFileName('../../payload.exe');
+        } catch (err) {
+            extRejected = /Unsupported file extension/i.test(err.message);
+        }
+        assert(extRejected, 'Suite 15: sanitizeFileName rejects unsupported extensions (.exe)');
+
+        // Helper to build in-memory mock FileSystemDirectoryHandle / FileSystemFileHandle
+        const makeMockFileHandle = (name, dataInput) => {
+            let bytes = ArrayBuffer.isView(dataInput)
+                ? new Uint8Array(dataInput.buffer.slice(dataInput.byteOffset, dataInput.byteOffset + dataInput.byteLength))
+                : new TextEncoder().encode(String(dataInput || ''));
+            return {
+                kind: 'file',
+                name,
+                async getFile() {
+                    return {
+                        name,
+                        size: bytes.byteLength,
+                        async arrayBuffer() {
+                            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+                        },
+                    };
+                },
+                async createWritable() {
+                    let pending = bytes;
+                    return {
+                        async write(chunk) {
+                            if (ArrayBuffer.isView(chunk)) {
+                                pending = new Uint8Array(chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength));
+                            } else if (chunk instanceof ArrayBuffer) {
+                                pending = new Uint8Array(chunk.slice(0));
+                            } else {
+                                pending = new TextEncoder().encode(String(chunk || ''));
+                            }
+                        },
+                        async close() {
+                            bytes = pending;
+                        },
+                    };
+                },
+            };
+        };
+
+        const makeMockDirHandle = (name, initialEntries = new Map()) => {
+            const entriesMap = initialEntries;
+            let permState = 'granted';
+            return {
+                kind: 'directory',
+                name,
+                _entries: entriesMap,
+                _setPerm(p) { permState = p; },
+                async queryPermission() { return permState; },
+                async requestPermission() { permState = 'granted'; return permState; },
+                async getDirectoryHandle(subName, opts = {}) {
+                    if (entriesMap.has(subName)) {
+                        const existing = entriesMap.get(subName);
+                        if (existing.kind === 'directory') return existing;
+                    }
+                    if (opts.create) {
+                        const child = makeMockDirHandle(subName, new Map());
+                        entriesMap.set(subName, child);
+                        return child;
+                    }
+                    const notFound = new Error(`Directory not found: ${subName}`);
+                    notFound.name = 'NotFoundError';
+                    throw notFound;
+                },
+                async getFileHandle(fileName, opts = {}) {
+                    if (entriesMap.has(fileName)) {
+                        const existing = entriesMap.get(fileName);
+                        if (existing.kind === 'file') return existing;
+                    }
+                    if (opts.create) {
+                        const fh = makeMockFileHandle(fileName, new Uint8Array(0));
+                        entriesMap.set(fileName, fh);
+                        return fh;
+                    }
+                    const notFound = new Error(`File not found: ${fileName}`);
+                    notFound.name = 'NotFoundError';
+                    throw notFound;
+                },
+                async removeEntry(entryName) {
+                    if (!entriesMap.has(entryName)) {
+                        const notFound = new Error(`Not found: ${entryName}`);
+                        notFound.name = 'NotFoundError';
+                        throw notFound;
+                    }
+                    entriesMap.delete(entryName);
+                },
+                async *entries() {
+                    for (const pair of entriesMap.entries()) {
+                        yield pair;
+                    }
+                },
+            };
+        };
+
+        // 15.3 Desktop Chromium (showDirectoryPicker mock)
+        win.State.token = 'suite15-auth-token';
+        const oryxDocsSeed = new Map([
+            ['.hidden_secret.txt', makeMockFileHandle('.hidden_secret.txt', 'Must be ignored dotfile')],
+            ['<img src=x onerror=alert(1)>.txt', makeMockFileHandle('<img src=x onerror=alert(1)>.txt', 'Security policy mandates zero unescaped HTML rendering.')],
+            ['architecture.md', makeMockFileHandle('architecture.md', 'Oryx Studio routes Own Data queries locally without cloud uploads.')],
+            ['quarterly.pdf', makeMockFileHandle('quarterly.pdf', '%PDF-1.4 mock')],
+        ]);
+        const parentOsDir = makeMockDirHandle('Documents', new Map([
+            ['Oryx-Docs', makeMockDirHandle('Oryx-Docs', oryxDocsSeed)],
+        ]));
+
+        const origShowPicker = win.showDirectoryPicker;
+        const origPdfExtractor = vault._pdfExtractor;
+        win.showDirectoryPicker = async () => parentOsDir;
+        vault._pdfExtractor = async () => [
+            { page_number: 1, text: 'Quarterly indemnity cap is 250000 USD under Delaware law.' },
+        ];
+
+        doc.getElementById('rag-own-folder-name').value = 'Oryx-Docs';
+        const osSummary = await win.RagWorkspace.createLocalFolder('rag-own-folder-name');
+        const filesListEl = doc.getElementById('local-rag-files-list');
+        const railLabel = doc.getElementById('rail-privacy-label');
+        const railDot = doc.getElementById('rail-privacy-dot');
+
+        assert(
+            osSummary !== null &&
+            vault.isConnected() &&
+            vault.tier === 'os_folder' &&
+            vault.folderName === 'Oryx-Docs' &&
+            osSummary.totalFiles === 3 &&
+            !vault.files.has('.hidden_secret.txt'),
+            'Suite 15: Desktop Chromium createLocalFolder creates/connects Oryx-Docs, indexes .txt/.md/.pdf, and skips dotfiles'
+        );
+        assert(
+            filesListEl &&
+            filesListEl.querySelectorAll('.local-file-row').length === 3 &&
+            filesListEl.querySelector('img') === null &&
+            filesListEl.textContent.includes('<img src=x onerror=alert(1)>.txt') &&
+            localPill.textContent === 'connected' &&
+            railLabel.textContent === 'On-Device Folder Ready' &&
+            railDot.classList.contains('is-online'),
+            'Suite 15: File list renders 3 rows XSS-safely via textContent and updates rail privacy status'
+        );
+
+        await win.RagWorkspace.disconnectLocalFolder();
+        assert(!vault.isConnected(), 'Suite 15: disconnectLocalFolder resets vault to disconnected');
+
+        // Restore showDirectoryPicker & _pdfExtractor before mobile OPFS test
+        if (origShowPicker === undefined) delete win.showDirectoryPicker;
+        else win.showDirectoryPicker = origShowPicker;
+        vault._pdfExtractor = origPdfExtractor;
+
+        // 15.4 Mobile iOS/Android OPFS (no showDirectoryPicker, navigator.storage.getDirectory mock)
+        const origUaDescriptor = Object.getOwnPropertyDescriptor(win.navigator, 'userAgent');
+        const origStorageDescriptor = Object.getOwnPropertyDescriptor(win.navigator, 'storage');
+        delete win.showDirectoryPicker;
+
+        const opfsRoot = makeMockDirHandle('opfs-root', new Map());
+        Object.defineProperty(win.navigator, 'userAgent', {
+            configurable: true,
+            value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+        });
+        Object.defineProperty(win.navigator, 'storage', {
+            configurable: true,
+            value: {
+                persist: async () => true,
+                getDirectory: async () => opfsRoot,
+            },
+        });
+
+        const mobileCaps = vault.detectPlatformCapabilities();
+        assert(
+            mobileCaps.isMobile === true &&
+            mobileCaps.supportsOsFolder === false &&
+            mobileCaps.supportsOpfs === true &&
+            mobileCaps.preferredTier === 'opfs_folder',
+            `Suite 15: Mobile capabilities detect iOS OPFS tier (${JSON.stringify(mobileCaps)})`
+        );
+
+        const opfsSummary = await win.RagWorkspace.createLocalFolder('rag-own-folder-name');
+        assert(
+            opfsSummary !== null &&
+            vault.isConnected() &&
+            vault.tier === 'opfs_folder' &&
+            vault.persistent === true,
+            'Suite 15: Mobile OPFS creates persistent on-device Oryx-Docs folder'
+        );
+
+        const mdContent = 'Delaware Arbitration Clause: all disputes under Master Services Agreement resolve in Wilmington.';
+        const mockMdFile = {
+            name: 'msa_notes.md',
+            size: Buffer.byteLength(mdContent, 'utf8'),
+            async arrayBuffer() {
+                const u8 = new TextEncoder().encode(mdContent);
+                return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+            },
+        };
+        const importRes = await win.RagWorkspace.handleLocalFileImport([mockMdFile]);
+        const resyncRes = await vault.syncFolder();
+        assert(
+            importRes && importRes.added === 1 &&
+            resyncRes && resyncRes.skipped === 1 && resyncRes.indexed === 0,
+            'Suite 15: OPFS file import indexes file and SHA-256 deduplicates on resync'
+        );
+
+        // 15.5 Native ZIP .docx word/document.xml extraction & 16 MiB zip-bomb guard
+        const buildMinimalZip = (entryName, payloadBytes, method = 8, overrideUncompSize = null) => {
+            const nameBuf = Buffer.from(entryName, 'utf8');
+            const compBuf = method === 8 ? zlib.deflateRawSync(payloadBytes) : Buffer.from(payloadBytes);
+            const uncompLen = overrideUncompSize !== null ? overrideUncompSize : payloadBytes.length;
+
+            const lfh = Buffer.alloc(30 + nameBuf.length);
+            lfh.writeUInt32LE(0x04034b50, 0);
+            lfh.writeUInt16LE(20, 4);
+            lfh.writeUInt16LE(0, 6);
+            lfh.writeUInt16LE(method, 8);
+            lfh.writeUInt32LE(compBuf.length, 18);
+            lfh.writeUInt32LE(uncompLen, 22);
+            lfh.writeUInt16LE(nameBuf.length, 26);
+            lfh.writeUInt16LE(0, 28);
+            nameBuf.copy(lfh, 30);
+
+            const cdOffset = lfh.length + compBuf.length;
+            const cd = Buffer.alloc(46 + nameBuf.length);
+            cd.writeUInt32LE(0x02014b50, 0);
+            cd.writeUInt16LE(20, 4);
+            cd.writeUInt16LE(20, 6);
+            cd.writeUInt16LE(0, 8);
+            cd.writeUInt16LE(method, 10);
+            cd.writeUInt32LE(compBuf.length, 20);
+            cd.writeUInt32LE(uncompLen, 24);
+            cd.writeUInt16LE(nameBuf.length, 28);
+            cd.writeUInt16LE(0, 30);
+            cd.writeUInt16LE(0, 32);
+            cd.writeUInt32LE(0, 42);
+            nameBuf.copy(cd, 46);
+
+            const eocd = Buffer.alloc(22);
+            eocd.writeUInt32LE(0x06054b50, 0);
+            eocd.writeUInt16LE(1, 8);
+            eocd.writeUInt16LE(1, 10);
+            eocd.writeUInt32LE(cd.length, 12);
+            eocd.writeUInt32LE(cdOffset, 16);
+            eocd.writeUInt16LE(0, 20);
+
+            return Buffer.concat([lfh, compBuf, cd, eocd]);
+        };
+
+        const docxXml = Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8"?>' +
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+            '<w:body><w:p><w:r><w:t>Master Services Agreement Delaware Arbitration</w:t></w:r></w:p></w:body>' +
+            '</w:document>',
+            'utf8'
+        );
+        const validDocxZip = buildMinimalZip('word/document.xml', docxXml, 8);
+        const docxPages = await vault.extractDocxPages(validDocxZip.buffer.slice(validDocxZip.byteOffset, validDocxZip.byteOffset + validDocxZip.byteLength));
+        assert(
+            Array.isArray(docxPages) &&
+            docxPages.length >= 1 &&
+            docxPages[0].text.includes('Master Services Agreement Delaware Arbitration'),
+            'Suite 15: Native JS ZIP + deflate-raw extracts word/document.xml text cleanly'
+        );
+
+        const bombDocxZip = buildMinimalZip('word/document.xml', Buffer.from('<w:document/>'), 8, 17 * 1024 * 1024);
+        let zipBombBlocked = false;
+        try {
+            await vault.extractDocxPages(bombDocxZip.buffer.slice(bombDocxZip.byteOffset, bombDocxZip.byteOffset + bombDocxZip.byteLength));
+        } catch (err) {
+            zipBombBlocked = /safety limit/i.test(err.message);
+        }
+        assert(zipBombBlocked, 'Suite 15: DOCX extractor rejects archives exceeding 16 MiB XML bomb limit');
+
+        // 15.6 Local BM25 retrieval contract & buildScenarioAskPayload() Own Data routing
+        const retrieved = await vault.retrieve({ query: 'Delaware Arbitration', top_k: 5 });
+        assert(
+            retrieved.status === 'ok' &&
+            Array.isArray(retrieved.chunks) &&
+            retrieved.chunks.length === 1 &&
+            retrieved.chunks[0].source_file === 'msa_notes.md' &&
+            retrieved.chunks[0].file_extension === '.md' &&
+            typeof retrieved.chunks[0].page_number === 'number' &&
+            typeof retrieved.chunks[0].chunk_index === 'number' &&
+            typeof retrieved.chunks[0].score === 'number' &&
+            Buffer.byteLength(retrieved.chunks[0].content, 'utf8') <= 8192,
+            'Suite 15: Local BM25 retrieve() returns valid LocalRetrievedChunk schema within 8192-byte bound'
+        );
+
+        win.RagWorkspace.localConnected = false;
+        win.RagWorkspace.setDataSource('own');
+        const askPayload = await win.buildScenarioAskPayload({
+            appMode: 'Regular',
+            styleVal: 'executive',
+            question: 'Delaware Arbitration',
+            mode: 'balanced',
+        });
+        assert(
+            askPayload.data_source === 'own' &&
+            Array.isArray(askPayload.local_chunks) &&
+            askPayload.local_chunks.length === 1 &&
+            askPayload.local_chunks[0].source_file === 'msa_notes.md' &&
+            String(win._lastOwnDataSourceLabel || '').includes('On-Device Folder'),
+            'Suite 15: buildScenarioAskPayload() routes data_source="own" through OryxLocalVault when companion is offline'
+        );
+
+        win.renderScenarioResult({
+            mode: 'Regular',
+            selection: 'executive',
+            output_text: 'All disputes resolve in Wilmington.',
+            searched_namespaces: ['local_own_data'],
+            citations: ['msa_notes.md'],
+        });
+        assert(
+            doc.getElementById('scenario-badge-source').textContent.includes('On-Device Folder (Oryx-Docs)'),
+            'Suite 15: renderScenarioResult() surfaces On-Device Folder source badge'
+        );
+
+        const removedOk = await win.RagWorkspace.removeLocalFile('msa_notes.md');
+        assert(
+            removedOk === true && vault.listFiles().length === 0,
+            'Suite 15: removeLocalFile deletes file from OPFS and local index'
+        );
+
+        // 15.7 Reviewer Hardening Assertions (H1, H2, M1, M2, Streaming ZIP Bomb)
+        // (a) Spoofed-header deflated ZIP bomb caught by streaming DecompressionStream guard
+        const largeDocxXml = Buffer.from(
+            '<?xml version="1.0" encoding="UTF-8"?><w:document><w:body><w:p><w:r><w:t>' +
+            'A'.repeat(512) +
+            '</w:t></w:r></w:p></w:body></w:document>',
+            'utf8'
+        );
+        const spoofedBombZip = buildMinimalZip('word/document.xml', largeDocxXml, 8, 64);
+        const origMaxDocxBytes = vault.MAX_DOCX_XML_BYTES;
+        vault.MAX_DOCX_XML_BYTES = 128;
+        let streamBombBlocked = false;
+        try {
+            await vault.extractDocxPages(spoofedBombZip.buffer.slice(spoofedBombZip.byteOffset, spoofedBombZip.byteOffset + spoofedBombZip.byteLength));
+        } catch (err) {
+            streamBombBlocked = /decompressed size exceeds/i.test(err.message);
+        } finally {
+            vault.MAX_DOCX_XML_BYTES = origMaxDocxBytes;
+        }
+        assert(streamBombBlocked, 'Suite 15 (H/M): Spoofed-header deflated ZIP bomb is blocked by streaming byte cap');
+
+        // (b) Failed extraction during importFilesToFolder does NOT write orphaned file to dirHandle
+        const prevPdfHook = vault._pdfExtractor;
+        vault._pdfExtractor = async () => {
+            throw new Error('Corrupt PDF stream');
+        };
+        const corruptPdfFile = {
+            name: 'corrupt.pdf',
+            size: 16,
+            async arrayBuffer() {
+                const u8 = new TextEncoder().encode('%PDF-1.4-bad');
+                return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+            },
+        };
+        const activeOpfsDir = vault.dirHandle;
+        const corruptImportRes = await win.RagWorkspace.handleLocalFileImport([corruptPdfFile]);
+        vault._pdfExtractor = prevPdfHook;
+        assert(
+            corruptImportRes &&
+            corruptImportRes.added === 0 &&
+            corruptImportRes.failed === 1 &&
+            activeOpfsDir &&
+            !activeOpfsDir._entries.has('corrupt.pdf'),
+            'Suite 15 (M1): Failed extraction during importFilesToFolder does not leave orphaned file in dirHandle'
+        );
+
+        // (c) API.localRagRetrieve receives ['.pdf', '.docx'] (never .txt/.md) when Tier 3 Companion is online
+        const origLocalRagRetrieve = win.API.localRagRetrieve;
+        let capturedCompanionReq = null;
+        win.API.localRagRetrieve = async (req) => {
+            capturedCompanionReq = req;
+            return { status: 'ok', chunks: [{ source_file: 'doc.pdf', file_extension: '.pdf', page_number: 1, chunk_index: 0, score: 1.0, content: 'ok' }] };
+        };
+        win.RagWorkspace.localConnected = true;
+        win.RagWorkspace.setDataSource('own');
+        await win.buildScenarioAskPayload({
+            appMode: 'Regular',
+            styleVal: 'executive',
+            question: 'Tier 3 extension check',
+            mode: 'balanced',
+        });
+        win.RagWorkspace.localConnected = false;
+        win.API.localRagRetrieve = origLocalRagRetrieve;
+        assert(
+            capturedCompanionReq !== null &&
+            Array.isArray(capturedCompanionReq.file_extensions) &&
+            capturedCompanionReq.file_extensions.length === 2 &&
+            capturedCompanionReq.file_extensions.includes('.pdf') &&
+            capturedCompanionReq.file_extensions.includes('.docx') &&
+            !capturedCompanionReq.file_extensions.includes('.txt') &&
+            !capturedCompanionReq.file_extensions.includes('.md'),
+            'Suite 15 (H1): Tier 3 Desktop Companion receives strict [".pdf", ".docx"] filter'
+        );
+
+        // (d) Read-only OS folder hides ✕ file delete buttons
+        const readOnlyHandle = makeMockDirHandle('ReadOnly-Docs', new Map([
+            ['readonly_note.txt', makeMockFileHandle('readonly_note.txt', 'Immutable read-only document.')],
+        ]));
+        if (origUaDescriptor) Object.defineProperty(win.navigator, 'userAgent', origUaDescriptor);
+        win.showDirectoryPicker = async () => readOnlyHandle;
+        await win.RagWorkspace.connectExistingLocalFolder();
+        const roDeleteBtns = doc.querySelectorAll('#local-rag-files-list .rag-del-btn');
+        assert(
+            vault.isConnected() &&
+            vault.writable === false &&
+            doc.querySelectorAll('#local-rag-files-list .local-file-row').length === 1 &&
+            roDeleteBtns.length === 0,
+            'Suite 15 (M2): Read-only OS folder hides file delete buttons'
+        );
+        if (origShowPicker === undefined) delete win.showDirectoryPicker;
+        else win.showDirectoryPicker = origShowPicker;
+
+        // (e) logout(), onAuthExpired(), and cross-user init() isolation
+        win.State.userId = 'user-A';
+        vault.activeUserId = 'user-A';
+        win.logout();
+        await new Promise(r => setTimeout(r, 15));
+        assert(
+            !vault.isConnected() &&
+            vault.activeUserId === null &&
+            vault.listFiles().length === 0 &&
+            readOnlyHandle._entries.has('readonly_note.txt'),
+            'Suite 15 (H2): logout() clears vault state without deleting real OS files'
+        );
+
+        // Reconnect for User A, then trigger onAuthExpired()
+        win.State.token = 'token-user-A';
+        win.State.userId = 'user-A';
+        win.showDirectoryPicker = async () => readOnlyHandle;
+        await win.RagWorkspace.connectExistingLocalFolder();
+        assert(vault.isConnected(), 'Suite 15 (H2): Vault connected for User A prior to session expiry');
+        win.onAuthExpired();
+        await new Promise(r => setTimeout(r, 15));
+        assert(
+            !vault.isConnected() &&
+            vault.activeUserId === null &&
+            vault.listFiles().length === 0,
+            'Suite 15 (H2): onAuthExpired() clears vault state and cached files'
+        );
+
+        // Simulate persisted IDB state owned by user-A, then hydrate as user-B
+        const fakeIdb = {
+            handles: new Map([['dir_handle', readOnlyHandle]]),
+            files: new Map([['secret_a.txt', { source_file: 'secret_a.txt', file_extension: '.txt', size_bytes: 10, sha256: 'abc', updated_at: '', chunks: [] }]]),
+            meta: new Map([['vault_state', { tier: 'os_folder', folderName: 'ReadOnly-Docs', writable: false, persistent: true, userId: 'user-A' }]]),
+        };
+        const origIdbGet = vault._idbGet.bind(vault);
+        const origIdbGetAll = vault._idbGetAll.bind(vault);
+        const origIdbClear = vault._idbClear.bind(vault);
+        vault._idbGet = async (s, k) => fakeIdb[s]?.get(k) ?? null;
+        vault._idbGetAll = async (s) => Array.from(fakeIdb[s]?.values() || []);
+        vault._idbClear = async (s) => { fakeIdb[s]?.clear(); };
+
+        await vault.init('user-B');
+        assert(
+            !vault.isConnected() &&
+            vault.listFiles().length === 0 &&
+            fakeIdb.handles.size === 0 &&
+            fakeIdb.files.size === 0 &&
+            fakeIdb.meta.size === 0,
+            'Suite 15 (H2): Cross-user init(user-B) purges stale User A IndexedDB handles/files/meta'
+        );
+        vault._idbGet = origIdbGet;
+        vault._idbGetAll = origIdbGetAll;
+        vault._idbClear = origIdbClear;
+        if (origShowPicker === undefined) delete win.showDirectoryPicker;
+        else win.showDirectoryPicker = origShowPicker;
+
+        // (f) Per-user OPFS namespace isolation (user-A -> logout -> user-B -> user-A reconnect)
+        delete win.showDirectoryPicker;
+        const sharedOpfsRoot = makeMockDirHandle('shared-opfs-root', new Map());
+        Object.defineProperty(win.navigator, 'userAgent', {
+            configurable: true,
+            value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+        });
+        Object.defineProperty(win.navigator, 'storage', {
+            configurable: true,
+            value: {
+                persist: async () => true,
+                getDirectory: async () => sharedOpfsRoot,
+            },
+        });
+
+        win.State.token = 'token-user-A';
+        win.State.userId = 'user-A';
+        await win.RagWorkspace.syncAuthState('user-A');
+        await win.RagWorkspace.createLocalFolder('rag-own-folder-name');
+        const userAPrivateFile = {
+            name: 'user_a_secret.txt',
+            size: 32,
+            async arrayBuffer() {
+                const u8 = new TextEncoder().encode('User A confidential tax return');
+                return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+            },
+        };
+        await win.RagWorkspace.handleLocalFileImport([userAPrivateFile]);
+        assert(
+            vault.isConnected() && vault.listFiles().length === 1,
+            'Suite 15 (H1-New): User A creates Oryx-Docs in OPFS and indexes private file'
+        );
+
+        await vault.clearSessionOnLogout();
+        win.State.token = 'token-user-B';
+        win.State.userId = 'user-B';
+        await win.RagWorkspace.syncAuthState('user-B');
+        await win.RagWorkspace.createLocalFolder('rag-own-folder-name');
+        assert(
+            vault.isConnected() && vault.listFiles().length === 0,
+            'Suite 15 (H1-New): User B creating Oryx-Docs in OPFS sees 0 files (zero cross-user OPFS leakage)'
+        );
+
+        await vault.clearSessionOnLogout();
+        win.State.token = 'token-user-A';
+        win.State.userId = 'user-A';
+        await win.RagWorkspace.syncAuthState('user-A');
+        await win.RagWorkspace.createLocalFolder('rag-own-folder-name');
+        assert(
+            vault.isConnected() &&
+            vault.listFiles().length === 1 &&
+            vault.listFiles()[0].source_file === 'user_a_secret.txt',
+            'Suite 15 (H1-New): User A OPFS Oryx-Docs folder remains intact when User A reconnects'
+        );
+
+        // Cleanup & restore JSDOM globals
+        await vault.disconnectFolder({ clearLocalData: true });
+        win.RagWorkspace.setDataSource('cloud');
+        win.State.token = null;
+        if (origUaDescriptor) Object.defineProperty(win.navigator, 'userAgent', origUaDescriptor);
+        if (origStorageDescriptor) Object.defineProperty(win.navigator, 'storage', origStorageDescriptor);
+        else delete win.navigator.storage;
+
+        const finalHtmlInlineHandlers = fs.readFileSync(htmlPath, 'utf8').match(/\son(?:click|change|input|submit)\s*=/gi) || [];
+        assert(
+            finalHtmlInlineHandlers.length === 0,
+            `Suite 15 CSP: static/index.html retains zero inline on*= handlers (found ${finalHtmlInlineHandlers.length})`
+        );
     }
 
     // Final Summary

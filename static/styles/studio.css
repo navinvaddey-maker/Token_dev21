@@ -3612,3 +3612,184 @@ dialog.studio-dialog.cmd-palette-dialog {
         display: none;
     }
 }
+
+/* ── On-Device Local Folder (3-Tier OryxLocalVault) & Privacy Setup ── */
+.local-folder-gate,
+.local-folder-setup,
+.local-folder-connected {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.local-platform-note {
+    font-size: 0.72rem;
+    line-height: 1.4;
+    color: var(--text-secondary);
+}
+
+.local-folder-input {
+    width: 100%;
+    min-block-size: 2.15rem;
+    padding: 0.38rem 0.6rem;
+    font-size: 0.78rem;
+    border-radius: 8px;
+}
+
+.local-folder-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.local-folder-actions-wrap {
+    flex-wrap: wrap;
+}
+
+.local-folder-actions .tc-compress-btn,
+.local-folder-actions .copy-btn,
+.local-folder-actions .btn-ghost {
+    min-block-size: 2rem;
+    font-size: 0.74rem;
+    padding: 0.32rem 0.6rem;
+}
+
+.local-files-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    max-height: 14rem;
+    overflow-y: auto;
+    margin-top: 0.15rem;
+}
+
+.local-file-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.38rem 0.5rem;
+    border-radius: 8px;
+    background: var(--surface-card);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    min-width: 0;
+}
+
+.local-file-ext {
+    flex-shrink: 0;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.62rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    padding: 0.12rem 0.36rem;
+    border-radius: 5px;
+    background: var(--accent-tint);
+    color: var(--accent-text);
+    border: var(--border-width-hairline, 0.5px) solid var(--accent-border);
+}
+
+.local-file-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.08rem;
+}
+
+.local-file-name {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.local-file-meta {
+    font-size: 0.67rem;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
+}
+
+.local-advanced-details {
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    border-radius: 8px;
+    background: var(--surface-sub);
+    padding: 0.35rem 0.55rem;
+    margin-top: 0.2rem;
+}
+
+.local-advanced-details > summary {
+    cursor: pointer;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    list-style: none;
+    user-select: none;
+}
+
+.local-advanced-details > summary::-webkit-details-marker {
+    display: none;
+}
+
+.local-advanced-details[open] > summary {
+    margin-bottom: 0.45rem;
+    color: var(--text-primary);
+}
+
+.local-advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.privacy-folder-setup-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 0.7rem 0.8rem;
+    border-radius: 10px;
+    background: var(--surface-sub);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    margin-bottom: 0.85rem;
+}
+
+.privacy-folder-setup-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    font-size: 0.78rem;
+    color: var(--text-primary);
+}
+
+.privacy-tier-note {
+    font-size: 0.7rem;
+    color: var(--text-secondary);
+}
+
+.privacy-folder-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.privacy-folder-input-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+@media (max-width: 640px) {
+    .local-folder-actions {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .local-folder-actions .tc-compress-btn,
+    .local-folder-actions .copy-btn,
+    .local-folder-actions .btn-ghost {
+        width: 100%;
+    }
+}
+

@@ -204,3 +204,59 @@ async fn own_data_mode_with_empty_chunks_returns_empty_knowledge() {
     assert!(resp.is_empty_knowledge);
     assert!(resp.citations.is_empty());
 }
+
+#[tokio::test]
+async fn pdfjs_mjs_assets_serve_with_javascript_mime_and_worker_csp(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        middleware, Router,
+    };
+    use tower::ServiceExt;
+    use tower_http::services::ServeDir;
+
+    let app = Router::new()
+        .nest_service("/", ServeDir::new("static"))
+        .layer(middleware::from_fn(
+            token_compress_engine::api::security_headers_middleware,
+        ));
+
+    for path in [
+        "/vendor/pdfjs/pdf.min.mjs",
+        "/vendor/pdfjs/pdf.worker.min.mjs",
+    ] {
+        let req = Request::builder().uri(path).body(Body::empty())?;
+        let resp = app.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 OK for {path}");
+
+        let content_type = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.contains("javascript"),
+            "expected javascript Content-Type for {path}, got '{content_type}'"
+        );
+
+        let csp = resp
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("worker-src 'self'"),
+            "expected worker-src 'self' in CSP for {path}, got '{csp}'"
+        );
+
+        let nosniff = resp
+            .headers()
+            .get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(nosniff, "nosniff");
+    }
+
+    Ok(())
+}

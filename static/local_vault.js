@@ -1,0 +1,1589 @@
+//! static/local_vault.js — Browser & Mobile 3-Tier On-Device Local Folder & RAG Vault
+//! ARCH: §2.1 Ask RAG Data Source Boundary (Own Data) — Keeps raw documents (.pdf, .docx, .txt, .md)
+//! strictly on-device across Desktop Chromium (File System Access API), Mobile/Safari/Firefox (OPFS),
+//! and ephemeral Session Folder fallback, with native ZIP/DOCX parsing, self-hosted pdf.js extraction,
+//! Web Crypto SHA-256 deduplication, and BM25 + phrase-boost local top-k retrieval.
+
+/**
+ * Pure-JS SHA-256 fallback used only in environments lacking `crypto.subtle`.
+ *
+ * # Arguments
+ * * `bytes` - Input `Uint8Array` payload
+ *
+ * # Returns
+ * Lowercase 64-character hexadecimal SHA-256 digest.
+ */
+function oryxComputeSha256Fallback(bytes) {
+    const K = new Uint32Array([
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ]);
+    const H = new Uint32Array([
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ]);
+    const bitLen = bytes.length * 8;
+    const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+    const padded = new Uint8Array(paddedLen);
+    padded.set(bytes);
+    padded[bytes.length] = 0x80;
+    const view = new DataView(padded.buffer);
+    const hiBits = Math.floor(bitLen / 0x100000000);
+    const loBits = bitLen >>> 0;
+    view.setUint32(paddedLen - 8, hiBits, false);
+    view.setUint32(paddedLen - 4, loBits, false);
+
+    const W = new Uint32Array(64);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let off = 0; off < paddedLen; off += 64) {
+        for (let i = 0; i < 16; i++) {
+            W[i] = view.getUint32(off + i * 4, false);
+        }
+        for (let i = 16; i < 64; i++) {
+            const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+            const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+            W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+        }
+        let [a, b, c, d, e, f, g, h] = H;
+        for (let i = 0; i < 64; i++) {
+            const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const ch = (e & f) ^ (~e & g);
+            const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+            const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const t2 = (S0 + maj) >>> 0;
+            h = g;
+            g = f;
+            f = e;
+            e = (d + t1) >>> 0;
+            d = c;
+            c = b;
+            b = a;
+            a = (t1 + t2) >>> 0;
+        }
+        H[0] = (H[0] + a) >>> 0;
+        H[1] = (H[1] + b) >>> 0;
+        H[2] = (H[2] + c) >>> 0;
+        H[3] = (H[3] + d) >>> 0;
+        H[4] = (H[4] + e) >>> 0;
+        H[5] = (H[5] + f) >>> 0;
+        H[6] = (H[6] + g) >>> 0;
+        H[7] = (H[7] + h) >>> 0;
+    }
+    return Array.from(H).map(w => w.toString(16).padStart(8, '0')).join('');
+}
+
+/**
+ * Browser & mobile 3-tier on-device local folder vault (`OryxLocalVault`).
+ * Manages folder permissions, incremental SHA-256 indexing, local extraction,
+ * and BM25 top-k retrieval without uploading raw files.
+ */
+class OryxLocalVaultEngine {
+    constructor() {
+        this.DEFAULT_FOLDER_NAME = 'Oryx-Docs';
+        this.SUPPORTED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md'];
+        this.MAX_FILE_BYTES = 50 * 1024 * 1024;
+        this.MAX_DOCX_XML_BYTES = 16 * 1024 * 1024;
+        this.MAX_PDF_EXTRACTED_CHARS = 10 * 1024 * 1024;
+        this.MAX_CHUNK_BYTES = 7800;
+        this.CHUNK_WORDS = 200;
+        this.CHUNK_OVERLAP = 32;
+        this.DB_NAME = 'oryx_local_vault_db';
+        this.DB_VERSION = 1;
+
+        this.status = 'disconnected'; // 'disconnected' | 'needs_permission' | 'connected'
+        this.tier = null; // 'os_folder' | 'opfs_folder' | 'session_folder' | null
+        this.folderName = '';
+        this.activeUserId = null;
+        this.writable = false;
+        this.persistent = false;
+        this.dirHandle = null;
+        this.files = new Map();
+        this.sessionBuffers = new Map();
+        this._db = null;
+        this._pdfExtractor = null;
+    }
+
+    /**
+     * Sanitizes a user-supplied folder name against traversal and OS-reserved characters.
+     *
+     * # Arguments
+     * * `raw` - Raw folder name string entered by the user
+     *
+     * # Returns
+     * Sanitized folder name (max 64 chars), defaulting to `'Oryx-Docs'` when blank or invalid.
+     */
+    sanitizeFolderName(raw) {
+        try {
+            let cleaned = String(raw ?? '')
+                .replace(/[\u0000-\u001f\u007f]/g, ' ')
+                .replace(/\.\./g, ' ')
+                .replace(/[/\\<>:"|?*]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .replace(/^\.+|\.+$/g, '')
+                .trim();
+            if (cleaned.length > 64) {
+                cleaned = cleaned.slice(0, 64).trim();
+            }
+            if (!cleaned || cleaned === '.' || cleaned === '..') {
+                return this.DEFAULT_FOLDER_NAME;
+            }
+            return cleaned;
+        } catch (err) {
+            console.warn('[OryxLocalVault] sanitizeFolderName fallback:', err);
+            return this.DEFAULT_FOLDER_NAME;
+        }
+    }
+
+    /**
+     * Sanitizes a file name, stripping directory components and validating extension.
+     *
+     * # Arguments
+     * * `raw` - Raw file name or relative path
+     *
+     * # Returns
+     * Safe basename with a supported extension.
+     *
+     * # Errors
+     * Throws `Error` when the file name is empty or lacks a supported extension.
+     */
+    sanitizeFileName(raw) {
+        const str = String(raw ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        const parts = str.split(/[/\\]+/).filter(Boolean);
+        let base = parts.length > 0 ? parts[parts.length - 1] : '';
+        base = base
+            .replace(/\.\.+/g, '.')
+            .replace(/[<>:"|?*]/g, '_')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (!base || base === '.' || base === '..') {
+            throw new Error('Invalid file name.');
+        }
+        const dotIdx = base.lastIndexOf('.');
+        const ext = dotIdx >= 0 ? base.slice(dotIdx).toLowerCase() : '';
+        if (!this.SUPPORTED_EXTENSIONS.includes(ext)) {
+            throw new Error(`Unsupported file extension "${ext || 'none'}". Supported: ${this.SUPPORTED_EXTENSIONS.join(', ')}`);
+        }
+        const stem = base.slice(0, dotIdx).trim();
+        if (!stem) {
+            throw new Error('File name stem cannot be empty.');
+        }
+        return `${stem}${ext}`;
+    }
+
+    /**
+     * Sanitizes a relative file path (e.g. from `webkitRelativePath`), stripping traversal
+     * segments while preserving safe nested subfolder names and enforcing supported extension.
+     *
+     * # Arguments
+     * * `rawPath` - Raw relative path string
+     *
+     * # Returns
+     * Normalized relative path joined by `/` (e.g. `legal/nda.pdf`).
+     *
+     * # Errors
+     * Throws `Error` when the final filename is invalid or lacks a supported extension.
+     */
+    sanitizeRelativeFilePath(rawPath) {
+        const cleaned = String(rawPath ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        const rawSegments = cleaned.split(/[/\\]+/).filter(Boolean);
+        if (rawSegments.length <= 1) {
+            return this.sanitizeFileName(cleaned);
+        }
+        const safeDirs = [];
+        // Sanitize all parent directory segments safely while preserving nested folder hierarchy.
+        const dirCandidates = rawSegments.slice(0, -1);
+        for (const seg of dirCandidates) {
+            const safeSeg = seg
+                .replace(/\.\.+/g, '')
+                .replace(/[<>:"|?*]/g, '_')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .replace(/^\.+|\.+$/g, '')
+                .trim();
+            if (safeSeg && safeSeg !== '.' && safeSeg !== '..' && !safeSeg.startsWith('.')) {
+                safeDirs.push(safeSeg.slice(0, 64));
+            }
+            if (safeDirs.length >= 6) break;
+        }
+        const safeFile = this.sanitizeFileName(rawSegments[rawSegments.length - 1]);
+        return safeDirs.length > 0 ? `${safeDirs.join('/')}/${safeFile}` : safeFile;
+    }
+
+    /**
+     * Extracts normalized lowercase extension (e.g. `.pdf`) or `''`.
+     */
+    _getExtension(fileName) {
+        const lower = String(fileName || '').toLowerCase();
+        const idx = lower.lastIndexOf('.');
+        return idx >= 0 ? lower.slice(idx) : '';
+    }
+
+    /**
+     * Detects browser/OS filesystem capabilities to pick the optimal storage tier.
+     *
+     * # Returns
+     * `{ osLabel, isMobile, supportsOsFolder, supportsOpfs, preferredTier }`
+     */
+    detectPlatformCapabilities() {
+        try {
+            const nav = typeof navigator !== 'undefined' ? navigator : {};
+            const win = typeof window !== 'undefined' ? window : {};
+            const ua = String(nav.userAgent || '');
+            const platform = String(nav.platform || '');
+            const maxTouch = Number(nav.maxTouchPoints || 0);
+
+            const isIpadDesktopUa = platform === 'MacIntel' && maxTouch > 1;
+            const isIos = /iPhone|iPad|iPod/i.test(ua) || isIpadDesktopUa;
+            const isAndroid = /Android/i.test(ua);
+            const isMobile = isIos || isAndroid;
+
+            let osLabel = 'Browser';
+            if (isIos) osLabel = 'iOS / iPadOS';
+            else if (isAndroid) osLabel = 'Android';
+            else if (/Mac/i.test(platform) || /Macintosh/i.test(ua)) osLabel = 'macOS';
+            else if (/Win/i.test(platform) || /Windows/i.test(ua)) osLabel = 'Windows';
+            else if (/Linux/i.test(platform) || /Linux/i.test(ua)) osLabel = 'Linux';
+
+            const supportsOsFolder = typeof win.showDirectoryPicker === 'function' && !isMobile;
+            const supportsOpfs = Boolean(nav.storage && typeof nav.storage.getDirectory === 'function');
+            const preferredTier = supportsOsFolder
+                ? 'os_folder'
+                : (supportsOpfs ? 'opfs_folder' : 'session_folder');
+
+            return {
+                osLabel,
+                isMobile,
+                supportsOsFolder,
+                supportsOpfs,
+                preferredTier,
+            };
+        } catch (err) {
+            console.warn('[OryxLocalVault] detectPlatformCapabilities failed:', err);
+            return {
+                osLabel: 'Browser',
+                isMobile: false,
+                supportsOsFolder: false,
+                supportsOpfs: false,
+                preferredTier: 'session_folder',
+            };
+        }
+    }
+
+    /**
+     * Opens or returns the cached IndexedDB database (`oryx_local_vault_db`).
+     * Returns `null` gracefully in environments without `indexedDB` (e.g. JSDOM).
+     */
+    async _openDb() {
+        if (this._db) return this._db;
+        if (typeof indexedDB === 'undefined') {
+            return null;
+        }
+        return await new Promise((resolve, reject) => {
+            try {
+                const req = indexedDB.open(this.DB_NAME, this.DB_VERSION);
+                req.onupgradeneeded = (event) => {
+                    const db = event.target.result;
+                    if (!db.objectStoreNames.contains('handles')) {
+                        db.createObjectStore('handles');
+                    }
+                    if (!db.objectStoreNames.contains('files')) {
+                        db.createObjectStore('files', { keyPath: 'source_file' });
+                    }
+                    if (!db.objectStoreNames.contains('meta')) {
+                        db.createObjectStore('meta');
+                    }
+                };
+                req.onsuccess = () => {
+                    this._db = req.result;
+                    resolve(this._db);
+                };
+                req.onerror = () => {
+                    reject(req.error || new Error('IndexedDB open failed'));
+                };
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+
+    async _idbGet(storeName, key) {
+        const db = await this._openDb();
+        if (!db) return null;
+        return await new Promise((resolve, reject) => {
+            try {
+                const tx = db.transaction(storeName, 'readonly');
+                const store = tx.objectStore(storeName);
+                const req = store.get(key);
+                req.onsuccess = () => resolve(req.result ?? null);
+                req.onerror = () => reject(req.error || new Error(`IndexedDB get failed on ${storeName}`));
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+
+    async _idbGetAll(storeName) {
+        const db = await this._openDb();
+        if (!db) return [];
+        return await new Promise((resolve, reject) => {
+            try {
+                const tx = db.transaction(storeName, 'readonly');
+                const store = tx.objectStore(storeName);
+                const req = store.getAll();
+                req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+                req.onerror = () => reject(req.error || new Error(`IndexedDB getAll failed on ${storeName}`));
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+
+    async _idbPut(storeName, value, key) {
+        const db = await this._openDb();
+        if (!db) return;
+        await new Promise((resolve, reject) => {
+            try {
+                const tx = db.transaction(storeName, 'readwrite');
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error || new Error(`IndexedDB put failed on ${storeName}`));
+                tx.onabort = () => reject(tx.error || new Error(`IndexedDB put aborted on ${storeName}`));
+                const store = tx.objectStore(storeName);
+                const req = key !== undefined ? store.put(value, key) : store.put(value);
+                req.onerror = () => reject(req.error || new Error(`IndexedDB put failed on ${storeName}`));
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+
+    async _idbDelete(storeName, key) {
+        const db = await this._openDb();
+        if (!db) return;
+        await new Promise((resolve, reject) => {
+            try {
+                const tx = db.transaction(storeName, 'readwrite');
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error || new Error(`IndexedDB delete failed on ${storeName}`));
+                tx.onabort = () => reject(tx.error || new Error(`IndexedDB delete aborted on ${storeName}`));
+                const store = tx.objectStore(storeName);
+                const req = store.delete(key);
+                req.onerror = () => reject(req.error || new Error(`IndexedDB delete failed on ${storeName}`));
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+
+    async _idbClear(storeName) {
+        const db = await this._openDb();
+        if (!db) return;
+        await new Promise((resolve, reject) => {
+            try {
+                const tx = db.transaction(storeName, 'readwrite');
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error || new Error(`IndexedDB clear failed on ${storeName}`));
+                tx.onabort = () => reject(tx.error || new Error(`IndexedDB clear aborted on ${storeName}`));
+                const store = tx.objectStore(storeName);
+                const req = store.clear();
+                req.onerror = () => reject(req.error || new Error(`IndexedDB clear failed on ${storeName}`));
+            } catch (err) {
+                reject(err);
+            }
+        });
+    }
+
+    /**
+     * Resolves the authenticated user's isolated OPFS root directory (`oryx-user-<sha256_24>`),
+     * preventing cross-user data leakage on shared browsers/devices.
+     *
+     * # Arguments
+     * * `create` - Whether to create the per-user OPFS namespace directory if missing
+     *
+     * # Errors
+     * Throws `Error` when `activeUserId` is missing or OPFS is unavailable.
+     */
+    async _getOpfsUserRoot(create = true) {
+        const uid = this.activeUserId ? String(this.activeUserId).trim() : '';
+        if (!uid) {
+            throw new Error('Authenticated user ID is required for on-device OPFS storage.');
+        }
+        if (typeof navigator === 'undefined' || !navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+            throw new Error('OPFS storage is unavailable in this browser.');
+        }
+        const uidBytes = new TextEncoder().encode(uid);
+        const uidHex = (await this.computeSha256Hex(uidBytes)).slice(0, 24);
+        const root = await navigator.storage.getDirectory();
+        return await root.getDirectoryHandle(`oryx-user-${uidHex}`, { create });
+    }
+
+    /**
+     * Initializes IndexedDB state ONLY for an authenticated `userId`, enforcing strict
+     * cross-user isolation (stale handles/chunks from a different user are purged).
+     * For guests (`!userId`), stays `'disconnected'` without hydrating IndexedDB.
+     *
+     * # Arguments
+     * * `userId` - Authenticated user ID (or null/undefined for guest sessions)
+     *
+     * # Returns
+     * Current vault status object (`getStatus()`).
+     */
+    async init(userId = null) {
+        this.files.clear();
+        this.sessionBuffers.clear();
+        this.status = 'disconnected';
+        this.tier = null;
+        this.folderName = '';
+        this.writable = false;
+        this.persistent = false;
+        this.dirHandle = null;
+
+        const uid = userId ? String(userId).trim() : null;
+        if (!uid) {
+            this.activeUserId = null;
+            return this.getStatus();
+        }
+        this.activeUserId = uid;
+
+        try {
+            const meta = await this._idbGet('meta', 'vault_state');
+            if (!meta || !meta.tier) {
+                return this.getStatus();
+            }
+
+            // ARCH: §2.1 & multi-tenancy — Purge any persisted folder state owned by another user.
+            if (!meta.userId || String(meta.userId) !== uid) {
+                await this._idbClear('handles');
+                await this._idbClear('files');
+                await this._idbClear('meta');
+                return this.getStatus();
+            }
+
+            const savedFiles = await this._idbGetAll('files');
+            for (const rec of savedFiles) {
+                if (rec && rec.source_file) {
+                    this.files.set(rec.source_file, rec);
+                }
+            }
+
+            this.tier = meta.tier;
+            this.folderName = this.sanitizeFolderName(meta.folderName || this.DEFAULT_FOLDER_NAME);
+            this.writable = Boolean(meta.writable);
+            this.persistent = Boolean(meta.persistent);
+
+            if (meta.tier === 'os_folder') {
+                const handle = await this._idbGet('handles', 'dir_handle');
+                if (!handle) {
+                    this.status = 'disconnected';
+                    this.dirHandle = null;
+                    return this.getStatus();
+                }
+                this.dirHandle = handle;
+                let perm = 'prompt';
+                if (typeof handle.queryPermission === 'function') {
+                    perm = await handle.queryPermission({ mode: 'read' });
+                }
+                if (perm === 'granted') {
+                    this.status = 'connected';
+                    await this.syncFolder();
+                } else if (perm === 'prompt') {
+                    this.status = 'needs_permission';
+                } else {
+                    this.status = 'disconnected';
+                }
+            } else if (meta.tier === 'opfs_folder') {
+                const caps = this.detectPlatformCapabilities();
+                if (!caps.supportsOpfs) {
+                    this.status = 'disconnected';
+                    this.dirHandle = null;
+                    return this.getStatus();
+                }
+                try {
+                    const userRoot = await this._getOpfsUserRoot(false);
+                    const handle = await userRoot.getDirectoryHandle(this.folderName, { create: false });
+                    this.dirHandle = handle;
+                    this.status = 'connected';
+                    await this.syncFolder();
+                } catch (opfsErr) {
+                    console.warn('[OryxLocalVault] Saved OPFS folder unavailable:', opfsErr);
+                    this.status = 'disconnected';
+                    this.dirHandle = null;
+                }
+            } else {
+                this.status = 'disconnected';
+                this.dirHandle = null;
+            }
+            return this.getStatus();
+        } catch (err) {
+            console.warn('[OryxLocalVault] init failed:', err);
+            this.status = 'disconnected';
+            this.dirHandle = null;
+            return this.getStatus();
+        }
+    }
+
+    /**
+     * Prompts the user to pick a parent OS directory and creates/connects the sanitized
+     * subfolder (default `Oryx-Docs`), persisting the handle and indexing documents locally.
+     *
+     * # Arguments
+     * * `rawFolderName` - Desired folder name (sanitized before directory creation)
+     *
+     * # Errors
+     * Throws `Error` if File System Access API is unavailable or directory creation fails.
+     */
+    async createAndConnectOsFolder(rawFolderName) {
+        if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
+            throw new Error('OS folder picker is unavailable in this browser.');
+        }
+        const cleanName = this.sanitizeFolderName(rawFolderName);
+        const parentHandle = await window.showDirectoryPicker({
+            id: 'oryx-docs-parent',
+            mode: 'readwrite',
+            startIn: 'documents',
+        });
+        const subHandle = await parentHandle.getDirectoryHandle(cleanName, { create: true });
+
+        this.dirHandle = subHandle;
+        this.tier = 'os_folder';
+        this.folderName = cleanName;
+        this.writable = true;
+        this.persistent = true;
+        this.status = 'connected';
+        this.files.clear();
+        this.sessionBuffers.clear();
+
+        await this._idbClear('files');
+        await this._idbPut('handles', subHandle, 'dir_handle');
+        await this._idbPut(
+            'meta',
+            { tier: 'os_folder', folderName: cleanName, writable: true, persistent: true, userId: this.activeUserId },
+            'vault_state',
+        );
+
+        return await this.syncFolder();
+    }
+
+    /**
+     * Prompts the user to choose an existing OS folder (read-only permission) and indexes it.
+     *
+     * # Errors
+     * Throws `Error` if File System Access API is unavailable or user cancels.
+     */
+    async connectExistingOsFolder() {
+        if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
+            throw new Error('OS folder picker is unavailable in this browser.');
+        }
+        const handle = await window.showDirectoryPicker({
+            id: 'oryx-docs-vault',
+            mode: 'read',
+            startIn: 'documents',
+        });
+        const cleanName = this.sanitizeFolderName(handle.name);
+
+        this.dirHandle = handle;
+        this.tier = 'os_folder';
+        this.folderName = cleanName;
+        this.writable = false;
+        this.persistent = true;
+        this.status = 'connected';
+        this.files.clear();
+        this.sessionBuffers.clear();
+
+        await this._idbClear('files');
+        await this._idbPut('handles', handle, 'dir_handle');
+        await this._idbPut(
+            'meta',
+            { tier: 'os_folder', folderName: cleanName, writable: false, persistent: true, userId: this.activeUserId },
+            'vault_state',
+        );
+
+        return await this.syncFolder();
+    }
+
+    /**
+     * Re-requests permission on a previously persisted `FileSystemDirectoryHandle`.
+     *
+     * # Errors
+     * Throws `Error` if no saved handle exists or permission is denied.
+     */
+    async reconnectSavedFolder() {
+        if (!this.dirHandle || typeof this.dirHandle.requestPermission !== 'function') {
+            throw new Error('No saved folder handle is available to reconnect.');
+        }
+        const mode = this.writable ? 'readwrite' : 'read';
+        const perm = await this.dirHandle.requestPermission({ mode });
+        if (perm === 'granted') {
+            this.status = 'connected';
+            return await this.syncFolder();
+        }
+        throw new Error('Folder permission was not granted. Please allow access to reconnect.');
+    }
+
+    /**
+     * Creates and connects an on-device OPFS folder (mobile/Safari/Firefox) or falls back
+     * to an in-memory session folder if OPFS is unavailable.
+     *
+     * # Arguments
+     * * `rawFolderName` - Desired folder name (sanitized; defaults to `'Oryx-Docs'`)
+     */
+    async createAndConnectDeviceFolder(rawFolderName) {
+        const cleanName = this.sanitizeFolderName(rawFolderName);
+        const caps = this.detectPlatformCapabilities();
+
+        if (caps.supportsOpfs) {
+            let persistent = false;
+            if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+                try {
+                    persistent = Boolean(await navigator.storage.persist());
+                } catch (err) {
+                    console.warn('[OryxLocalVault] navigator.storage.persist failed:', err);
+                }
+            }
+            const userRoot = await this._getOpfsUserRoot(true);
+            const handle = await userRoot.getDirectoryHandle(cleanName, { create: true });
+
+            this.dirHandle = handle;
+            this.tier = 'opfs_folder';
+            this.folderName = cleanName;
+            this.writable = true;
+            this.persistent = persistent;
+            this.status = 'connected';
+            this.files.clear();
+            this.sessionBuffers.clear();
+
+            await this._idbClear('files');
+            await this._idbDelete('handles', 'dir_handle');
+            await this._idbPut(
+                'meta',
+                { tier: 'opfs_folder', folderName: cleanName, writable: true, persistent, userId: this.activeUserId },
+                'vault_state',
+            );
+
+            const summary = await this.syncFolder();
+            return { ...summary, persistent, ephemeral: false };
+        }
+
+        // Fallback: in-memory session folder (when neither OS picker nor OPFS is supported)
+        this.dirHandle = null;
+        this.tier = 'session_folder';
+        this.folderName = cleanName;
+        this.writable = true;
+        this.persistent = false;
+        this.status = 'connected';
+        this.files.clear();
+        this.sessionBuffers.clear();
+
+        await this._idbClear('files');
+        await this._idbDelete('handles', 'dir_handle');
+        await this._idbPut(
+            'meta',
+            { tier: 'session_folder', folderName: cleanName, writable: true, persistent: false, userId: this.activeUserId },
+            'vault_state',
+        );
+
+        return {
+            folderName: cleanName,
+            tier: 'session_folder',
+            indexed: 0,
+            skipped: 0,
+            removed: 0,
+            failed: 0,
+            totalFiles: 0,
+            totalChunks: 0,
+            persistent: false,
+            ephemeral: true,
+        };
+    }
+
+    /**
+     * Imports files from `<input type="file">` or drag-and-drop into the connected
+     * OPFS, writable OS folder, or session memory vault, extracting & indexing chunks locally.
+     *
+     * # Arguments
+     * * `fileList` - `FileList` or `Array<File>`
+     */
+    async importFilesToFolder(fileList) {
+        if (this.status !== 'connected') {
+            throw new Error('Connect or create a local folder before importing files.');
+        }
+        const items = Array.from(fileList || []);
+        let added = 0;
+        let skipped = 0;
+        let failed = 0;
+        const errors = [];
+
+        for (const file of items) {
+            if (!file) continue;
+            let safePath;
+            try {
+                const rawRel = (this.tier === 'opfs_folder' || this.tier === 'session_folder') && file.webkitRelativePath
+                    ? file.webkitRelativePath
+                    : file.name;
+                safePath = this.sanitizeRelativeFilePath(rawRel);
+            } catch (nameErr) {
+                skipped++;
+                errors.push(`${file.name || 'file'}: ${nameErr.message}`);
+                continue;
+            }
+
+            if (Number(file.size || 0) > this.MAX_FILE_BYTES) {
+                skipped++;
+                errors.push(`${safePath}: exceeds 50 MiB local file limit`);
+                continue;
+            }
+
+            try {
+                if (this.tier === 'os_folder' && !this.writable) {
+                    throw new Error('Connected OS folder is read-only. Add files in your OS file manager and click Resync.');
+                }
+
+                // Extract & validate BEFORE writing bytes to disk/OPFS so corrupt/bomb files never persist.
+                const arrayBuffer = await file.arrayBuffer();
+                const bytes = new Uint8Array(arrayBuffer);
+                const ext = this._getExtension(safePath);
+                const sha256 = await this.computeSha256Hex(bytes);
+                const pages = await this._extractPagesByExtension(ext, arrayBuffer, safePath);
+                const chunks = this._chunkPages(safePath, ext, pages);
+
+                if ((this.tier === 'opfs_folder' || (this.tier === 'os_folder' && this.writable)) && this.dirHandle) {
+                    const segments = safePath.split('/').filter(Boolean);
+                    let targetDir = this.dirHandle;
+                    for (let i = 0; i < segments.length - 1; i++) {
+                        targetDir = await targetDir.getDirectoryHandle(segments[i], { create: true });
+                    }
+                    const fh = await targetDir.getFileHandle(segments[segments.length - 1], { create: true });
+                    const writable = await fh.createWritable();
+                    try {
+                        await writable.write(bytes);
+                    } finally {
+                        await writable.close();
+                    }
+                } else if (this.tier === 'session_folder') {
+                    this.sessionBuffers.set(safePath, bytes);
+                }
+
+                const record = {
+                    source_file: safePath,
+                    file_extension: ext,
+                    size_bytes: bytes.byteLength,
+                    sha256,
+                    updated_at: new Date().toISOString(),
+                    chunks,
+                };
+                this.files.set(safePath, record);
+                await this._idbPut('files', record);
+                added++;
+            } catch (err) {
+                failed++;
+                errors.push(`${safePath}: ${err.message || 'import failed'}`);
+            }
+        }
+
+        return { added, skipped, failed, errors };
+    }
+
+    /**
+     * Removes a file from the connected writable folder (when applicable) and local index.
+     *
+     * # Arguments
+     * * `sourceFile` - Relative path / filename key stored in `this.files`
+     */
+    async removeFileFromFolder(sourceFile) {
+        const key = String(sourceFile || '');
+        if (!key) {
+            throw new Error('Missing file identifier.');
+        }
+
+        if ((this.tier === 'opfs_folder' || (this.tier === 'os_folder' && this.writable)) && this.dirHandle) {
+            const segments = key.split('/').filter(Boolean);
+            if (segments.length === 1 && typeof this.dirHandle.removeEntry === 'function') {
+                try {
+                    await this.dirHandle.removeEntry(segments[0]);
+                } catch (err) {
+                    if (err?.name !== 'NotFoundError') {
+                        throw err;
+                    }
+                }
+            } else if (segments.length > 1) {
+                try {
+                    let parent = this.dirHandle;
+                    for (let i = 0; i < segments.length - 1; i++) {
+                        parent = await parent.getDirectoryHandle(segments[i], { create: false });
+                    }
+                    if (typeof parent.removeEntry === 'function') {
+                        await parent.removeEntry(segments[segments.length - 1]);
+                    }
+                } catch (err) {
+                    if (err?.name !== 'NotFoundError') {
+                        throw err;
+                    }
+                }
+            }
+        }
+
+        this.sessionBuffers.delete(key);
+        this.files.delete(key);
+        await this._idbDelete('files', key);
+        return { removed: true, source_file: key };
+    }
+
+    /**
+     * Disconnects the active folder and purges persisted IndexedDB handles, metadata,
+     * and cached chunks while never deleting files from a user's real OS folder.
+     * Optionally removes OPFS directory contents when `clearLocalData` is true.
+     *
+     * # Arguments
+     * * `options.clearLocalData` - When true, also removes OPFS directory contents
+     * * `options.preserveOsFiles` - Safety flag preserving real OS disk files (always true for os_folder)
+     */
+    async disconnectFolder({ clearLocalData = false, preserveOsFiles = true } = {}) {
+        const prevTier = this.tier;
+        const prevFolder = this.folderName;
+
+        // Never delete files in real OS folders; only delete OPFS directory when explicitly requested.
+        if (clearLocalData && prevTier === 'opfs_folder' && prevFolder && preserveOsFiles !== false) {
+            try {
+                if (this.activeUserId) {
+                    const userRoot = await this._getOpfsUserRoot(false);
+                    if (typeof userRoot.removeEntry === 'function') {
+                        await userRoot.removeEntry(prevFolder, { recursive: true });
+                    }
+                }
+            } catch (err) {
+                console.warn('[OryxLocalVault] Failed to clear OPFS directory on disconnect:', err);
+            }
+        }
+
+        this.status = 'disconnected';
+        this.tier = null;
+        this.folderName = '';
+        this.writable = false;
+        this.persistent = false;
+        this.dirHandle = null;
+        this.files.clear();
+        this.sessionBuffers.clear();
+
+        await this._idbClear('handles');
+        await this._idbClear('meta');
+        await this._idbClear('files');
+    }
+
+    /**
+     * Purges all in-memory and IndexedDB vault state on logout or 401 expiry
+     * without deleting the user's real OS files or OPFS documents.
+     */
+    async clearSessionOnLogout() {
+        this.activeUserId = null;
+        await this.disconnectFolder({ clearLocalData: false, preserveOsFiles: true });
+    }
+
+    /**
+     * Recursively scans a directory handle up to `maxDepth`, skipping `.` dotfiles.
+     */
+    async _collectDirectoryFiles(dirHandle, prefix = '', depth = 0, maxDepth = 8, out = []) {
+        if (!dirHandle || depth > maxDepth) return out;
+        for await (const [name, entry] of dirHandle.entries()) {
+            if (!name || name.startsWith('.')) continue;
+            const relPath = prefix ? `${prefix}/${name}` : name;
+            if (entry.kind === 'directory') {
+                await this._collectDirectoryFiles(entry, relPath, depth + 1, maxDepth, out);
+            } else if (entry.kind === 'file') {
+                const ext = this._getExtension(name);
+                if (this.SUPPORTED_EXTENSIONS.includes(ext)) {
+                    out.push({ relPath, ext, handle: entry });
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Incrementally scans the connected folder using SHA-256 deduplication,
+     * extracting new/changed files and pruning deleted entries.
+     *
+     * # Errors
+     * Throws `Error` if no folder is connected.
+     */
+    async syncFolder() {
+        if (this.status !== 'connected') {
+            throw new Error('No local folder is currently connected.');
+        }
+
+        if (this.tier === 'session_folder') {
+            return {
+                folderName: this.folderName,
+                tier: this.tier,
+                indexed: 0,
+                skipped: this.files.size,
+                removed: 0,
+                failed: 0,
+                totalFiles: this.files.size,
+                totalChunks: this._countTotalChunks(),
+            };
+        }
+
+        if (!this.dirHandle) {
+            throw new Error('Directory handle missing.');
+        }
+
+        const discovered = await this._collectDirectoryFiles(this.dirHandle, '', 0, 8, []);
+        const seen = new Set();
+        let indexed = 0;
+        let skipped = 0;
+        let removed = 0;
+        let failed = 0;
+
+        for (const item of discovered) {
+            seen.add(item.relPath);
+            try {
+                const file = await item.handle.getFile();
+                if (Number(file.size || 0) > this.MAX_FILE_BYTES) {
+                    failed++;
+                    continue;
+                }
+                const arrayBuffer = await file.arrayBuffer();
+                const bytes = new Uint8Array(arrayBuffer);
+                const sha256 = await this.computeSha256Hex(bytes);
+
+                const existing = this.files.get(item.relPath);
+                if (existing && existing.sha256 === sha256) {
+                    skipped++;
+                    continue;
+                }
+
+                const pages = await this._extractPagesByExtension(item.ext, arrayBuffer, item.relPath);
+                const chunks = this._chunkPages(item.relPath, item.ext, pages);
+                const record = {
+                    source_file: item.relPath,
+                    file_extension: item.ext,
+                    size_bytes: bytes.byteLength,
+                    sha256,
+                    updated_at: new Date().toISOString(),
+                    chunks,
+                };
+                this.files.set(item.relPath, record);
+                await this._idbPut('files', record);
+                indexed++;
+            } catch (err) {
+                console.warn(`[OryxLocalVault] Failed to sync ${item.relPath}:`, err);
+                failed++;
+            }
+        }
+
+        for (const key of Array.from(this.files.keys())) {
+            if (!seen.has(key)) {
+                this.files.delete(key);
+                await this._idbDelete('files', key);
+                removed++;
+            }
+        }
+
+        return {
+            folderName: this.folderName,
+            tier: this.tier,
+            indexed,
+            skipped,
+            removed,
+            failed,
+            totalFiles: this.files.size,
+            totalChunks: this._countTotalChunks(),
+        };
+    }
+
+    _countTotalChunks() {
+        let total = 0;
+        for (const rec of this.files.values()) {
+            total += Array.isArray(rec.chunks) ? rec.chunks.length : 0;
+        }
+        return total;
+    }
+
+    /**
+     * Lists indexed files sorted alphabetically by `source_file`.
+     */
+    listFiles() {
+        return Array.from(this.files.values())
+            .map(rec => ({
+                source_file: rec.source_file,
+                file_extension: rec.file_extension,
+                size_bytes: rec.size_bytes,
+                chunk_count: Array.isArray(rec.chunks) ? rec.chunks.length : 0,
+                updated_at: rec.updated_at,
+            }))
+            .sort((a, b) => a.source_file.localeCompare(b.source_file));
+    }
+
+    /**
+     * Returns current status, active storage tier, counts, and platform capabilities.
+     */
+    getStatus() {
+        return {
+            status: this.status,
+            tier: this.tier,
+            folderName: this.folderName,
+            writable: this.writable,
+            persistent: this.persistent,
+            fileCount: this.files.size,
+            chunkCount: this._countTotalChunks(),
+            capabilities: this.detectPlatformCapabilities(),
+        };
+    }
+
+    isConnected() {
+        return this.status === 'connected';
+    }
+
+    needsPermission() {
+        return this.status === 'needs_permission';
+    }
+
+    /**
+     * Computes lowercase SHA-256 hex digest using Web Crypto (with pure-JS fallback).
+     */
+    async computeSha256Hex(uint8Array) {
+        const bytes = ArrayBuffer.isView(uint8Array)
+            ? new Uint8Array(uint8Array.buffer, uint8Array.byteOffset, uint8Array.byteLength)
+            : new Uint8Array(uint8Array || 0);
+        try {
+            const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : null;
+            if (cryptoObj && cryptoObj.subtle && typeof cryptoObj.subtle.digest === 'function') {
+                const digest = await cryptoObj.subtle.digest('SHA-256', bytes);
+                return Array.from(new Uint8Array(digest))
+                    .map(b => b.toString(16).padStart(2, '0'))
+                    .join('');
+            }
+        } catch (err) {
+            console.warn('[OryxLocalVault] Web Crypto SHA-256 failed, using JS fallback:', err);
+        }
+        return oryxComputeSha256Fallback(bytes);
+    }
+
+    async _extractPagesByExtension(ext, arrayBuffer, fileName) {
+        if (ext === '.txt' || ext === '.md') {
+            return this.extractTextPages(new Uint8Array(arrayBuffer));
+        }
+        if (ext === '.docx') {
+            return await this.extractDocxPages(arrayBuffer);
+        }
+        if (ext === '.pdf') {
+            return await this.extractPdfPages(arrayBuffer, fileName);
+        }
+        throw new Error(`Unsupported file extension: ${ext}`);
+    }
+
+    /**
+     * Decodes UTF-8 plain-text or Markdown bytes into page 1.
+     */
+    extractTextPages(bytes) {
+        const u8 = ArrayBuffer.isView(bytes)
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : new Uint8Array(bytes || 0);
+        const text = new TextDecoder('utf-8').decode(u8);
+        return [{ page_number: 1, text }];
+    }
+
+    /**
+     * Extracts text from a `.docx` ZIP archive purely in browser memory using EOCD +
+     * Central Directory parsing and streaming `DecompressionStream('deflate-raw')`
+     * with a strict 16 MiB XML bomb cap (`MAX_DOCX_XML_BYTES`).
+     *
+     * # Arguments
+     * * `arrayBuffer` - Raw `.docx` bytes
+     *
+     * # Errors
+     * Throws `Error` on malformed ZIP, unsupported compression, or XML > 16 MiB.
+     */
+    async extractDocxPages(arrayBuffer) {
+        const bytes = ArrayBuffer.isView(arrayBuffer)
+            ? new Uint8Array(arrayBuffer.buffer, arrayBuffer.byteOffset, arrayBuffer.byteLength)
+            : new Uint8Array(arrayBuffer || 0);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 22) {
+            throw new Error('Invalid DOCX archive (file too small).');
+        }
+
+        // Locate End of Central Directory (signature 0x06054b50)
+        const minOffset = Math.max(0, bytes.byteLength - 65557);
+        let eocdOffset = -1;
+        for (let i = bytes.byteLength - 22; i >= minOffset; i--) {
+            if (view.getUint32(i, true) === 0x06054b50) {
+                eocdOffset = i;
+                break;
+            }
+        }
+        if (eocdOffset < 0) {
+            throw new Error('Invalid DOCX archive (missing ZIP End of Central Directory).');
+        }
+
+        const totalEntries = view.getUint16(eocdOffset + 10, true);
+        const cdOffset = view.getUint32(eocdOffset + 16, true);
+        if (cdOffset + 46 > bytes.byteLength) {
+            throw new Error('Invalid DOCX archive (corrupt Central Directory offset).');
+        }
+
+        let cursor = cdOffset;
+        let docEntry = null;
+        const decoder = new TextDecoder('utf-8');
+
+        for (let idx = 0; idx < totalEntries; idx++) {
+            if (cursor + 46 > bytes.byteLength || view.getUint32(cursor, true) !== 0x02014b50) {
+                break;
+            }
+            const method = view.getUint16(cursor + 10, true);
+            const compSize = view.getUint32(cursor + 20, true);
+            const uncompSize = view.getUint32(cursor + 24, true);
+            const nameLen = view.getUint16(cursor + 28, true);
+            const extraLen = view.getUint16(cursor + 30, true);
+            const commentLen = view.getUint16(cursor + 32, true);
+            const localHeaderOffset = view.getUint32(cursor + 42, true);
+
+            const nameStart = cursor + 46;
+            const nameEnd = nameStart + nameLen;
+            if (nameEnd > bytes.byteLength) break;
+            const entryName = decoder.decode(bytes.subarray(nameStart, nameEnd));
+
+            if (entryName === 'word/document.xml') {
+                docEntry = { method, compSize, uncompSize, localHeaderOffset };
+                break;
+            }
+            cursor = nameEnd + extraLen + commentLen;
+        }
+
+        if (!docEntry) {
+            throw new Error('DOCX archive does not contain word/document.xml.');
+        }
+        if (docEntry.uncompSize > this.MAX_DOCX_XML_BYTES) {
+            throw new Error(`DOCX word/document.xml exceeds ${this.MAX_DOCX_XML_BYTES} byte safety limit.`);
+        }
+
+        const lh = docEntry.localHeaderOffset;
+        if (lh + 30 > bytes.byteLength || view.getUint32(lh, true) !== 0x04034b50) {
+            throw new Error('Invalid DOCX local file header.');
+        }
+        const lhNameLen = view.getUint16(lh + 26, true);
+        const lhExtraLen = view.getUint16(lh + 28, true);
+        const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+        const dataEnd = dataStart + docEntry.compSize;
+        if (dataEnd > bytes.byteLength) {
+            throw new Error('DOCX entry data extends past end of archive.');
+        }
+
+        const compressedPayload = bytes.subarray(dataStart, dataEnd);
+        let xmlBytes;
+
+        if (docEntry.method === 0) {
+            if (compressedPayload.byteLength > this.MAX_DOCX_XML_BYTES) {
+                throw new Error(`DOCX word/document.xml exceeds ${this.MAX_DOCX_XML_BYTES} byte safety limit.`);
+            }
+            xmlBytes = compressedPayload;
+        } else if (docEntry.method === 8) {
+            if (typeof DecompressionStream === 'undefined') {
+                throw new Error('DecompressionStream("deflate-raw") is unavailable in this runtime.');
+            }
+            const ds = new DecompressionStream('deflate-raw');
+            const writer = ds.writable.getWriter();
+            const writePromise = writer.write(compressedPayload).then(() => writer.close());
+            const reader = ds.readable.getReader();
+            const chunks = [];
+            let totalRead = 0;
+
+            try {
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    if (value && value.byteLength > 0) {
+                        totalRead += value.byteLength;
+                        if (totalRead > this.MAX_DOCX_XML_BYTES) {
+                            await reader.cancel('DOCX XML bomb size limit exceeded').catch(() => {});
+                            throw new Error(`DOCX word/document.xml decompressed size exceeds ${this.MAX_DOCX_XML_BYTES} byte safety limit.`);
+                        }
+                        chunks.push(value);
+                    }
+                }
+                await writePromise;
+            } catch (streamErr) {
+                await writePromise.catch(() => {});
+                throw streamErr;
+            }
+
+            xmlBytes = new Uint8Array(totalRead);
+            let writePos = 0;
+            for (const c of chunks) {
+                xmlBytes.set(c, writePos);
+                writePos += c.byteLength;
+            }
+        } else {
+            throw new Error(`Unsupported DOCX ZIP compression method: ${docEntry.method}`);
+        }
+
+        const xmlText = decoder.decode(xmlBytes);
+        const paragraphs = this._extractDocxParagraphsFromXml(xmlText);
+        if (paragraphs.length === 0) {
+            return [{ page_number: 1, text: '' }];
+        }
+
+        // Partition paragraphs into ~450-word logical pages for clear page citations
+        const pages = [];
+        let pageBuf = [];
+        let wordAcc = 0;
+        let pageNum = 1;
+        for (const para of paragraphs) {
+            const pWords = para.split(/\s+/).filter(Boolean).length;
+            if (wordAcc > 0 && wordAcc + pWords > 450) {
+                pages.push({ page_number: pageNum++, text: pageBuf.join('\n') });
+                pageBuf = [];
+                wordAcc = 0;
+            }
+            pageBuf.push(para);
+            wordAcc += pWords;
+        }
+        if (pageBuf.length > 0) {
+            pages.push({ page_number: pageNum, text: pageBuf.join('\n') });
+        }
+        return pages;
+    }
+
+    /**
+     * Extracts clean paragraph text from `word/document.xml` using `DOMParser`
+     * with a safe XML entity fallback when `DOMParser` namespace behavior differs.
+     */
+    _extractDocxParagraphsFromXml(xmlText) {
+        const paragraphs = [];
+        if (typeof DOMParser !== 'undefined') {
+            try {
+                const parser = new DOMParser();
+                const doc = parser.parseFromString(xmlText, 'application/xml');
+                const hasParserError = Boolean(doc.querySelector('parsererror'));
+                if (!hasParserError && doc.documentElement) {
+                    const allEls = doc.getElementsByTagName('*');
+                    let currentPara = [];
+                    let inParagraph = false;
+                    const flush = () => {
+                        const joined = currentPara.join('').replace(/\s+/g, ' ').trim();
+                        if (joined) paragraphs.push(joined);
+                        currentPara = [];
+                    };
+
+                    for (let i = 0; i < allEls.length; i++) {
+                        const el = allEls[i];
+                        const local = (el.localName || el.tagName || '').split(':').pop();
+                        if (local === 'p') {
+                            if (inParagraph) flush();
+                            inParagraph = true;
+                        } else if (local === 't') {
+                            currentPara.push(el.textContent || '');
+                        } else if (local === 'tab') {
+                            currentPara.push(' ');
+                        } else if (local === 'br' || local === 'cr') {
+                            currentPara.push('\n');
+                        }
+                    }
+                    flush();
+                    if (paragraphs.length > 0) {
+                        return paragraphs;
+                    }
+                }
+            } catch (err) {
+                console.warn('[OryxLocalVault] DOMParser DOCX parse fallback:', err);
+            }
+        }
+
+        // Safe fallback regex extraction over <w:p> and <w:t>
+        const decodeEntities = (s) => s
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&apos;/g, "'")
+            .replace(/&amp;/g, '&');
+
+        const pMatches = xmlText.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [xmlText];
+        for (const pBlock of pMatches) {
+            const runs = [];
+            const tRegex = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g;
+            let m;
+            while ((m = tRegex.exec(pBlock)) !== null) {
+                runs.push(decodeEntities(m[1]));
+            }
+            const joined = runs.join('').replace(/\s+/g, ' ').trim();
+            if (joined) paragraphs.push(joined);
+        }
+        return paragraphs;
+    }
+
+    /**
+     * Extracts page-by-page text from a PDF using optional `_pdfExtractor` test hook
+     * or lazy-loaded self-hosted `pdf.js` (`./vendor/pdfjs/pdf.min.mjs`).
+     *
+     * # Arguments
+     * * `arrayBuffer` - Raw `.pdf` bytes
+     */
+    async extractPdfPages(arrayBuffer, fileName = 'document.pdf') {
+        if (typeof this._pdfExtractor === 'function') {
+            const custom = await this._pdfExtractor(arrayBuffer, fileName);
+            if (!Array.isArray(custom)) return [];
+            return custom.map((entry, idx) => (
+                typeof entry === 'string'
+                    ? { page_number: idx + 1, text: entry }
+                    : { page_number: Number(entry.page_number || idx + 1), text: String(entry.text || '') }
+            ));
+        }
+
+        const pdfjs = await import('./vendor/pdfjs/pdf.min.mjs');
+        if (pdfjs.GlobalWorkerOptions) {
+            pdfjs.GlobalWorkerOptions.workerSrc = './vendor/pdfjs/pdf.worker.min.mjs';
+        }
+        const loadingTask = pdfjs.getDocument({
+            data: new Uint8Array(arrayBuffer),
+            isEvalSupported: false,
+            useSystemFonts: true,
+        });
+        let doc = null;
+        const pages = [];
+        try {
+            doc = await loadingTask.promise;
+            let totalChars = 0;
+            for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+                const page = await doc.getPage(pageNum);
+                const textContent = await page.getTextContent();
+                const text = (textContent.items || [])
+                    .map(item => (item && typeof item.str === 'string' ? item.str : ''))
+                    .join(' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                totalChars += text.length;
+                if (totalChars > this.MAX_PDF_EXTRACTED_CHARS) {
+                    throw new Error(`PDF extracted text exceeds ${this.MAX_PDF_EXTRACTED_CHARS} character safety limit.`);
+                }
+                pages.push({ page_number: pageNum, text });
+            }
+        } finally {
+            if (doc && typeof doc.destroy === 'function') {
+                await doc.destroy().catch(() => {});
+            }
+            if (loadingTask && typeof loadingTask.destroy === 'function') {
+                await loadingTask.destroy().catch(() => {});
+            }
+        }
+        return pages;
+    }
+
+    /**
+     * Truncates a string safely to at most `maxBytes` UTF-8 bytes without splitting code points.
+     */
+    _truncateUtf8Bytes(text, maxBytes) {
+        const str = String(text || '');
+        const enc = new TextEncoder();
+        const encoded = enc.encode(str);
+        if (encoded.byteLength <= maxBytes) {
+            return str;
+        }
+        let sliceEnd = maxBytes;
+        // Walk back past UTF-8 continuation bytes (10xxxxxx)
+        while (sliceEnd > 0 && (encoded[sliceEnd] & 0xc0) === 0x80) {
+            sliceEnd--;
+        }
+        return new TextDecoder('utf-8').decode(encoded.subarray(0, sliceEnd)).trim();
+    }
+
+    /**
+     * Splits extracted pages into overlapping word chunks capped at `MAX_CHUNK_BYTES`.
+     */
+    _chunkPages(sourceFile, fileExtension, pages) {
+        const chunks = [];
+        let globalChunkIdx = 0;
+        const stride = Math.max(1, this.CHUNK_WORDS - this.CHUNK_OVERLAP);
+
+        for (const page of (pages || [])) {
+            const pageNum = Number(page.page_number || 1);
+            const rawText = String(page.text || '').replace(/\s+/g, ' ').trim();
+            if (!rawText) continue;
+
+            const words = rawText.split(' ').filter(Boolean);
+            if (words.length === 0) continue;
+
+            for (let start = 0; start < words.length; start += stride) {
+                const slice = words.slice(start, start + this.CHUNK_WORDS).join(' ');
+                const bounded = this._truncateUtf8Bytes(slice, this.MAX_CHUNK_BYTES);
+                if (bounded) {
+                    chunks.push({
+                        source_file: sourceFile,
+                        file_extension: fileExtension,
+                        page_number: pageNum,
+                        chunk_index: globalChunkIdx++,
+                        content: bounded,
+                    });
+                }
+                if (start + this.CHUNK_WORDS >= words.length) {
+                    break;
+                }
+            }
+        }
+        return chunks;
+    }
+
+    /**
+     * Tokenizes text into normalized lowercase search terms.
+     */
+    _tokenize(text) {
+        return String(text || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9_]+/g, ' ')
+            .split(/\s+/)
+            .filter(t => t.length >= 2);
+    }
+
+    /**
+     * Runs BM25 (k1=1.5, b=0.75) + phrase & filename boost across indexed chunks.
+     *
+     * # Arguments
+     * * `params.query` - Search query string
+     * * `params.top_k` - Maximum chunks to return (clamped to `1..=10`)
+     * * `params.file_extensions` - Optional array of allowed extensions
+     *
+     * # Returns
+     * `{ status: 'ok', query, chunks, indexed_files, latency_ms, source_tier, folder_name }`
+     */
+    async retrieve({ query, top_k = 5, file_extensions } = {}) {
+        const t0 = typeof performance !== 'undefined' && typeof performance.now === 'function'
+            ? performance.now()
+            : Date.now();
+
+        const queryStr = String(query || '').trim();
+        if (!queryStr) {
+            throw new Error('Query cannot be empty.');
+        }
+
+        const clampedK = Math.max(1, Math.min(10, Math.floor(Number(top_k) || 5)));
+        const allowedExts = Array.isArray(file_extensions) && file_extensions.length > 0
+            ? new Set(file_extensions.map(e => String(e || '').toLowerCase()))
+            : new Set(this.SUPPORTED_EXTENSIONS);
+
+        const allChunks = [];
+        for (const rec of this.files.values()) {
+            if (!allowedExts.has(String(rec.file_extension || '').toLowerCase())) continue;
+            for (const c of (rec.chunks || [])) {
+                const tokens = this._tokenize(c.content);
+                if (tokens.length === 0) continue;
+                allChunks.push({ chunk: c, tokens });
+            }
+        }
+
+        const queryTokens = this._tokenize(queryStr);
+        const uniqueQueryTokens = Array.from(new Set(queryTokens));
+        const queryLower = queryStr.toLowerCase();
+
+        if (allChunks.length === 0 || uniqueQueryTokens.length === 0) {
+            const elapsed = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+            return {
+                status: 'ok',
+                query: queryStr,
+                chunks: [],
+                indexed_files: this.files.size,
+                latency_ms: elapsed,
+                source_tier: this.tier || 'disconnected',
+                folder_name: this.folderName || '',
+            };
+        }
+
+        const N = allChunks.length;
+        const avgDl = allChunks.reduce((sum, item) => sum + item.tokens.length, 0) / N;
+        const docFreq = new Map();
+
+        for (const qt of uniqueQueryTokens) {
+            let df = 0;
+            for (const item of allChunks) {
+                if (item.tokens.includes(qt)) df++;
+            }
+            docFreq.set(qt, df);
+        }
+
+        const k1 = 1.5;
+        const b = 0.75;
+        const scored = [];
+
+        for (const item of allChunks) {
+            const tfMap = new Map();
+            for (const tok of item.tokens) {
+                tfMap.set(tok, (tfMap.get(tok) || 0) + 1);
+            }
+            const dl = item.tokens.length;
+            let bm25 = 0;
+
+            for (const qt of uniqueQueryTokens) {
+                const tf = tfMap.get(qt) || 0;
+                if (tf === 0) continue;
+                const df = docFreq.get(qt) || 0;
+                const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
+                const num = tf * (k1 + 1);
+                const den = tf + k1 * (1 - b + b * (dl / Math.max(1, avgDl)));
+                bm25 += idf * (num / den);
+            }
+
+            if (bm25 <= 0) continue;
+
+            const contentLower = item.chunk.content.toLowerCase();
+            let phraseBonus = 0;
+            if (queryLower.length >= 4 && contentLower.includes(queryLower)) {
+                phraseBonus += 0.75;
+            } else if (queryTokens.length >= 2) {
+                for (let i = 0; i < queryTokens.length - 1; i++) {
+                    const bigram = `${queryTokens[i]} ${queryTokens[i + 1]}`;
+                    if (contentLower.includes(bigram)) {
+                        phraseBonus += 0.25;
+                    }
+                }
+            }
+
+            const fileLower = String(item.chunk.source_file || '').toLowerCase();
+            let filenameBonus = 0;
+            for (const qt of uniqueQueryTokens) {
+                if (fileLower.includes(qt)) {
+                    filenameBonus += 0.2;
+                }
+            }
+
+            const totalScore = Number((bm25 + phraseBonus + filenameBonus).toFixed(4));
+            if (totalScore > 0) {
+                scored.push({
+                    source_file: item.chunk.source_file,
+                    file_extension: item.chunk.file_extension,
+                    page_number: Number(item.chunk.page_number || 1),
+                    chunk_index: Number(item.chunk.chunk_index || 0),
+                    score: totalScore,
+                    content: this._truncateUtf8Bytes(item.chunk.content, this.MAX_CHUNK_BYTES),
+                });
+            }
+        }
+
+        scored.sort((a, bScore) => bScore.score - a.score);
+        const topChunks = scored.slice(0, clampedK);
+
+        const elapsed = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+        return {
+            status: 'ok',
+            query: queryStr,
+            chunks: topChunks,
+            indexed_files: this.files.size,
+            latency_ms: elapsed,
+            source_tier: this.tier || 'disconnected',
+            folder_name: this.folderName || '',
+        };
+    }
+}
+
+const OryxLocalVault = new OryxLocalVaultEngine();
+
+if (typeof window !== 'undefined') {
+    window.OryxLocalVault = OryxLocalVault;
+}
+if (typeof globalThis !== 'undefined') {
+    globalThis.OryxLocalVault = OryxLocalVault;
+}

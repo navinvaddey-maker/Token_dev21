@@ -1,4 +1,5 @@
 //! static/rag_workspace.js — Self-service User RAG Knowledge Base & Grounding Verifier
+// ARCH: ARCHITECTURE.md §2.1 — Ask RAG Cloud vs Own Data workspace controller.
 
 const RagWorkspace = {
     docs: [],
@@ -6,8 +7,12 @@ const RagWorkspace = {
     pollTimer: null,
     dataSource: 'cloud', // 'cloud' | 'own' (mutually exclusive)
     localConnected: false,
+    localHealth: null,
 
-    init() {
+    async init() {
+        // Set initial mode synchronously before any async vault checks so user clicks aren't overwritten.
+        this.setDataSource('cloud');
+
         const fileInput = document.getElementById('user-rag-file-input');
         const uploadBtn = document.getElementById('user-rag-upload-btn');
         if (uploadBtn && fileInput) {
@@ -27,7 +32,87 @@ const RagWorkspace = {
                 fileInput.value = '';
             });
         }
+
+        const localFileInput = document.getElementById('local-rag-file-input');
+        if (localFileInput) {
+            localFileInput.addEventListener('change', async (e) => {
+                const files = e.target.files;
+                if (!files || files.length === 0) return;
+                try {
+                    await this.handleLocalFileImport(files);
+                } finally {
+                    localFileInput.value = '';
+                }
+            });
+        }
+
+        const localDirInput = document.getElementById('local-rag-dir-input');
+        if (localDirInput) {
+            localDirInput.addEventListener('change', async (e) => {
+                const files = e.target.files;
+                if (!files || files.length === 0) return;
+                try {
+                    await this.handleLocalFileImport(files);
+                } finally {
+                    localDirInput.value = '';
+                }
+            });
+        }
+
+        if (typeof State !== 'undefined' && State.token) {
+            await this.syncAuthState(State.userId || State.username || 'authed');
+        } else {
+            if (typeof OryxLocalVault !== 'undefined' && typeof OryxLocalVault.init === 'function') {
+                try {
+                    await OryxLocalVault.init(null);
+                } catch (err) {
+                    console.warn('[RagWorkspace] Guest vault reset failed:', err);
+                }
+            }
+            this.renderOwnDataState();
+        }
+    },
+
+    /**
+     * Hydrates or resets `OryxLocalVault` for the authenticated user ID (`State.userId`),
+     * purging any stale cross-user IndexedDB handles/chunks.
+     */
+    async syncAuthState(userId) {
+        const uid = userId
+            ? String(userId).trim()
+            : (typeof State !== 'undefined' && State.token ? String(State.userId || State.username || 'authed') : null);
+        if (typeof OryxLocalVault !== 'undefined' && typeof OryxLocalVault.init === 'function') {
+            try {
+                await OryxLocalVault.init(uid);
+            } catch (err) {
+                console.warn('[RagWorkspace] OryxLocalVault syncAuthState failed:', err);
+            }
+        }
+        this.renderOwnDataState();
+    },
+
+    /**
+     * Purges session-scoped RAG state and IndexedDB vault handles/chunks on logout or 401 expiry
+     * without deleting files from the user's OS folder.
+     */
+    async handleLogout() {
+        this.docs = [];
+        this.selectedDocIds.clear();
+        this.localConnected = false;
+        this.localHealth = null;
+        if (this.pollTimer) {
+            clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+        }
+        if (typeof OryxLocalVault !== 'undefined' && typeof OryxLocalVault.clearSessionOnLogout === 'function') {
+            try {
+                await OryxLocalVault.clearSessionOnLogout();
+            } catch (err) {
+                console.warn('[RagWorkspace] OryxLocalVault logout cleanup failed:', err);
+            }
+        }
         this.setDataSource('cloud');
+        this.renderOwnDataState();
     },
 
     setDataSource(source) {
@@ -58,6 +143,7 @@ const RagWorkspace = {
         }
 
         if (normalized === 'own') {
+            this.renderOwnDataState();
             this.checkLocalHealth();
         }
     },
@@ -66,47 +152,377 @@ const RagWorkspace = {
         return this.dataSource === 'own' ? 'own' : 'cloud';
     },
 
-    async checkLocalHealth() {
+    _requireAuthForLocalFolder() {
+        const isAuthed = typeof State !== 'undefined' && Boolean(State.token);
+        if (!isAuthed) {
+            showToast('Sign in to create or connect a private on-device folder.', 'error');
+            if (typeof openAuthModal === 'function') openAuthModal();
+            return false;
+        }
+        return true;
+    },
+
+    _formatBytes(bytes) {
+        const num = Number(bytes || 0);
+        if (num < 1024) return `${num} B`;
+        if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+        return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+    },
+
+    /**
+     * Renders the Ask sidebar Own Data panel, file list, privacy modal vault box,
+     * and left rail privacy status from auth state, OryxLocalVault, and companion health.
+     */
+    renderOwnDataState() {
+        const isAuthed = typeof State !== 'undefined' && Boolean(State.token);
+        const vault = typeof OryxLocalVault !== 'undefined' ? OryxLocalVault : null;
+        const vaultStatus = vault ? vault.getStatus() : null;
+        const caps = vaultStatus?.capabilities || { osLabel: 'Browser', isMobile: false, supportsOsFolder: false, supportsOpfs: false };
+
         const pill = document.getElementById('local-rag-status-pill');
         const watchEl = document.getElementById('local-rag-watch-dir');
         const countsEl = document.getElementById('local-rag-counts');
+        const gateEl = document.getElementById('local-rag-signin-gate');
+        const setupEl = document.getElementById('local-rag-setup-controls');
+        const reconnectEl = document.getElementById('local-rag-reconnect-controls');
+        const connectedEl = document.getElementById('local-rag-connected-controls');
+        const platformNote = document.getElementById('local-rag-platform-note');
+        const chooseExistingBtn = document.getElementById('local-rag-choose-existing-btn');
+        const importDirBtn = document.getElementById('local-rag-import-dir-btn');
+        const filesListEl = document.getElementById('local-rag-files-list');
 
-        if (pill) {
-            pill.className = 'rag-status-pill status-processing';
-            pill.textContent = 'checking';
+        if (chooseExistingBtn) {
+            chooseExistingBtn.style.display = caps.supportsOsFolder ? '' : 'none';
+        }
+        if (importDirBtn) {
+            importDirBtn.style.display = (!caps.isMobile && !caps.supportsOsFolder) ? '' : 'none';
         }
 
-        try {
-            const health = await API.localRagHealth();
-            this.localConnected = true;
+        if (!isAuthed) {
+            if (gateEl) gateEl.style.display = 'flex';
+            if (setupEl) setupEl.style.display = 'none';
+            if (reconnectEl) reconnectEl.style.display = 'none';
+            if (connectedEl) connectedEl.style.display = 'none';
+            if (pill) {
+                pill.className = 'rag-status-pill status-processing';
+                pill.textContent = 'sign in';
+            }
+            if (watchEl) watchEl.textContent = 'Folder: Sign in required';
+            if (countsEl) countsEl.textContent = 'On-device local folders require an active account session.';
+        } else if (vaultStatus && vaultStatus.status === 'connected') {
+            if (gateEl) gateEl.style.display = 'none';
+            if (setupEl) setupEl.style.display = 'none';
+            if (reconnectEl) reconnectEl.style.display = 'none';
+            if (connectedEl) connectedEl.style.display = 'flex';
+
+            const tierLabel = vaultStatus.tier === 'os_folder'
+                ? 'Desktop OS Folder'
+                : (vaultStatus.tier === 'opfs_folder' ? 'On-Device Private Folder' : 'Session Folder');
+
             if (pill) {
                 pill.className = 'rag-status-pill status-ready';
                 pill.textContent = 'connected';
             }
             if (watchEl) {
-                watchEl.textContent = `Folder: ${health.watched_dir || '(default)'}`;
+                watchEl.textContent = `Folder: ${vaultStatus.folderName || 'Oryx-Docs'} (${tierLabel})`;
             }
             if (countsEl) {
-                const mode = health.neural_embeddings ? 'ONNX MiniLM' : 'Hash Fallback';
-                countsEl.textContent = `${health.indexed_files ?? 0} files · ${health.indexed_chunks ?? 0} chunks · ${mode}`;
+                countsEl.textContent = `${vaultStatus.fileCount} files · ${vaultStatus.chunkCount} chunks · 100% On-Device`;
             }
+
+            if (filesListEl && vault) {
+                filesListEl.innerHTML = '';
+                const files = vault.listFiles();
+                if (files.length === 0) {
+                    const empty = document.createElement('div');
+                    empty.className = 'rag-empty-note';
+                    empty.textContent = vaultStatus.writable
+                        ? 'Folder is empty. Click + Add Files to import .pdf, .docx, .txt, or .md.'
+                        : 'No supported files indexed in this folder. Add files on disk and click ↻ Resync.';
+                    filesListEl.appendChild(empty);
+                } else {
+                    for (const file of files) {
+                        const row = document.createElement('div');
+                        row.className = 'local-file-row';
+
+                        const extBadge = document.createElement('span');
+                        extBadge.className = 'local-file-ext';
+                        extBadge.textContent = String(file.file_extension || '').replace('.', '') || 'doc';
+
+                        const info = document.createElement('div');
+                        info.className = 'local-file-info';
+
+                        const nameEl = document.createElement('div');
+                        nameEl.className = 'local-file-name';
+                        nameEl.textContent = file.source_file;
+                        nameEl.title = file.source_file;
+
+                        const metaEl = document.createElement('div');
+                        metaEl.className = 'local-file-meta';
+                        metaEl.textContent = `${file.chunk_count} chunks · ${this._formatBytes(file.size_bytes)}`;
+
+                        info.appendChild(nameEl);
+                        info.appendChild(metaEl);
+
+                        row.appendChild(extBadge);
+                        row.appendChild(info);
+
+                        if (vaultStatus.writable) {
+                            const removeBtn = document.createElement('button');
+                            removeBtn.type = 'button';
+                            removeBtn.className = 'rag-del-btn';
+                            removeBtn.title = `Remove ${file.source_file}`;
+                            removeBtn.setAttribute('aria-label', `Remove ${file.source_file}`);
+                            removeBtn.textContent = '✕';
+                            removeBtn.addEventListener('click', (e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                this.removeLocalFile(file.source_file);
+                            });
+                            row.appendChild(removeBtn);
+                        }
+                        filesListEl.appendChild(row);
+                    }
+                }
+            }
+        } else if (vaultStatus && vaultStatus.status === 'needs_permission') {
+            if (gateEl) gateEl.style.display = 'none';
+            if (setupEl) setupEl.style.display = 'none';
+            if (reconnectEl) reconnectEl.style.display = 'flex';
+            if (connectedEl) connectedEl.style.display = 'none';
+
+            if (pill) {
+                pill.className = 'rag-status-pill status-processing';
+                pill.textContent = 'reconnect';
+            }
+            if (watchEl) {
+                watchEl.textContent = `Folder: ${vaultStatus.folderName || 'Oryx-Docs'} (permission needed)`;
+            }
+            if (countsEl) {
+                countsEl.textContent = 'Browser restarted — click Reconnect Folder to restore local access.';
+            }
+        } else {
+            if (gateEl) gateEl.style.display = 'none';
+            if (setupEl) setupEl.style.display = 'flex';
+            if (reconnectEl) reconnectEl.style.display = 'none';
+            if (connectedEl) connectedEl.style.display = 'none';
+
+            if (platformNote) {
+                if (caps.supportsOsFolder) {
+                    platformNote.textContent = `${caps.osLabel}: Create a real Oryx-Docs folder or connect an existing folder.`;
+                } else if (caps.supportsOpfs) {
+                    platformNote.textContent = `${caps.osLabel}: Creates a private on-device Oryx-Docs folder (OPFS) for Files / iCloud / Drive.`;
+                } else {
+                    platformNote.textContent = 'Creates an in-browser session folder. Raw files never leave your device.';
+                }
+            }
+
+            if (this.localConnected && this.localHealth) {
+                if (pill) {
+                    pill.className = 'rag-status-pill status-ready';
+                    pill.textContent = 'connected';
+                }
+                if (watchEl) {
+                    watchEl.textContent = `Companion Folder: ${this.localHealth.watched_dir || '(default)'}`;
+                }
+                if (countsEl) {
+                    const mode = this.localHealth.neural_embeddings ? 'ONNX MiniLM' : 'Hash Fallback';
+                    countsEl.textContent = `${this.localHealth.indexed_files ?? 0} files · ${this.localHealth.indexed_chunks ?? 0} chunks · ${mode}`;
+                }
+            } else {
+                if (pill) {
+                    pill.className = 'rag-status-pill status-processing';
+                    pill.textContent = 'not connected';
+                }
+                if (watchEl) watchEl.textContent = 'Folder: Not connected';
+                if (countsEl) countsEl.textContent = 'Create Oryx-Docs or choose an existing folder.';
+            }
+        }
+
+        if (typeof updateRailPrivacyStatus === 'function') {
+            updateRailPrivacyStatus(this.localHealth || null);
+        }
+        if (typeof syncPrivacyModalVaultState === 'function') {
+            syncPrivacyModalVaultState();
+        }
+    },
+
+    async createLocalFolder(inputId = 'rag-own-folder-name') {
+        if (!this._requireAuthForLocalFolder()) return null;
+        if (typeof OryxLocalVault === 'undefined') {
+            showToast('Local vault engine unavailable.', 'error');
+            return null;
+        }
+        if (!OryxLocalVault.activeUserId && typeof State !== 'undefined' && State.token) {
+            OryxLocalVault.activeUserId = String(State.userId || State.username || 'authed');
+        }
+
+        const inputEl = document.getElementById(inputId);
+        const cleanName = OryxLocalVault.sanitizeFolderName(inputEl ? inputEl.value : 'Oryx-Docs');
+        ['rag-own-folder-name', 'privacy-folder-name-input'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.value = cleanName;
+        });
+
+        try {
+            const caps = OryxLocalVault.detectPlatformCapabilities();
+            const summary = caps.supportsOsFolder
+                ? await OryxLocalVault.createAndConnectOsFolder(cleanName)
+                : await OryxLocalVault.createAndConnectDeviceFolder(cleanName);
+            this.renderOwnDataState();
+            showToast(`Connected local folder "${summary.folderName}" (${summary.totalFiles} files indexed).`, 'success');
+            return summary;
+        } catch (err) {
+            if (err?.name === 'AbortError') {
+                showToast('Folder creation cancelled.', 'error');
+                return null;
+            }
+            showToast(err.message || 'Could not create local folder.', 'error');
+            return null;
+        }
+    },
+
+    async connectExistingLocalFolder() {
+        if (!this._requireAuthForLocalFolder()) return null;
+        if (typeof OryxLocalVault === 'undefined') {
+            showToast('Local vault engine unavailable.', 'error');
+            return null;
+        }
+        if (!OryxLocalVault.activeUserId && typeof State !== 'undefined' && State.token) {
+            OryxLocalVault.activeUserId = String(State.userId || State.username || 'authed');
+        }
+        try {
+            const summary = await OryxLocalVault.connectExistingOsFolder();
+            this.renderOwnDataState();
+            showToast(`Connected folder "${summary.folderName}" (${summary.totalFiles} files indexed).`, 'success');
+            return summary;
+        } catch (err) {
+            if (err?.name === 'AbortError') {
+                showToast('Folder selection cancelled.', 'error');
+                return null;
+            }
+            showToast(err.message || 'Could not connect existing folder.', 'error');
+            return null;
+        }
+    },
+
+    async reconnectLocalFolder() {
+        if (!this._requireAuthForLocalFolder()) return null;
+        if (typeof OryxLocalVault === 'undefined') return null;
+        try {
+            const summary = await OryxLocalVault.reconnectSavedFolder();
+            this.renderOwnDataState();
+            showToast(`Reconnected "${summary.folderName}" (${summary.totalFiles} files).`, 'success');
+            return summary;
+        } catch (err) {
+            if (err?.name === 'AbortError') {
+                showToast('Folder reconnect cancelled.', 'error');
+                return null;
+            }
+            showToast(err.message || 'Could not reconnect local folder.', 'error');
+            return null;
+        }
+    },
+
+    triggerLocalFileImport() {
+        if (!this._requireAuthForLocalFolder()) return;
+        const input = document.getElementById('local-rag-file-input');
+        if (input) input.click();
+    },
+
+    triggerLocalDirImport() {
+        if (!this._requireAuthForLocalFolder()) return;
+        const input = document.getElementById('local-rag-dir-input');
+        if (input) input.click();
+    },
+
+    async handleLocalFileImport(fileList) {
+        if (!this._requireAuthForLocalFolder()) return null;
+        if (typeof OryxLocalVault === 'undefined') return null;
+        try {
+            const res = await OryxLocalVault.importFilesToFolder(fileList);
+            this.renderOwnDataState();
+            if (res.added > 0 && res.failed > 0) {
+                showToast(
+                    `Indexed ${res.added} file(s), ${res.failed} failed: ${res.errors?.[0] || 'extraction error'}`,
+                    'error',
+                );
+            } else if (res.added > 0) {
+                showToast(`Indexed ${res.added} local file(s)${res.skipped > 0 ? ` (${res.skipped} skipped)` : ''}.`, 'success');
+            } else if (res.errors && res.errors.length > 0) {
+                showToast(res.errors[0], 'error');
+            }
+            return res;
+        } catch (err) {
+            showToast(err.message || 'Local file import failed.', 'error');
+            return null;
+        }
+    },
+
+    async syncLocalFolder() {
+        if (!this._requireAuthForLocalFolder()) return null;
+        if (typeof OryxLocalVault === 'undefined') return null;
+        try {
+            const summary = await OryxLocalVault.syncFolder();
+            this.renderOwnDataState();
+            showToast(`Synced "${summary.folderName}": ${summary.totalFiles} files (${summary.indexed} updated).`, 'success');
+            return summary;
+        } catch (err) {
+            showToast(err.message || 'Folder resync failed.', 'error');
+            return null;
+        }
+    },
+
+    async removeLocalFile(sourceFile) {
+        if (!this._requireAuthForLocalFolder()) return null;
+        if (typeof OryxLocalVault === 'undefined') return null;
+        try {
+            await OryxLocalVault.removeFileFromFolder(sourceFile);
+            this.renderOwnDataState();
+            showToast(`Removed "${sourceFile}" from local index.`, 'success');
+            return true;
+        } catch (err) {
+            showToast(err.message || 'Failed to remove file.', 'error');
+            return false;
+        }
+    },
+
+    async disconnectLocalFolder() {
+        if (typeof OryxLocalVault === 'undefined') return;
+        try {
+            await OryxLocalVault.disconnectFolder({ clearLocalData: false, preserveOsFiles: true });
+            this.renderOwnDataState();
+            showToast('Disconnected local folder.', 'success');
+        } catch (err) {
+            showToast(err.message || 'Disconnect failed.', 'error');
+        }
+    },
+
+    async reindexLocalCompanion() {
+        try {
+            await API.localRagReindex();
+            await this.checkLocalHealth();
+            showToast('Desktop ONNX companion reindexed.', 'success');
+        } catch (err) {
+            showToast(err.message || 'Desktop companion reindex failed.', 'error');
+        }
+    },
+
+    async checkLocalHealth() {
+        try {
+            const health = await API.localRagHealth();
+            this.localConnected = true;
+            this.localHealth = health;
             const cmdWrap = document.getElementById('local-rag-cmd-wrap');
             if (cmdWrap) cmdWrap.classList.add('hidden');
+            this.renderOwnDataState();
             return health;
         } catch (err) {
             this.localConnected = false;
-            if (pill) {
-                pill.className = 'rag-status-pill status-failed';
-                pill.textContent = 'offline';
-            }
-            if (watchEl) {
-                watchEl.textContent = 'Endpoint: http://127.0.0.1:49152';
-            }
-            if (countsEl) {
-                countsEl.textContent = 'Local companion is offline. Run this command to start it:';
-            }
+            this.localHealth = null;
             const cmdWrap = document.getElementById('local-rag-cmd-wrap');
             if (cmdWrap) cmdWrap.classList.remove('hidden');
+            this.renderOwnDataState();
             return null;
         }
     },

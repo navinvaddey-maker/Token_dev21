@@ -754,6 +754,25 @@ const API = {
         return payload;
     },
 
+    async localRagReindex(timeoutMs = 10000) {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+        try {
+            const r = await fetch('http://127.0.0.1:49152/reindex', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: ctrl ? ctrl.signal : undefined,
+            });
+            if (!r.ok) {
+                const err = await r.json().catch(() => ({}));
+                throw new Error(err.error || `Local reindex failed (HTTP ${r.status})`);
+            }
+            return await r.json();
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    },
+
     async verifyGrounding(req) {
         return this.call('/api/npae/verify', {
             method: 'POST',

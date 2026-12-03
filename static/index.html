@@ -15,8 +15,8 @@
     <link
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap"
         rel="stylesheet" />
-    <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx3" />
-    <link rel="stylesheet" href="styles/studio.css?v=20261203-oryx3" />
+    <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx4" />
+    <link rel="stylesheet" href="styles/studio.css?v=20261203-oryx4" />
     <style>
         /* Critical-path desktop container & responsive breakpoints */
         .glass-card {
@@ -233,7 +233,7 @@
                                 <button type="button" class="preset-chip oryx-icon-start" id="btn-open-playbooks"
                                     data-action="openPlaybookModal" data-icon="book">Playbooks</button>
                                 <button type="button" class="preset-chip oryx-icon-start" id="btn-private-local-badge"
-                                    data-action="showPrivacyLocalInfo" data-icon="lock" title="100% Local Private PDF/DOCX RAG on 127.0.0.1:49152">Local Docs</button>
+                                    data-action="showPrivacyLocalInfo" data-icon="lock" title="100% On-Device Private Local Folder RAG">Local Docs</button>
                             </div>
                         </div>
 
@@ -244,10 +244,10 @@
                                         <span class="rail-section-title">Privacy Posture</span>
                                         <span class="rail-status-dot" id="rail-privacy-dot" aria-hidden="true"></span>
                                     </div>
-                                    <div class="rail-privacy-label" id="rail-privacy-label">Zero-Upload Local Ready</div>
-                                    <div class="rail-privacy-meta" id="rail-privacy-meta">Local RAG on 127.0.0.1:49152</div>
+                                    <div class="rail-privacy-label" id="rail-privacy-label">Private Local Folder</div>
+                                    <div class="rail-privacy-meta" id="rail-privacy-meta">Connect or create folder</div>
                                     <button type="button" class="rail-action-btn oryx-icon-start" id="rail-open-privacy-btn"
-                                        data-action="showPrivacyLocalInfo" data-icon="lock">Inspect Local Docs</button>
+                                        data-action="showPrivacyLocalInfo" data-icon="lock">Manage Local Folder</button>
                                 </div>
 
                                 <div class="rail-card rail-chains-card" id="rail-chains-section">
@@ -648,33 +648,87 @@
                                 </div>
 
                                 <div id="rag-own-panel" class="rag-local-card" style="display:none;">
-                                    <div
-                                        style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
-                                        <strong style="font-size:0.78rem;color:var(--head-text);">Local
-                                            Companion</strong>
+                                    <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
+                                        <strong style="font-size:0.78rem;color:var(--head-text);">On-Device Folder</strong>
                                         <span id="local-rag-status-pill"
-                                            class="rag-status-pill status-processing">checking</span>
+                                            class="rag-status-pill status-processing">disconnected</span>
                                     </div>
                                     <div id="local-rag-watch-dir"
                                         style="font-size:0.72rem;color:var(--text-muted);word-break:break-all;">
-                                        Endpoint: 127.0.0.1:49152</div>
+                                        Folder: Not connected</div>
                                     <div id="local-rag-counts" style="font-size:0.72rem;color:var(--text-muted);">
-                                        Waiting for local companion...</div>
-                                    <div id="local-rag-cmd-wrap" class="hidden"
-                                        style="display:flex;flex-direction:column;gap:0.4rem;">
-                                        <code class="rag-cmd-snippet"
-                                            id="local-rag-start-cmd">cargo run --bin rag -- --watch ./docs</code>
-                                        <button type="button" class="copy-btn oryx-icon-start" id="local-rag-copy-cmd-btn"
-                                            data-action="copyStartCommand" data-icon="clipboard"
-                                            style="width:100%;font-size:0.72rem;padding:0.3rem 0.5rem;min-block-size:1.9rem;">Copy Start Command</button>
+                                        Raw .pdf, .docx, .txt &amp; .md stay strictly on your device.</div>
+
+                                    <div id="local-rag-signin-gate" class="local-folder-gate" style="display:none;">
+                                        <div class="rag-empty-note">Sign in to create or connect a private on-device folder.</div>
+                                        <button type="button" class="tc-compress-btn" data-action="openAuthModal"
+                                            style="width:100%;font-size:0.76rem;padding:0.45rem 0.65rem;margin:0;">Sign In to Connect Folder</button>
                                     </div>
-                                    <div style="font-size:0.72rem;color:var(--text-muted);line-height:1.45;">Raw
-                                        <code>.pdf</code> &amp; <code>.docx</code> stay strictly on your machine. Only
-                                        top-k text chunks are used for prompt assembly.</div>
-                                    <button type="button" id="local-rag-refresh-btn" class="btn-ghost"
-                                        data-action="checkLocalHealth"
-                                        style="width:100%;font-size:0.74rem;padding:0.35rem 0.5rem;">↻ Check Local
-                                        Status</button>
+
+                                    <div id="local-rag-setup-controls" class="local-folder-setup" style="display:none;">
+                                        <div id="local-rag-platform-note" class="local-platform-note">
+                                            Create a private folder on your device. Raw files are never uploaded.
+                                        </div>
+                                        <label for="rag-own-folder-name" class="section-label" style="margin:0;font-size:0.7rem;">Folder Name</label>
+                                        <input type="text" id="rag-own-folder-name" class="tc-input local-folder-input"
+                                            value="Oryx-Docs" maxlength="64" autocomplete="off"
+                                            placeholder="Oryx-Docs">
+                                        <div class="local-folder-actions">
+                                            <button type="button" id="local-rag-create-btn" class="tc-compress-btn"
+                                                data-action="createLocalFolder"
+                                                style="font-size:0.75rem;padding:0.42rem 0.6rem;margin:0;">Allow &amp; Create Oryx-Docs</button>
+                                            <button type="button" id="local-rag-choose-existing-btn" class="btn-ghost"
+                                                data-action="connectExistingLocalFolder"
+                                                style="font-size:0.74rem;padding:0.38rem 0.55rem;">Choose Existing Folder</button>
+                                        </div>
+                                    </div>
+
+                                    <div id="local-rag-reconnect-controls" class="local-folder-actions" style="display:none;">
+                                        <button type="button" id="local-rag-reconnect-btn" class="tc-compress-btn"
+                                            data-action="reconnectLocalFolder"
+                                            style="font-size:0.75rem;padding:0.42rem 0.6rem;margin:0;">Reconnect Folder</button>
+                                        <button type="button" class="btn-ghost"
+                                            data-action="disconnectLocalFolder"
+                                            style="font-size:0.74rem;padding:0.38rem 0.55rem;">Change Folder</button>
+                                    </div>
+
+                                    <div id="local-rag-connected-controls" class="local-folder-connected" style="display:none;">
+                                        <input type="file" id="local-rag-file-input" multiple accept=".pdf,.docx,.txt,.md" class="visually-hidden">
+                                        <input type="file" id="local-rag-dir-input" webkitdirectory multiple class="visually-hidden">
+                                        <div class="local-folder-actions local-folder-actions-wrap">
+                                            <button type="button" id="local-rag-add-files-btn" class="copy-btn"
+                                                data-action="triggerLocalFileImport">+ Add Files</button>
+                                            <button type="button" id="local-rag-import-dir-btn" class="btn-ghost"
+                                                data-action="triggerLocalDirImport" style="display:none;">Import Folder</button>
+                                            <button type="button" id="local-rag-sync-btn" class="btn-ghost"
+                                                data-action="syncLocalFolder">↻ Resync</button>
+                                            <button type="button" id="local-rag-disconnect-btn" class="btn-ghost"
+                                                data-action="disconnectLocalFolder">Disconnect</button>
+                                        </div>
+                                        <div id="local-rag-files-list" class="local-files-list"></div>
+                                    </div>
+
+                                    <details id="local-companion-advanced" class="local-advanced-details">
+                                        <summary>Advanced: Desktop ONNX Companion</summary>
+                                        <div class="local-advanced-body">
+                                            <div id="local-rag-cmd-wrap" class="hidden"
+                                                style="display:flex;flex-direction:column;gap:0.4rem;">
+                                                <code class="rag-cmd-snippet"
+                                                    id="local-rag-start-cmd">cargo run --bin rag -- --watch ./docs</code>
+                                                <button type="button" class="copy-btn oryx-icon-start" id="local-rag-copy-cmd-btn"
+                                                    data-action="copyStartCommand" data-icon="clipboard"
+                                                    style="width:100%;font-size:0.72rem;padding:0.3rem 0.5rem;min-block-size:1.9rem;">Copy Start Command</button>
+                                            </div>
+                                            <div class="local-folder-actions">
+                                                <button type="button" id="local-rag-refresh-btn" class="btn-ghost"
+                                                    data-action="checkLocalHealth"
+                                                    style="flex:1;font-size:0.72rem;padding:0.32rem 0.5rem;">↻ Check Status</button>
+                                                <button type="button" id="local-rag-reindex-btn" class="btn-ghost"
+                                                    data-action="reindexLocalCompanion"
+                                                    style="flex:1;font-size:0.72rem;padding:0.32rem 0.5rem;">↻ Reindex</button>
+                                            </div>
+                                        </div>
+                                    </details>
                                 </div>
 
                                 <button type="button" class="btn-ghost oryx-icon-start" data-action="openVerifyModal" data-icon="shield-check"
@@ -980,36 +1034,69 @@
     <dialog id="privacy-local-modal" class="studio-dialog" closedby="any" aria-labelledby="privacy-modal-title">
         <div class="dialog-inner">
             <div class="dialog-header">
-                <h2 id="privacy-modal-title" class="tc-headline" style="font-size: 1.15rem; margin: 0;">Local-First Privacy &amp; Own Data RAG</h2>
+                <h2 id="privacy-modal-title" class="tc-headline" style="font-size: 1.15rem; margin: 0;">Local-First Privacy &amp; On-Device Folder</h2>
                 <button type="button" class="btn-ghost" data-action="closePrivacyLocalModal" aria-label="Close Local Privacy Info">✕</button>
             </div>
-            <p class="privacy-modal-lead">Keep sensitive Legal, Finance, and Healthcare documents strictly on your machine. Raw <code>.pdf</code> and <code>.docx</code> files never leave your device.</p>
+            <p class="privacy-modal-lead">Keep sensitive Legal, Finance, and Healthcare documents 100% on your device across Windows, macOS, iOS, and Android. Raw <code>.pdf</code>, <code>.docx</code>, <code>.txt</code>, and <code>.md</code> files never leave your browser or device storage.</p>
             <div class="privacy-status-row">
-                <span class="privacy-status-label">Local Companion (<code>127.0.0.1:49152</code>)</span>
+                <span class="privacy-status-label" id="privacy-local-status-label">On-Device Vault Posture</span>
                 <span id="privacy-local-status-pill" class="rag-status-pill status-processing">checking</span>
             </div>
-            <div id="privacy-local-summary" class="privacy-summary-note">Checking local companion availability...</div>
+            <div id="privacy-local-summary" class="privacy-summary-note">Checking on-device folder availability...</div>
+
+            <div id="privacy-folder-setup-box" class="privacy-folder-setup-box">
+                <div class="privacy-folder-setup-head">
+                    <strong>Permissioned On-Device Folder</strong>
+                    <span id="privacy-folder-tier-note" class="privacy-tier-note">Default folder: Oryx-Docs</span>
+                </div>
+                <div id="privacy-folder-auth-controls" class="privacy-folder-controls">
+                    <div class="privacy-folder-input-row">
+                        <label for="privacy-folder-name-input" class="section-label" style="margin:0;font-size:0.72rem;">Folder Name</label>
+                        <input type="text" id="privacy-folder-name-input" class="tc-input local-folder-input"
+                            value="Oryx-Docs" maxlength="64" autocomplete="off" placeholder="Oryx-Docs">
+                    </div>
+                    <div class="local-folder-actions local-folder-actions-wrap">
+                        <button type="button" class="tc-compress-btn" id="privacy-create-folder-btn"
+                            data-action="createLocalFolderFromModal" style="margin:0;">Allow &amp; Create Folder</button>
+                        <button type="button" class="copy-btn" id="privacy-choose-existing-btn"
+                            data-action="connectExistingLocalFolderFromModal">Choose Existing Folder</button>
+                        <button type="button" class="copy-btn" id="privacy-reconnect-folder-btn"
+                            data-action="reconnectLocalFolderFromModal" style="display:none;">Reconnect Folder</button>
+                    </div>
+                </div>
+                <div id="privacy-folder-guest-note" class="rag-empty-note" style="display:none;">
+                    Sign in to create or connect a private on-device <code>Oryx-Docs</code> folder.
+                </div>
+            </div>
+
             <div class="privacy-modal-grid">
                 <div class="privacy-step-card">
-                    <strong>1. Index Locally</strong>
-                    <span>Run the local companion against your folder so embeddings stay on disk.</span>
+                    <strong>1. Permissioned Folder</strong>
+                    <span>Create or select <code>Oryx-Docs</code> on Desktop or private OPFS storage on iOS/Android.</span>
                 </div>
                 <div class="privacy-step-card">
                     <strong>2. Zero File Upload</strong>
-                    <span>Only top-k relevant text chunks are pulled locally when assembling prompts.</span>
+                    <span>PDF, DOCX, TXT, and MD are parsed locally; only top-k snippets assemble prompts.</span>
                 </div>
                 <div class="privacy-step-card">
                     <strong>3. Verify AI Replies</strong>
                     <span>Paste any ChatGPT, Claude, or Gemini reply into Verify Reply to catch drift.</span>
                 </div>
             </div>
-            <div class="privacy-cmd-box">
-                <code class="rag-cmd-snippet" id="privacy-local-start-cmd">cargo run --bin rag -- --watch ./docs</code>
-                <button type="button" class="copy-btn oryx-icon-start" data-action="copyStartCommand" data-icon="clipboard">Copy Command</button>
-            </div>
+
+            <details id="privacy-advanced-companion" class="local-advanced-details" style="margin-bottom:0.85rem;">
+                <summary>Advanced: Optional Desktop Neural Engine (ONNX CLI)</summary>
+                <div class="local-advanced-body">
+                    <div class="privacy-cmd-box" style="margin-bottom:0;">
+                        <code class="rag-cmd-snippet" id="privacy-local-start-cmd">cargo run --bin rag -- --watch ./docs</code>
+                        <button type="button" class="copy-btn oryx-icon-start" data-action="copyStartCommand" data-icon="clipboard">Copy Command</button>
+                        <button type="button" class="copy-btn" id="privacy-check-health-btn" data-action="checkPrivacyLocalModalHealth">↻ Re-check</button>
+                    </div>
+                </div>
+            </details>
+
             <div class="privacy-modal-actions">
                 <button type="button" class="tc-compress-btn" id="privacy-open-rag-btn" data-action="openLocalRagFromPrivacyModal">Open Own Data Workspace</button>
-                <button type="button" class="copy-btn" id="privacy-check-health-btn" data-action="checkPrivacyLocalModalHealth">↻ Re-check</button>
             </div>
         </div>
     </dialog>
@@ -1031,10 +1118,11 @@
         </div>
     </dialog>
 
-    <script src="oryx_dom_utils.js?v=20261203-oryx3"></script>
-    <script src="mock_api.js?v=20261203-oryx3"></script>
-    <script src="rag_workspace.js?v=20261203-oryx3"></script>
-    <script src="app.js?v=20261203-oryx3"></script>
+    <script src="oryx_dom_utils.js?v=20261203-oryx4"></script>
+    <script src="mock_api.js?v=20261203-oryx4"></script>
+    <script src="local_vault.js?v=20261203-oryx4"></script>
+    <script src="rag_workspace.js?v=20261203-oryx4"></script>
+    <script src="app.js?v=20261203-oryx4"></script>
 </body>
 
 </html>
