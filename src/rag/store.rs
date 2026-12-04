@@ -43,8 +43,8 @@ impl RagStore {
     ) -> Result<(), sqlx::Error> {
         if tenant_id == "default" {
             sqlx::query(
-                r#"INSERT INTO rag_documents (id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#,
+                r#"INSERT INTO rag_documents (id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at, collection_id, effective_date, version_label, supersedes_document_id)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"#,
             )
             .bind(&doc.id)
             .bind(&doc.user_id)
@@ -56,12 +56,16 @@ impl RagStore {
             .bind(doc.status.as_str())
             .bind(doc.created_at)
             .bind(doc.updated_at)
+            .bind(&doc.collection_id)
+            .bind(&doc.effective_date)
+            .bind(&doc.version_label)
+            .bind(&doc.supersedes_document_id)
             .execute(&self.pool)
             .await?;
         } else {
             sqlx::query(
-                r#"INSERT INTO rag_documents (id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at, tenant_id)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
+                r#"INSERT INTO rag_documents (id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at, tenant_id, collection_id, effective_date, version_label, supersedes_document_id)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"#,
             )
             .bind(&doc.id)
             .bind(&doc.user_id)
@@ -74,6 +78,10 @@ impl RagStore {
             .bind(doc.created_at)
             .bind(doc.updated_at)
             .bind(tenant_id)
+            .bind(&doc.collection_id)
+            .bind(&doc.effective_date)
+            .bind(&doc.version_label)
+            .bind(&doc.supersedes_document_id)
             .execute(&self.pool)
             .await?;
         }
@@ -125,7 +133,8 @@ impl RagStore {
         doc_id: &str,
     ) -> Result<Option<RagDocument>, sqlx::Error> {
         let row = sqlx::query_as::<_, RagDocumentRow>(
-            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
+            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at,
+                    collection_id, effective_date, version_label, supersedes_document_id
              FROM rag_documents WHERE id = $1 AND user_id = $2 AND tenant_id = $3",
         )
         .bind(doc_id)
@@ -159,7 +168,8 @@ impl RagStore {
         offset: i64,
     ) -> Result<Vec<RagDocument>, sqlx::Error> {
         let rows = sqlx::query_as::<_, RagDocumentRow>(
-            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
+            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at,
+                    collection_id, effective_date, version_label, supersedes_document_id
              FROM rag_documents WHERE user_id = $1 AND tenant_id = $4 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
         )
         .bind(user_id)
@@ -243,7 +253,8 @@ impl RagStore {
     ) -> Result<Vec<RagDocument>, sqlx::Error> {
         // ARCH: §3.2 — tenant-isolated document listing
         let rows = sqlx::query_as::<_, RagDocumentRow>(
-            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
+            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at,
+                    collection_id, effective_date, version_label, supersedes_document_id
              FROM rag_documents WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
         )
         .bind(tenant_id)
@@ -261,7 +272,8 @@ impl RagStore {
         offset: i64,
     ) -> Result<Vec<RagDocument>, sqlx::Error> {
         let rows = sqlx::query_as::<_, RagDocumentRow>(
-            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
+            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at,
+                    collection_id, effective_date, version_label, supersedes_document_id
              FROM rag_documents ORDER BY created_at DESC LIMIT $1 OFFSET $2",
         )
         .bind(limit)
@@ -293,7 +305,8 @@ impl RagStore {
         content_hash: &str,
     ) -> Result<Option<RagDocument>, sqlx::Error> {
         let row = sqlx::query_as::<_, RagDocumentRow>(
-            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
+            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at,
+                    collection_id, effective_date, version_label, supersedes_document_id
              FROM rag_documents
              WHERE user_id = $1 AND content_hash = $2 AND tenant_id = $3
              ORDER BY CASE WHEN status != 'failed' THEN 0 ELSE 1 END, created_at DESC
@@ -320,7 +333,8 @@ impl RagStore {
         content_hash: &str,
     ) -> Result<Option<RagDocument>, sqlx::Error> {
         let row = sqlx::query_as::<_, RagDocumentRow>(
-            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
+            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at,
+                    collection_id, effective_date, version_label, supersedes_document_id
              FROM rag_documents
              WHERE user_id = $1 AND content_hash = $2 AND tenant_id = $3 AND status != 'failed'
              ORDER BY created_at DESC
@@ -332,6 +346,231 @@ impl RagStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| r.into()))
+    }
+
+    // ── Collections & Bitemporal Metadata ──────────────────────────────────
+
+    /// Creates a new RAG collection scoped strictly to `(tenant_id, user_id)`.
+    ///
+    /// # Arguments
+    /// * `tenant_id` - Owning tenant identifier.
+    /// * `user_id` - Owning user identifier.
+    /// * `name` - Unique collection name within `(tenant_id, user_id)` (1..=128 chars).
+    /// * `default_domain` - Optional default scenario domain key.
+    ///
+    /// # Errors
+    /// Returns `Err(String)` if `name` is empty/too long, if `(tenant_id, user_id, name)`
+    /// already exists, or on any SQLite failure.
+    ///
+    /// # Panics
+    /// Never.
+    pub async fn create_collection_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        name: &str,
+        default_domain: Option<&str>,
+    ) -> Result<RagCollection, String> {
+        // ARCH: ARCHITECTURE.md §3.2 — Collections isolate per-(tenant_id, user_id) namespaces.
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() || trimmed_name.chars().count() > 128 {
+            return Err("Validation: Collection name must be between 1 and 128 characters".into());
+        }
+        let clean_domain = default_domain
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let id = Uuid::new_v4().to_string();
+        let created_at = chrono::Utc::now();
+
+        sqlx::query(
+            "INSERT INTO rag_collections (id, tenant_id, user_id, name, default_domain, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&id)
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(trimmed_name)
+        .bind(&clean_domain)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("UNIQUE") {
+                format!("Validation: Collection '{trimmed_name}' already exists")
+            } else {
+                msg
+            }
+        })?;
+
+        Ok(RagCollection {
+            id,
+            tenant_id: tenant_id.to_string(),
+            user_id: user_id.to_string(),
+            name: trimmed_name.to_string(),
+            default_domain: clean_domain,
+            created_at,
+        })
+    }
+
+    /// Lists all RAG collections owned by `(tenant_id, user_id)`, newest first.
+    ///
+    /// # Errors
+    /// Returns `Err(String)` on SQLite query failure.
+    ///
+    /// # Panics
+    /// Never.
+    pub async fn list_collections_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<RagCollection>, String> {
+        // ARCH: ARCHITECTURE.md §3.2 — Tenant-and-user-scoped collection listing (bounded to 200 rows).
+        let rows = sqlx::query_as::<_, RagCollectionRow>(
+            "SELECT id, tenant_id, user_id, name, default_domain, created_at
+             FROM rag_collections
+             WHERE tenant_id = $1 AND user_id = $2
+             ORDER BY created_at DESC, name ASC
+             LIMIT 200",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Deletes a collection scoped to `(tenant_id, user_id)` inside a transaction, clearing
+    /// `collection_id = NULL` on any documents assigned to that collection first.
+    ///
+    /// # Errors
+    /// Returns `Err(String)` on transaction or SQLite failure; rolls back atomically on error.
+    ///
+    /// # Panics
+    /// Never.
+    ///
+    /// # Invariants
+    /// Documents remain intact with `collection_id = NULL` whenever the collection is deleted.
+    pub async fn delete_collection_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        collection_id: &str,
+    ) -> Result<bool, String> {
+        // ARCH: ARCHITECTURE.md §3.2, §7 — Atomic unassign + delete in a single transaction.
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+
+        sqlx::query(
+            "UPDATE rag_documents
+             SET collection_id = NULL, updated_at = $1
+             WHERE tenant_id = $2 AND user_id = $3 AND collection_id = $4",
+        )
+        .bind(chrono::Utc::now())
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(collection_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let deleted = sqlx::query(
+            "DELETE FROM rag_collections
+             WHERE id = $1 AND tenant_id = $2 AND user_id = $3",
+        )
+        .bind(collection_id)
+        .bind(tenant_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
+    /// Updates collection assignment and bitemporal metadata on a document scoped to `(tenant_id, user_id)`.
+    ///
+    /// # Arguments
+    /// * `tenant_id` - Owning tenant identifier.
+    /// * `user_id` - Owning user identifier.
+    /// * `doc_id` - Target document identifier.
+    /// * `collection_id` - Optional collection identifier (`None` unassigns).
+    /// * `effective_date` - Optional `YYYY-MM-DD` effective date.
+    /// * `version_label` - Optional version label.
+    /// * `supersedes_document_id` - Optional superseded document identifier.
+    ///
+    /// # Errors
+    /// Returns `Err(String)` on SQLite failure.
+    ///
+    /// # Panics
+    /// Never.
+    #[allow(clippy::too_many_arguments)] // Maps 1:1 to migration 0019 document metadata columns.
+    pub async fn update_document_metadata_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        doc_id: &str,
+        collection_id: Option<&str>,
+        effective_date: Option<&str>,
+        version_label: Option<&str>,
+        supersedes_document_id: Option<&str>,
+    ) -> Result<bool, String> {
+        // ARCH: ARCHITECTURE.md §3.2 — Tenant-and-user-scoped bitemporal & collection metadata update.
+        let res = sqlx::query(
+            "UPDATE rag_documents
+             SET collection_id = $1,
+                 effective_date = $2,
+                 version_label = $3,
+                 supersedes_document_id = $4,
+                 updated_at = $5
+             WHERE id = $6 AND tenant_id = $7 AND user_id = $8",
+        )
+        .bind(collection_id)
+        .bind(effective_date)
+        .bind(version_label)
+        .bind(supersedes_document_id)
+        .bind(chrono::Utc::now())
+        .bind(doc_id)
+        .bind(tenant_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Lists all document IDs belonging to `collection_id` scoped strictly to `(tenant_id, user_id)`.
+    ///
+    /// # Errors
+    /// Returns `Err(String)` on SQLite query failure.
+    ///
+    /// # Panics
+    /// Never.
+    pub async fn list_document_ids_in_collection_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        collection_id: &str,
+    ) -> Result<Vec<String>, String> {
+        // ARCH: ARCHITECTURE.md §3.2 — Served by idx_rag_documents_tenant_user_collection.
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id
+             FROM rag_documents
+             WHERE tenant_id = $1 AND user_id = $2 AND collection_id = $3
+             ORDER BY created_at DESC",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(collection_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        Ok(ids)
     }
 
     // ── Chunk CRUD ─────────────────────────────────────────────────────────
@@ -1247,6 +1486,10 @@ struct RagDocumentRow {
     status: String,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
+    collection_id: Option<String>,
+    effective_date: Option<String>,
+    version_label: Option<String>,
+    supersedes_document_id: Option<String>,
 }
 
 impl From<RagDocumentRow> for RagDocument {
@@ -1262,6 +1505,33 @@ impl From<RagDocumentRow> for RagDocument {
             status: DocumentStatus::from_str(&row.status),
             created_at: row.created_at,
             updated_at: row.updated_at,
+            collection_id: row.collection_id,
+            effective_date: row.effective_date,
+            version_label: row.version_label,
+            supersedes_document_id: row.supersedes_document_id,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct RagCollectionRow {
+    id: String,
+    tenant_id: String,
+    user_id: String,
+    name: String,
+    default_domain: Option<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<RagCollectionRow> for RagCollection {
+    fn from(row: RagCollectionRow) -> Self {
+        Self {
+            id: row.id,
+            tenant_id: row.tenant_id,
+            user_id: row.user_id,
+            name: row.name,
+            default_domain: row.default_domain,
+            created_at: row.created_at,
         }
     }
 }
@@ -1427,6 +1697,10 @@ mod tests {
             status: DocumentStatus::Ready,
             created_at: now,
             updated_at: now,
+            collection_id: None,
+            effective_date: None,
+            version_label: None,
+            supersedes_document_id: None,
         };
         store
             .insert_document_with_tenant(&doc_ready, "default")
@@ -1520,5 +1794,163 @@ mod tests {
             .expect("hash search");
         assert_eq!(hash_hits.len(), 1);
         assert_eq!(hash_hits[0].chunk.id, "c_hash");
+    }
+
+    #[tokio::test]
+    async fn test_collections_crud_tenant_isolation_and_temporal_metadata() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email, tenant_id) VALUES
+             ('u1', 'u1', 'x', 'u1@t.local', 'tenant_a'),
+             ('u2', 'u2', 'x', 'u2@t.local', 'tenant_a'),
+             ('u1_b', 'u1_b', 'x', 'u1b@t.local', 'tenant_b')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert users");
+
+        let store = RagStore::new(pool);
+        let now = chrono::Utc::now();
+
+        let col_a = store
+            .create_collection_scoped(
+                "tenant_a",
+                "u1",
+                "Series A Data Room",
+                Some("founder_dataroom"),
+            )
+            .await
+            .expect("create col_a");
+        assert_eq!(col_a.name, "Series A Data Room");
+        assert_eq!(col_a.default_domain.as_deref(), Some("founder_dataroom"));
+
+        // Duplicate name for same (tenant, user) rejected
+        assert!(store
+            .create_collection_scoped("tenant_a", "u1", "Series A Data Room", None)
+            .await
+            .is_err());
+
+        // Same name allowed in another tenant or another user
+        let col_b = store
+            .create_collection_scoped("tenant_b", "u1_b", "Series A Data Room", None)
+            .await
+            .expect("create col_b");
+        assert_ne!(col_a.id, col_b.id);
+
+        assert_eq!(
+            store
+                .list_collections_scoped("tenant_a", "u1")
+                .await
+                .expect("list u1")
+                .len(),
+            1
+        );
+        assert!(store
+            .list_collections_scoped("tenant_a", "u2")
+            .await
+            .expect("list u2")
+            .is_empty());
+
+        // Insert two documents for (tenant_a, u1)
+        for (doc_id, filename) in [("d1", "deck_v1.pdf"), ("d2", "deck_v2.pdf")] {
+            store
+                .insert_document_with_tenant(
+                    &RagDocument {
+                        id: doc_id.to_string(),
+                        user_id: "u1".to_string(),
+                        filename: filename.to_string(),
+                        domain: Some("business".to_string()),
+                        content_hash: format!("hash_{doc_id}"),
+                        page_count: Some(5),
+                        chunk_count: Some(5),
+                        status: DocumentStatus::Ready,
+                        created_at: now,
+                        updated_at: now,
+                        collection_id: None,
+                        effective_date: None,
+                        version_label: None,
+                        supersedes_document_id: None,
+                    },
+                    "tenant_a",
+                )
+                .await
+                .expect("insert doc");
+        }
+
+        // Cross-tenant metadata update must return Ok(false)
+        assert!(!store
+            .update_document_metadata_scoped(
+                "tenant_b",
+                "u1",
+                "d2",
+                Some(&col_a.id),
+                Some("2026-06-01"),
+                Some("v2.0"),
+                Some("d1"),
+            )
+            .await
+            .expect("cross-tenant update returns false"));
+
+        // Scoped metadata update succeeds and persists bitemporal fields
+        assert!(store
+            .update_document_metadata_scoped(
+                "tenant_a",
+                "u1",
+                "d2",
+                Some(&col_a.id),
+                Some("2026-06-01"),
+                Some("v2.0"),
+                Some("d1"),
+            )
+            .await
+            .expect("scoped metadata update"));
+
+        let d2 = store
+            .get_document_scoped("tenant_a", "u1", "d2")
+            .await
+            .expect("get d2")
+            .expect("d2 exists");
+        assert_eq!(d2.collection_id.as_deref(), Some(col_a.id.as_str()));
+        assert_eq!(d2.effective_date.as_deref(), Some("2026-06-01"));
+        assert_eq!(d2.version_label.as_deref(), Some("v2.0"));
+        assert_eq!(d2.supersedes_document_id.as_deref(), Some("d1"));
+
+        let col_docs = store
+            .list_document_ids_in_collection_scoped("tenant_a", "u1", &col_a.id)
+            .await
+            .expect("list col docs");
+        assert_eq!(col_docs, vec!["d2".to_string()]);
+        assert!(store
+            .list_document_ids_in_collection_scoped("tenant_b", "u1", &col_a.id)
+            .await
+            .expect("cross-tenant list empty")
+            .is_empty());
+
+        // Cross-tenant delete_collection_scoped returns false and leaves col_a intact
+        assert!(!store
+            .delete_collection_scoped("tenant_b", "u1", &col_a.id)
+            .await
+            .expect("cross-tenant delete false"));
+
+        // Deleting collection unassigns d2.collection_id -> NULL atomically
+        assert!(store
+            .delete_collection_scoped("tenant_a", "u1", &col_a.id)
+            .await
+            .expect("delete col_a"));
+        let d2_after = store
+            .get_document_scoped("tenant_a", "u1", "d2")
+            .await
+            .expect("get d2 after delete")
+            .expect("d2 still exists");
+        assert_eq!(d2_after.collection_id, None);
+        assert_eq!(d2_after.effective_date.as_deref(), Some("2026-06-01"));
     }
 }

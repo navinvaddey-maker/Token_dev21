@@ -1,10 +1,11 @@
 //! Local offline-first RAG companion binary (`src/bin/rag.rs` -> `rag` / `rag.exe`).
 //!
 //! Implements `ARCHITECTURE.md` §2.1 (Own Data mode):
-//! - Watches a local directory for `.pdf` and `.docx` documents without uploading raw files.
-//! - Runs incremental SHA-256 indexing and local `all-MiniLM-L6-v2` + BM25 hybrid retrieval.
-//! - Serves `GET /health`, `POST /retrieve`, and `POST /reindex` on `127.0.0.1:49152`
-//!   or processes strict JSON requests via `--stdin`.
+//! - Watches a local directory for `.pdf`, `.docx`, `.txt`, and `.md` documents without uploading raw files.
+//! - Runs incremental `(mtime_secs, file_size)` + SHA-256 indexing and local `all-MiniLM-L6-v2` + BM25 hybrid retrieval.
+//! - Serves `GET /health`, `POST /retrieve`, and `POST /reindex` on `127.0.0.1:49152`,
+//!   processes strict JSON requests via `--stdin`, or runs the `oryx-mcp` JSON-RPC 2.0
+//!   stdio server via `--mcp`.
 
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
@@ -23,8 +24,9 @@ use serde_json::json;
 use token_compress_engine::rag::embeddings::EmbeddingEngine;
 use token_compress_engine::rag::local::{
     LocalHealthResponse, LocalIndexStore, LocalRagError, LocalRetrieveRequest,
-    DEFAULT_INDEX_FILENAME,
+    DEFAULT_INDEX_FILENAME, DEFAULT_LOCAL_EXTENSIONS,
 };
+use token_compress_engine::rag::mcp::OryxMcpServer;
 use token_compress_engine::utils::sync::OryxSyncGuard;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -38,6 +40,7 @@ struct CompanionConfig {
     port: u16,
     poll_secs: u64,
     stdin_mode: bool,
+    mcp_mode: bool,
 }
 
 #[derive(Clone)]
@@ -49,11 +52,17 @@ struct CompanionState {
 }
 
 fn parse_args() -> Result<CompanionConfig> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(iter: I) -> Result<CompanionConfig>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut watch_dir = std::env::var("RAG_WATCH_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./rag_docs"));
+        .map_or_else(|| PathBuf::from("./rag_docs"), PathBuf::from);
 
     let mut index_path: Option<PathBuf> = std::env::var("RAG_INDEX_PATH")
         .ok()
@@ -67,14 +76,15 @@ fn parse_args() -> Result<CompanionConfig> {
 
     let mut poll_secs: u64 = DEFAULT_POLL_SECS;
     let mut stdin_mode = false;
+    let mut mcp_mode = false;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--watch" => {
+            "--watch" | "--dir" => {
                 let val = args
                     .next()
-                    .context("--watch requires a directory path argument")?;
+                    .context("--watch/--dir requires a directory path argument")?;
                 watch_dir = PathBuf::from(val);
             }
             "--index" => {
@@ -101,15 +111,20 @@ fn parse_args() -> Result<CompanionConfig> {
             "--stdin" => {
                 stdin_mode = true;
             }
+            "--mcp" => {
+                mcp_mode = true;
+            }
             "--help" | "-h" => {
                 println!(
-                    "rag — Local Offline-First RAG Companion\n\n\
+                    "rag — Local Offline-First RAG Companion & Oryx MCP Server\n\n\
                      OPTIONS:\n  \
-                       --watch <DIR>       Folder to watch for .pdf/.docx (default: ./rag_docs)\n  \
+                       --dir <DIR>         Folder to watch for .pdf/.docx/.txt/.md (default: ./rag_docs)\n  \
+                       --watch <DIR>       Alias for --dir\n  \
                        --index <FILE>      Local index JSON path (default: <WATCH>/.rag_local_index.json)\n  \
                        --port <PORT>       Loopback HTTP port (default: 49152)\n  \
                        --poll-secs <SECS>  Incremental scan interval (default: 3)\n  \
-                       --stdin             Read JSON requests from stdin and write JSON to stdout"
+                       --stdin             Read JSON requests from stdin and write JSON to stdout\n  \
+                       --mcp               Run pure-Rust MCP JSON-RPC 2.0 server over stdin/stdout"
                 );
                 std::process::exit(0);
             }
@@ -119,6 +134,10 @@ fn parse_args() -> Result<CompanionConfig> {
         }
     }
 
+    if mcp_mode && stdin_mode {
+        anyhow::bail!("--mcp and --stdin cannot be combined");
+    }
+
     let resolved_index = index_path.unwrap_or_else(|| watch_dir.join(DEFAULT_INDEX_FILENAME));
     Ok(CompanionConfig {
         watch_dir,
@@ -126,6 +145,7 @@ fn parse_args() -> Result<CompanionConfig> {
         port,
         poll_secs,
         stdin_mode,
+        mcp_mode,
     })
 }
 
@@ -195,10 +215,7 @@ fn is_local_origin(origin: &HeaderValue) -> bool {
 async fn validate_loopback_host_header(req: Request, next: Next) -> Response {
     let mut host_headers = req.headers().get_all(header::HOST).iter();
     let host_ok = match (host_headers.next(), host_headers.next()) {
-        (Some(single), None) => single
-            .to_str()
-            .ok()
-            .is_some_and(is_valid_loopback_authority),
+        (Some(single), None) => single.to_str().is_ok_and(is_valid_loopback_authority),
         _ => false,
     };
 
@@ -217,7 +234,7 @@ fn sync_blocking(
     watch_dir: &Path,
     index_path: &Path,
     store_lock: &Arc<RwLock<LocalIndexStore>>,
-    embeddings: &EmbeddingEngine,
+    embeddings: EmbeddingEngine,
 ) -> Result<token_compress_engine::rag::local::SyncSummary, String> {
     // Clone or operate on a working copy outside the lock so readers never stall during ONNX embedding.
     let mut working_store = {
@@ -226,7 +243,7 @@ fn sync_blocking(
     };
 
     let summary = working_store
-        .sync_folder(watch_dir, index_path, embeddings)
+        .sync_folder(watch_dir, index_path, &embeddings)
         .map_err(|e| e.to_string())?;
 
     if summary.indexed > 0 || summary.removed > 0 {
@@ -245,7 +262,10 @@ fn build_health(state: &CompanionState) -> LocalHealthResponse {
         indexed_files: guard.files.len(),
         indexed_chunks: guard.total_chunks(),
         neural_embeddings: state.embeddings.is_neural(),
-        extensions: vec![".pdf".to_string(), ".docx".to_string()],
+        extensions: DEFAULT_LOCAL_EXTENSIONS
+            .iter()
+            .map(|ext| (*ext).to_string())
+            .collect(),
     }
 }
 
@@ -260,7 +280,7 @@ async fn reindex_handler(State(state): State<CompanionState>) -> Response {
     let embeddings = state.embeddings;
 
     let res = tokio::task::spawn_blocking(move || {
-        sync_blocking(&watch_dir, &index_path, &store, &embeddings)
+        sync_blocking(&watch_dir, &index_path, &store, embeddings)
     })
     .await;
 
@@ -346,21 +366,26 @@ fn run_stdin_loop(state: &CompanionState) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let cfg = parse_args()?;
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if cfg.mcp_mode {
+        // ARCH: §2.1 — In MCP stdio mode, stdout is strictly reserved for JSON-RPC 2.0 frames.
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
+
     let embeddings = EmbeddingEngine::new();
     let initial_store = LocalIndexStore::load_or_empty_for_engine(&cfg.index_path, &embeddings)
         .with_context(|| format!("failed to load local index at {}", cfg.index_path.display()))?;
     let store_lock = Arc::new(RwLock::new(initial_store));
 
     // Perform initial incremental scan before serving requests.
-    let initial_summary = sync_blocking(&cfg.watch_dir, &cfg.index_path, &store_lock, &embeddings)
+    let initial_summary = sync_blocking(&cfg.watch_dir, &cfg.index_path, &store_lock, embeddings)
         .map_err(|e| anyhow::anyhow!("initial folder sync failed: {e}"))?;
 
     tracing::info!(
@@ -386,41 +411,16 @@ async fn main() -> Result<()> {
             .context("stdin worker failed")?;
     }
 
-    // Background periodic folder watcher using SHA-256 incremental sync.
-    let watcher_state = state.clone();
-    let poll_interval = Duration::from_secs(cfg.poll_secs);
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(poll_interval);
-        ticker.tick().await; // skip immediate tick right after startup sync
-        loop {
-            ticker.tick().await;
-            let watch_dir = watcher_state.watch_dir.clone();
-            let index_path = watcher_state.index_path.clone();
-            let store = Arc::clone(&watcher_state.store);
-            let emb = watcher_state.embeddings;
-            match tokio::task::spawn_blocking(move || {
-                sync_blocking(&watch_dir, &index_path, &store, &emb)
-            })
+    spawn_periodic_watcher(state.clone(), Duration::from_secs(cfg.poll_secs));
+
+    if cfg.mcp_mode {
+        let mcp_server =
+            OryxMcpServer::with_in_memory_orchestrator(Arc::clone(&state.store), state.embeddings)
+                .with_runtime_handle(tokio::runtime::Handle::current());
+        return tokio::task::spawn_blocking(move || mcp_server.run_stdio_loop())
             .await
-            {
-                Ok(Ok(summary)) if summary.indexed > 0 || summary.removed > 0 => {
-                    tracing::info!(
-                        indexed = summary.indexed,
-                        removed = summary.removed,
-                        skipped = summary.skipped_unchanged,
-                        "Incremental local folder sync updated index"
-                    );
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "Periodic local folder sync failed");
-                }
-                Err(join_err) => {
-                    tracing::warn!(error = %join_err, "Periodic sync task panicked");
-                }
-                _ => {}
-            }
-        }
-    });
+            .context("mcp stdio worker failed")?;
+    }
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| is_local_origin(origin)))
@@ -452,6 +452,42 @@ async fn main() -> Result<()> {
         .context("local companion HTTP server failed")?;
 
     Ok(())
+}
+
+fn spawn_periodic_watcher(watcher_state: CompanionState, poll_interval: Duration) {
+    // Background periodic folder watcher using (mtime, size) fast-path + SHA-256 incremental sync.
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(poll_interval);
+        ticker.tick().await; // skip immediate tick right after startup sync
+        loop {
+            ticker.tick().await;
+            let watch_dir = watcher_state.watch_dir.clone();
+            let index_path = watcher_state.index_path.clone();
+            let store = Arc::clone(&watcher_state.store);
+            let emb = watcher_state.embeddings;
+            match tokio::task::spawn_blocking(move || {
+                sync_blocking(&watch_dir, &index_path, &store, emb)
+            })
+            .await
+            {
+                Ok(Ok(summary)) if summary.indexed > 0 || summary.removed > 0 => {
+                    tracing::info!(
+                        indexed = summary.indexed,
+                        removed = summary.removed,
+                        skipped = summary.skipped_unchanged,
+                        "Incremental local folder sync updated index"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "Periodic local folder sync failed");
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "Periodic sync task panicked");
+                }
+                _ => {}
+            }
+        }
+    });
 }
 
 async fn shutdown_signal() {
@@ -623,5 +659,28 @@ mod tests {
             .await
             .expect("execute request");
         assert_eq!(dup_host_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn test_parse_args_supports_dir_and_mcp_flags() {
+        let cfg = parse_args_from(vec![
+            "--dir".to_string(),
+            "/tmp/deals".to_string(),
+            "--mcp".to_string(),
+        ])
+        .expect("parse --dir --mcp");
+        assert_eq!(cfg.watch_dir, PathBuf::from("/tmp/deals"));
+        assert_eq!(
+            cfg.index_path,
+            PathBuf::from("/tmp/deals").join(DEFAULT_INDEX_FILENAME)
+        );
+        assert!(cfg.mcp_mode);
+        assert!(!cfg.stdin_mode);
+
+        let conflict = parse_args_from(vec!["--mcp".to_string(), "--stdin".to_string()]);
+        assert!(
+            conflict.is_err(),
+            "--mcp and --stdin must be mutually exclusive"
+        );
     }
 }

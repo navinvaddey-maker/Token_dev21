@@ -54,6 +54,12 @@ pub struct ScenarioResponse {
     /// Deterministic numeric/metric contradictions detected across retrieved chunks.
     #[serde(default)]
     pub conflicts: Vec<String>,
+    /// Stable `PromptStateLedger` identifier for multi-turn scenario follow-ups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_id: Option<String>,
+    /// 1-based turn counter within the active scenario continuation ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_turn: Option<u32>,
 }
 
 /// Deterministic query token analyzer for Scenario intake.
@@ -795,6 +801,8 @@ impl ScenarioOutputComposer {
                 grounding_facts: vec![],
                 complexity_tier: input.complexity.as_str().to_string(),
                 conflicts: vec![],
+                ledger_id: None,
+                continuation_turn: None,
             };
         }
 
@@ -811,6 +819,8 @@ impl ScenarioOutputComposer {
             grounding_facts: built.grounding_facts,
             complexity_tier: built.complexity.as_str().to_string(),
             conflicts: built.conflict_strings,
+            ledger_id: None,
+            continuation_turn: None,
         }
     }
 
@@ -893,6 +903,7 @@ impl ScenarioOutputComposer {
                 geography,
                 detail_override: DetailLevelOverride::Auto,
                 complexity,
+                continuation: None,
             },
             searched_namespace,
             vec![],
@@ -1003,6 +1014,8 @@ impl ScenarioRegularPipeline {
                 grounding_facts: vec![],
                 complexity_tier: QueryComplexity::StandardAnalysis.as_str().to_string(),
                 conflicts: vec![],
+                ledger_id: None,
+                continuation_turn: None,
             };
         }
 
@@ -1076,6 +1089,8 @@ impl ScenarioRegularPipeline {
             grounding_facts,
             complexity_tier: complexity.as_str().to_string(),
             conflicts: conflict_strings,
+            ledger_id: None,
+            continuation_turn: None,
         }
     }
 }

@@ -260,6 +260,10 @@ impl DocumentIngester {
             status: DocumentStatus::Processing,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            collection_id: None,
+            effective_date: None,
+            version_label: None,
+            supersedes_document_id: None,
         };
 
         // FIX: C2 / H2 — handle unique-index dedup race cleanly via active-hash lookup.

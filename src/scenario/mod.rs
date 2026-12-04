@@ -10,7 +10,8 @@ pub use pipeline::{
 };
 pub use prompt_builder::{
     classify_query_complexity, BuiltScenarioPrompt, DetailLevelOverride, ExecutedToolResult,
-    GapFinding, QueryComplexity, ScenarioPromptBuilder, ScenarioPromptInput,
+    GapFinding, QueryComplexity, ScenarioContinuationContext, ScenarioPromptBuilder,
+    ScenarioPromptInput,
 };
 pub use registry::{
     GapRuleApplicability, GapRuleSpec, GapSeverity, ScenarioDomainConfig, ScenarioDomainRegistry,

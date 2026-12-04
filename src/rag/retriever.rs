@@ -348,6 +348,10 @@ mod tests {
                     status: DocumentStatus::Ready,
                     created_at: now,
                     updated_at: now,
+                    collection_id: None,
+                    effective_date: None,
+                    version_label: None,
+                    supersedes_document_id: None,
                 })
                 .await
                 .expect("insert doc");

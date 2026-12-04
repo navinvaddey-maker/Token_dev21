@@ -38,6 +38,12 @@ pub struct ScenarioAskRequest {
     /// Optional document ID allowlist scoping Cloud RAG retrieval (max 50 IDs).
     #[serde(default)]
     pub document_ids: Option<Vec<String>>,
+    /// Optional RAG collection ID scoping Cloud RAG retrieval (mutually exclusive with `data_source == "own"`).
+    #[serde(default)]
+    pub collection_id: Option<String>,
+    /// Optional parent `PromptStateLedger` ID linking this query to an earlier Scenario thread.
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
 /// Returns the available scenario domains and styles via `GET /api/scenario/registry`.
@@ -125,7 +131,23 @@ const ALLOWED_SCENARIO_MODES: &[&str] = &[
     "blueprint",
 ];
 
-/// Validates question bounds, `app_mode`, `mode`, and `geography` for `POST /api/scenario/ask`.
+/// Validates that an identifier is non-empty, `<= 128` chars, and strictly ASCII alphanumeric/`-`/`_`.
+fn validate_safe_id(raw: &str, field_name: &str) -> Result<(), AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(AppError::Validation(format!(
+            "Invalid {field_name}: must be non-empty, <= 128 chars, and contain only ASCII alphanumeric, '-', or '_'"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates question bounds, `app_mode`, `mode`, `geography`, `collection_id`, and `parent_id` for `POST /api/scenario/ask`.
 fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppError> {
     validate_prompt_byte_and_word_bounds(&req.question)?;
 
@@ -169,15 +191,28 @@ fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppErro
         }
     }
 
+    let is_own = req
+        .data_source
+        .as_deref()
+        .unwrap_or("cloud")
+        .trim()
+        .eq_ignore_ascii_case("own");
+
+    if let Some(ref cid) = req.collection_id {
+        if is_own {
+            return Err(AppError::Validation(
+                "collection_id cannot be provided when data_source is 'own'".into(),
+            ));
+        }
+        validate_safe_id(cid, "collection_id")?;
+    }
+
+    if let Some(ref pid) = req.parent_id {
+        validate_safe_id(pid, "parent_id")?;
+    }
+
     if let Some(ref doc_ids) = req.document_ids {
-        if req
-            .data_source
-            .as_deref()
-            .unwrap_or("cloud")
-            .trim()
-            .eq_ignore_ascii_case("own")
-            && !doc_ids.is_empty()
-        {
+        if is_own && !doc_ids.is_empty() {
             return Err(AppError::Validation(
                 "document_ids cannot be provided when data_source is 'own'".into(),
             ));
@@ -188,17 +223,7 @@ fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppErro
             ));
         }
         for raw_id in doc_ids {
-            let trimmed = raw_id.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 128
-                || !trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return Err(AppError::Validation(
-                    "Invalid document_ids entry: must be non-empty, <= 128 chars, and contain only ASCII alphanumeric, '-', or '_'".into(),
-                ));
-            }
+            validate_safe_id(raw_id, "document_ids entry")?;
         }
     }
 
@@ -242,10 +267,21 @@ pub(crate) async fn scenario_ask(
     let business_type = user.map_or_else(|| "general".to_string(), |u| u.business_type);
 
     let validated_doc_ids = normalize_document_ids(req.document_ids.as_deref());
+    let effective_doc_ids = resolve_collection_document_ids(
+        &state,
+        &auth.tenant_id,
+        &auth.user_id,
+        req.collection_id.as_deref(),
+        validated_doc_ids,
+    )
+    .await?;
+
+    let prepared_ledger =
+        prepare_scenario_ledger_turn(&state, &auth.tenant_id, &auth.user_id, &req).await;
 
     let retriever = crate::rag::retriever::DocumentRetriever::new((*state.rag_store).clone());
 
-    let resp = tokio::time::timeout(
+    let mut resp = tokio::time::timeout(
         std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
         state
             .scenario_router
@@ -263,7 +299,8 @@ pub(crate) async fn scenario_ask(
                 orchestrator: Some(&state.pipeline),
                 data_source: scenario_source,
                 detail_level: req.detail_level.as_deref(),
-                document_ids: validated_doc_ids.as_deref(),
+                document_ids: effective_doc_ids.as_deref(),
+                continuation: prepared_ledger.continuation_ctx.as_ref(),
             }),
     )
     .await
@@ -275,6 +312,63 @@ pub(crate) async fn scenario_ask(
             AppError::Engine(err_msg)
         }
     })?;
+
+    persist_scenario_ledger_and_history(&state, &auth, &req, &mut resp, prepared_ledger).await?;
+
+    Ok((StatusCode::OK, Json(resp)).into_response())
+}
+
+/// Registers grounded `[F#]` facts, persists the updated `PromptStateLedger`, and logs `token_history`.
+///
+/// On a Turn 2+ follow-up that yields `is_empty_knowledge == true`, the healthy prior ledger is
+/// preserved untouched without incrementing `turn_count` or overwriting its objective.
+async fn persist_scenario_ledger_and_history(
+    state: &AppState,
+    auth: &AuthContext,
+    req: &ScenarioAskRequest,
+    resp: &mut crate::scenario::ScenarioResponse,
+    mut prepared: PreparedScenarioLedger,
+) -> Result<(), AppError> {
+    if resp.is_empty_knowledge {
+        if let Some((existing_ledger, _)) = prepared.existing_before_turn {
+            resp.ledger_id = Some(existing_ledger.ledger_id);
+            resp.continuation_turn = Some(existing_ledger.turn_count.max(1));
+        } else {
+            let out_ledger_id = prepared.next_ledger.ledger_id.clone();
+            let out_turn = prepared.next_ledger.turn_count.max(1);
+            crate::domain::continuation::store_scoped_continuation_ledger_async(
+                state,
+                &auth.tenant_id,
+                &auth.user_id,
+                prepared.next_ledger,
+                prepared.parent_raw_to_store,
+            )
+            .await;
+            resp.ledger_id = Some(out_ledger_id);
+            resp.continuation_turn = Some(out_turn);
+        }
+    } else {
+        if !resp.grounding_facts.is_empty() {
+            let incoming_facts: Vec<(&str, &str)> = resp
+                .grounding_facts
+                .iter()
+                .map(|f| (f.text.as_str(), "rag"))
+                .collect();
+            prepared.next_ledger.register_facts(&incoming_facts);
+        }
+        let out_ledger_id = prepared.next_ledger.ledger_id.clone();
+        let out_turn = prepared.next_ledger.turn_count.max(1);
+        crate::domain::continuation::store_scoped_continuation_ledger_async(
+            state,
+            &auth.tenant_id,
+            &auth.user_id,
+            prepared.next_ledger,
+            prepared.parent_raw_to_store,
+        )
+        .await;
+        resp.ledger_id = Some(out_ledger_id);
+        resp.continuation_turn = Some(out_turn);
+    }
 
     let history_id = uuid::Uuid::new_v4().to_string();
     let original_tokens = i64::from(crate::utils::tokens::estimate_tokens(&req.question));
@@ -310,7 +404,7 @@ pub(crate) async fn scenario_ask(
         AppError::Database(e)
     })?;
 
-    Ok((StatusCode::OK, Json(resp)).into_response())
+    Ok(())
 }
 
 /// Normalizes optional `document_ids`, trimming entries and collapsing an empty list to `None`.
@@ -322,6 +416,184 @@ fn normalize_document_ids(raw: Option<&[String]>) -> Option<Vec<String>> {
             .collect::<Vec<_>>()
     })
     .filter(|ids| !ids.is_empty())
+}
+
+/// Resolves an optional `collection_id` into scoped document IDs and intersects with any explicit `document_ids`.
+///
+/// When `collection_id` is supplied and contains 0 documents (or has zero overlap with `explicit_doc_ids`),
+/// returns `Some(vec![])` so retrieval cleanly yields empty knowledge instead of widening to all docs.
+async fn resolve_collection_document_ids(
+    state: &AppState,
+    tenant_id: &str,
+    user_id: &str,
+    collection_id: Option<&str>,
+    explicit_doc_ids: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, AppError> {
+    let Some(cid) = collection_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(explicit_doc_ids);
+    };
+
+    let collection_doc_ids = state
+        .rag_store
+        .list_document_ids_in_collection_scoped(tenant_id, user_id, cid)
+        .await
+        .map_err(AppError::Internal)?;
+
+    match explicit_doc_ids {
+        Some(explicit) => {
+            let allow: std::collections::HashSet<&str> =
+                explicit.iter().map(String::as_str).collect();
+            let intersected: Vec<String> = collection_doc_ids
+                .into_iter()
+                .filter(|id| allow.contains(id.as_str()))
+                .collect();
+            Ok(Some(intersected))
+        }
+        None => Ok(Some(collection_doc_ids)),
+    }
+}
+
+/// Extracts active inclusion/exclusion constraints from a `PromptStateLedger` in deterministic order.
+fn collect_active_ledger_constraints(
+    ledger: &crate::npae::continuation::PromptStateLedger,
+) -> Vec<String> {
+    let mut out: Vec<String> = ledger
+        .active_inclusions()
+        .into_iter()
+        .map(|c| c.text.clone())
+        .collect();
+    for exc in ledger.active_exclusions() {
+        let low = exc.text.to_ascii_lowercase();
+        let has_neg = ["no ", "without ", "never ", "avoid ", "exclude "]
+            .iter()
+            .any(|p| low.starts_with(p));
+        if has_neg {
+            out.push(exc.text.clone());
+        } else {
+            out.push(format!("exclude {}", exc.text));
+        }
+    }
+    out
+}
+
+/// Applies constraints extracted from `question` onto `ledger` without dropping prior constraints.
+fn apply_question_constraints_to_ledger(
+    ledger: &mut crate::npae::continuation::PromptStateLedger,
+    question: &str,
+) {
+    let (inclusions, exclusions) =
+        crate::npae::aggressive::constraints::extract_constraints(question, &[], &[]);
+    if inclusions.is_empty() && exclusions.is_empty() {
+        return;
+    }
+    let mut ops = Vec::with_capacity(inclusions.len() + exclusions.len());
+    for inc in inclusions {
+        ops.push(crate::npae::continuation::ConstraintOp::AddInclusion { text: inc });
+    }
+    for exc in exclusions {
+        ops.push(crate::npae::continuation::ConstraintOp::AddExclusion { text: exc });
+    }
+    ledger.apply_constraint_ops(&ops);
+}
+
+struct PreparedScenarioLedger {
+    existing_before_turn: Option<(crate::npae::continuation::PromptStateLedger, String)>,
+    next_ledger: crate::npae::continuation::PromptStateLedger,
+    parent_raw_to_store: String,
+    continuation_ctx: Option<crate::scenario::ScenarioContinuationContext>,
+}
+
+/// Loads an existing tenant-and-user-scoped Scenario `PromptStateLedger` when `parent_id` matches
+/// both ownership and scenario domain, or initializes a fresh ledger for Turn 1.
+async fn prepare_scenario_ledger_turn(
+    state: &AppState,
+    tenant_id: &str,
+    user_id: &str,
+    req: &ScenarioAskRequest,
+) -> PreparedScenarioLedger {
+    let parent_id_trimmed = req
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let current_domain_label = req
+        .domain
+        .as_deref()
+        .or(req.style.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general")
+        .to_string();
+
+    if let Some((existing_snapshot, prev_raw)) =
+        crate::domain::continuation::lookup_scoped_continuation_ledger_async(
+            state,
+            tenant_id,
+            user_id,
+            parent_id_trimmed,
+        )
+        .await
+    {
+        let domain_matches = existing_snapshot
+            .locked_axis
+            .as_ref()
+            .is_some_and(|axis| axis.domain.eq_ignore_ascii_case(&current_domain_label));
+
+        if domain_matches {
+            let mut next_ledger = existing_snapshot.clone();
+            let raw_prior = if existing_snapshot.objective.trim().is_empty() {
+                prev_raw.trim()
+            } else {
+                existing_snapshot.objective.trim()
+            };
+            // ARCH: Bound prior_objective independently (<= 250 chars) without truncating current turn input.
+            let prior_objective: String = raw_prior.chars().take(250).collect();
+            let prior_constraints = collect_active_ledger_constraints(&existing_snapshot);
+            let next_turn = next_ledger.advance_turn();
+
+            apply_question_constraints_to_ledger(&mut next_ledger, &req.question);
+
+            let q_trimmed = req.question.trim();
+            if !q_trimmed.is_empty() {
+                next_ledger.objective = if prior_objective.is_empty() {
+                    q_trimmed.to_string()
+                } else {
+                    format!("{prior_objective} | {q_trimmed}")
+                };
+            }
+
+            let cont = crate::scenario::ScenarioContinuationContext {
+                turn_number: next_turn,
+                prior_objective,
+                active_constraints: prior_constraints,
+            };
+            return PreparedScenarioLedger {
+                existing_before_turn: Some((existing_snapshot, prev_raw.clone())),
+                next_ledger,
+                parent_raw_to_store: prev_raw,
+                continuation_ctx: Some(cont),
+            };
+        }
+    }
+
+    let mut fresh =
+        crate::npae::continuation::PromptStateLedger::new(uuid::Uuid::new_v4().to_string());
+    fresh.advance_turn();
+    fresh.objective = req.question.trim().to_string();
+    fresh.locked_axis = Some(crate::npae::continuation::LockedAxis {
+        domain: current_domain_label,
+        perspective: "practitioner".to_string(),
+        intent: "analyze".to_string(),
+        confidence: 1.0,
+    });
+    apply_question_constraints_to_ledger(&mut fresh, &req.question);
+    PreparedScenarioLedger {
+        existing_before_turn: None,
+        next_ledger: fresh,
+        parent_raw_to_store: req.question.clone(),
+        continuation_ctx: None,
+    }
 }
 
 #[cfg(test)]
@@ -340,6 +612,8 @@ mod tests {
             local_chunks: None,
             detail_level: None,
             document_ids,
+            collection_id: None,
+            parent_id: None,
         }
     }
 
@@ -382,5 +656,30 @@ mod tests {
             normalize_document_ids(Some(&[" doc_1 ".to_string()])),
             Some(vec!["doc_1".to_string()])
         );
+    }
+
+    #[test]
+    fn test_validate_scenario_ask_collection_and_parent_ids() {
+        let mut req = base_req(None);
+        req.collection_id = Some("550e8400-e29b-41d4-a716-446655440000".to_string());
+        req.parent_id = Some("ledger_turn-1".to_string());
+        assert!(validate_scenario_ask_request(&req).is_ok());
+
+        // Reject collection_id when data_source is "own"
+        let mut own_col = base_req(None);
+        own_col.data_source = Some("own".to_string());
+        own_col.collection_id = Some("col-1".to_string());
+        assert!(validate_scenario_ask_request(&own_col).is_err());
+
+        // Reject unsafe chars / empty / oversized collection_id
+        for bad in ["", "   ", "../col", "col;drop", &"c".repeat(129)] {
+            let mut bad_col = base_req(None);
+            bad_col.collection_id = Some(bad.to_string());
+            assert!(validate_scenario_ask_request(&bad_col).is_err());
+
+            let mut bad_parent = base_req(None);
+            bad_parent.parent_id = Some(bad.to_string());
+            assert!(validate_scenario_ask_request(&bad_parent).is_err());
+        }
     }
 }

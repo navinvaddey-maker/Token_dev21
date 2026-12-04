@@ -19,7 +19,8 @@ use super::pipeline::{
     ScenarioParser, ScenarioRegularPipeline, ScenarioResponse, ScenarioToolRouter,
 };
 use super::prompt_builder::{
-    classify_query_complexity, DetailLevelOverride, QueryComplexity, ScenarioPromptInput,
+    classify_query_complexity, DetailLevelOverride, QueryComplexity, ScenarioContinuationContext,
+    ScenarioPromptInput,
 };
 use super::registry::{ScenarioDomainRegistry, ScenarioStyleRegistry};
 
@@ -113,6 +114,8 @@ pub struct ScenarioAskInput<'a> {
     pub detail_level: Option<&'a str>,
     /// Optional document ID allowlist scoping Cloud RAG retrieval.
     pub document_ids: Option<&'a [String]>,
+    /// Optional multi-turn `PromptStateLedger` continuation context.
+    pub continuation: Option<&'a ScenarioContinuationContext>,
 }
 
 impl std::fmt::Debug for ScenarioAskInput<'_> {
@@ -296,6 +299,7 @@ impl ScenarioModeRouter {
             data_source,
             detail_level,
             document_ids: None,
+            continuation: None,
         })
         .await
     }
@@ -326,6 +330,7 @@ impl ScenarioModeRouter {
             data_source,
             detail_level,
             document_ids,
+            continuation,
         } = input;
 
         info!("ScenarioModeRouter processing request: mode='{}', domain={:?}, style={:?}, geography={:?}", app_mode, domain_key, style_key, geography);
@@ -480,6 +485,7 @@ impl ScenarioModeRouter {
                             geography,
                             detail_override,
                             complexity,
+                            continuation,
                         },
                         base_namespace,
                         vec![],
@@ -562,6 +568,7 @@ impl ScenarioModeRouter {
                             geography,
                             detail_override,
                             complexity,
+                            continuation,
                         },
                         base_namespace,
                         vec![],
@@ -676,6 +683,42 @@ impl ScenarioModeRouter {
                     }
                 }
 
+                let effective_regular_objective =
+                    match (compressed_objective.as_deref(), continuation) {
+                        (Some(obj), Some(cont)) if !cont.prior_objective.trim().is_empty() => {
+                            let mut parts = vec![format!(
+                                "[Prior Turn {} Context: {}]",
+                                cont.turn_number.saturating_sub(1).max(1),
+                                cont.prior_objective.trim()
+                            )];
+                            if !cont.active_constraints.is_empty() {
+                                parts.push(format!(
+                                    "[Prior Constraints: {}]",
+                                    cont.active_constraints.join("; ")
+                                ));
+                            }
+                            parts.push(obj.to_string());
+                            Some(parts.join(" "))
+                        }
+                        (None, Some(cont)) if !cont.prior_objective.trim().is_empty() => {
+                            let mut parts = vec![format!(
+                                "[Prior Turn {} Context: {}]",
+                                cont.turn_number.saturating_sub(1).max(1),
+                                cont.prior_objective.trim()
+                            )];
+                            if !cont.active_constraints.is_empty() {
+                                parts.push(format!(
+                                    "[Prior Constraints: {}]",
+                                    cont.active_constraints.join("; ")
+                                ));
+                            }
+                            parts.push(question.trim().to_string());
+                            Some(parts.join(" "))
+                        }
+                        (Some(obj), _) => Some(obj.to_string()),
+                        (None, _) => None,
+                    };
+
                 let cached_style = (!style_cfg.prompt_content.is_empty())
                     .then_some(style_cfg.prompt_content.as_str());
                 let mut resp = ScenarioRegularPipeline::run_with_options(
@@ -686,7 +729,7 @@ impl ScenarioModeRouter {
                     searched_ns,
                     compression_mode,
                     cached_style,
-                    compressed_objective.as_deref(),
+                    effective_regular_objective.as_deref(),
                 );
                 if is_own_data {
                     resp.source_badge =
@@ -1075,6 +1118,10 @@ mod tests {
                         status: DocumentStatus::Ready,
                         created_at: now,
                         updated_at: now,
+                        collection_id: None,
+                        effective_date: None,
+                        version_label: None,
+                        supersedes_document_id: None,
                     },
                     "default",
                 )
@@ -1157,6 +1204,7 @@ mod tests {
                 data_source: ScenarioDataSource::Cloud,
                 detail_level: None,
                 document_ids: Some(&filter_ids),
+                continuation: None,
             })
             .await
             .expect("scenario ask with document_ids");
@@ -1179,6 +1227,7 @@ mod tests {
                 data_source: ScenarioDataSource::Cloud,
                 detail_level: None,
                 document_ids: Some(&filter_ids),
+                continuation: None,
             })
             .await
             .expect("regular ask with document_ids");

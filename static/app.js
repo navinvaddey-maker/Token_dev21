@@ -283,6 +283,19 @@ function purgeSensitiveSessionCache() {
     State.lastResult = null;
     State.lastStats = null;
     cachedHistoryRecords = [];
+    if (typeof window !== 'undefined') {
+        window._lastScenarioLedgerId = null;
+        window._lastScenarioResult = null;
+    }
+    const threadBar = document.getElementById('scenario-thread-bar');
+    if (threadBar) threadBar.style.display = 'none';
+    const scenarioSec = document.getElementById('scenario-result-section');
+    if (scenarioSec) scenarioSec.style.display = 'none';
+    const previewBox = document.getElementById('scenario-citation-preview');
+    if (previewBox) {
+        previewBox.style.display = 'none';
+        previewBox.textContent = '';
+    }
     try {
         localStorage.removeItem('tce_token');
         localStorage.removeItem('tce_user_id');
@@ -4209,6 +4222,9 @@ function initStudioDeclarativeEvents() {
         copyScenarioOutput: () => copyScenarioOutput(),
         exportScenarioMarkdown: () => exportScenarioMarkdown(),
         openScenarioVerifyModal: () => openScenarioVerifyModal(),
+        applyScenarioPreset: (arg) => applyScenarioPreset(arg),
+        resetScenarioThread: () => resetScenarioThread(),
+        previewScenarioCitation: (arg) => previewScenarioCitation(arg),
         setHistoryModeFilter: (arg) => setHistoryModeFilter(arg),
         resetHistoryFilters: () => resetHistoryFilters(),
         openAuthModal: () => openAuthModal(),
@@ -4401,7 +4417,13 @@ function handleScenarioModeChange(mode) {
     const qInput = document.getElementById('scenario-query-input');
     const resultSec = document.getElementById('scenario-result-section');
 
-    // Preserve user query text across Regular <-> Scenario mode switches.
+    // Preserve user query text across Regular <-> Scenario mode switches,
+    // but reset active Scenario thread ledger so prior-mode context never bleeds.
+    if (typeof window !== 'undefined') {
+        window._lastScenarioLedgerId = null;
+    }
+    const threadBar = document.getElementById('scenario-thread-bar');
+    if (threadBar) threadBar.style.display = 'none';
     if (resultSec) resultSec.style.display = 'none';
 
     const domainRow = document.getElementById('domain-selector-row');
@@ -4434,6 +4456,11 @@ function handleScenarioModeChange(mode) {
 }
 
 function handleDomainChange(val) {
+    if (typeof window !== 'undefined') {
+        window._lastScenarioLedgerId = null;
+    }
+    const threadBar = document.getElementById('scenario-thread-bar');
+    if (threadBar) threadBar.style.display = 'none';
     const qInput = document.getElementById('scenario-query-input');
     if (qInput) {
         qInput.disabled = !val;
@@ -4463,6 +4490,10 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         }
     }
 
+    if (typeof window !== 'undefined' && window._lastScenarioLedgerId) {
+        payload.parent_id = window._lastScenarioLedgerId;
+    }
+
     if (typeof window !== 'undefined') {
         window._lastOwnDataSourceLabel = null;
     }
@@ -4477,7 +4508,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
                 localResp = await API.localRagRetrieve({
                     query: question,
                     top_k: 5,
-                    file_extensions: ['.pdf', '.docx'],
+                    file_extensions: ['.pdf', '.docx', '.txt', '.md'],
                 });
                 if (typeof window !== 'undefined') {
                     window._lastOwnDataSourceLabel = 'Desktop ONNX Companion';
@@ -4565,6 +4596,23 @@ async function executeScenarioAsk() {
 function renderScenarioResult(resp) {
     if (typeof window !== 'undefined') {
         window._lastScenarioResult = resp;
+        if (resp.ledger_id) {
+            window._lastScenarioLedgerId = resp.ledger_id;
+        }
+    }
+    const threadBar = document.getElementById('scenario-thread-bar');
+    const threadBadge = document.getElementById('scenario-thread-badge');
+    if (threadBar && resp.ledger_id) {
+        threadBar.style.display = 'flex';
+        if (threadBadge) {
+            const turn = resp.continuation_turn || 1;
+            threadBadge.textContent = `Active Thread (Turn ${turn})`;
+        }
+    }
+    const previewBox = document.getElementById('scenario-citation-preview');
+    if (previewBox) {
+        previewBox.style.display = 'none';
+        previewBox.textContent = '';
     }
     const sec = document.getElementById('scenario-result-section');
     const badgeSource = document.getElementById('scenario-badge-source');
@@ -4609,7 +4657,11 @@ function renderScenarioResult(resp) {
     if (resp.citations && resp.citations.length > 0) {
         if (citBox) citBox.style.display = 'block';
         if (citList) {
-            citList.innerHTML = resp.citations.map(c => `<li>${escapeHtml(c)}</li>`).join('');
+            citList.innerHTML = resp.citations.map((c, idx) => {
+                const match = /^\[(F\d+)\]/.exec(String(c));
+                const factId = match ? match[1] : `F${idx + 1}`;
+                return `<li style="margin-bottom: 0.25rem;"><button type="button" class="btn-ghost" data-action="previewScenarioCitation" data-arg="${escapeHtml(factId)}" style="text-align: left; padding: 0.15rem 0.35rem; font-size: 0.82rem; color: var(--body-text); text-decoration: underline dotted;">${escapeHtml(c)}</button></li>`;
+            }).join('');
         }
     } else {
         if (citBox) citBox.style.display = 'none';
@@ -4698,6 +4750,70 @@ function openScenarioVerifyModal() {
         }
     } catch (err) {
         showToast('Failed to open verification modal: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function applyScenarioPreset(domainKey) {
+    try {
+        const presets = {
+            founder_dataroom: 'Audit our pitch deck, financial model, and SAFE/term sheet for ARR, burn, runway, and valuation cap discrepancies. Flag any missing investor KPIs.',
+            academic: 'Build a syllabus-locked exam study brief with key concepts, formulas, edge cases, and 5 active-recall practice questions grounded strictly in my uploaded notes.',
+            policy_legislative: 'Provide a neutral, non-partisan legislative brief summarizing key statutory obligations, effective/sunset dates, fiscal impacts, and any ambiguous or silent provisions.',
+        };
+        const modeSel = document.getElementById('scenario-mode-select');
+        const domainSel = document.getElementById('scenario-domain-select');
+        const qInput = document.getElementById('scenario-query-input');
+        if (modeSel) {
+            modeSel.value = 'Scenario';
+            handleScenarioModeChange('Scenario');
+        }
+        if (typeof window !== 'undefined') {
+            window._lastScenarioLedgerId = null;
+        }
+        const threadBar = document.getElementById('scenario-thread-bar');
+        if (threadBar) threadBar.style.display = 'none';
+        if (domainSel) {
+            domainSel.value = domainKey;
+            if (typeof handleDomainChange === 'function') handleDomainChange(domainKey);
+        }
+        if (qInput) {
+            qInput.disabled = false;
+            qInput.value = presets[domainKey] || '';
+            qInput.focus();
+        }
+    } catch (err) {
+        showToast('Failed to apply preset: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function resetScenarioThread() {
+    try {
+        if (typeof window !== 'undefined') {
+            window._lastScenarioLedgerId = null;
+        }
+        const threadBar = document.getElementById('scenario-thread-bar');
+        if (threadBar) threadBar.style.display = 'none';
+        showToast('Started a fresh Scenario thread.', 'success');
+    } catch (err) {
+        showToast('Failed to reset thread: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function previewScenarioCitation(factId) {
+    try {
+        const previewBox = document.getElementById('scenario-citation-preview');
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        if (!previewBox || !resp || !Array.isArray(resp.grounding_facts)) return;
+        const fact = resp.grounding_facts.find(f => f && f.id === factId);
+        if (!fact) {
+            previewBox.style.display = 'block';
+            previewBox.textContent = `[${factId}] Evidence snippet not available.`;
+            return;
+        }
+        previewBox.style.display = 'block';
+        previewBox.textContent = `[${fact.id}] Grounding Evidence:\n${fact.text}`;
+    } catch (err) {
+        showToast('Failed to preview citation: ' + (err?.message || 'Unknown error'), 'error');
     }
 }
 

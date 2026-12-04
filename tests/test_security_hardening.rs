@@ -274,6 +274,10 @@ async fn test_rag_store_enforces_tenant_isolation() {
         status: DocumentStatus::Ready,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
+        collection_id: None,
+        effective_date: None,
+        version_label: None,
+        supersedes_document_id: None,
     };
     store
         .insert_document_with_tenant(&doc, "tenant_a")

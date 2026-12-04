@@ -6,7 +6,24 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-// ── Document ───────────────────────────────────────────────────────────────
+// ── Document & Collection ──────────────────────────────────────────────────
+
+/// Represents a user-scoped RAG document collection/data-room within a tenant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RagCollection {
+    /// Unique collection identifier (UUID).
+    pub id: String,
+    /// Owning tenant identifier.
+    pub tenant_id: String,
+    /// Owning user identifier.
+    pub user_id: String,
+    /// Human-readable collection name (unique per `(tenant_id, user_id)`).
+    pub name: String,
+    /// Optional default scenario domain key associated with this collection.
+    pub default_domain: Option<String>,
+    /// Creation timestamp (UTC).
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
 
 /// Represents an uploaded PDF document in the RAG system.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +38,18 @@ pub struct RagDocument {
     pub status: DocumentStatus,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    /// Optional collection identifier grouping this document into a user collection.
+    #[serde(default)]
+    pub collection_id: Option<String>,
+    /// Optional bitemporal effective date (`YYYY-MM-DD`).
+    #[serde(default)]
+    pub effective_date: Option<String>,
+    /// Optional human-readable version label (e.g. `"v1.2"`, `"Amended 2026"`).
+    #[serde(default)]
+    pub version_label: Option<String>,
+    /// Optional identifier of an older document superseded by this version.
+    #[serde(default)]
+    pub supersedes_document_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

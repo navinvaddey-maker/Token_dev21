@@ -756,9 +756,13 @@
                                             <select id="scenario-domain-select" class="tc-select"
                                                 data-change="handleDomainChange">
                                                 <option value="" disabled selected>-- Select Domain --</option>
+                                                <option value="founder_dataroom">Founder Data Room</option>
+                                                <option value="policy_legislative">Policy &amp; Legislative</option>
+                                                <option value="academic">Academic &amp; Study</option>
                                                 <option value="legal">Legal</option>
                                                 <option value="business">Business</option>
                                                 <option value="finance">Finance</option>
+                                                <option value="general">General Documents</option>
                                             </select>
                                             <div class="select-chevron" aria-hidden="true">▼</div>
                                         </div>
@@ -769,9 +773,14 @@
                                         <div class="select-wrap">
                                             <select id="scenario-geography-select" class="tc-select">
                                                 <option value="">Any Region</option>
-                                                <option value="india">India</option>
+                                                <option value="eu">European Union (EU)</option>
                                                 <option value="us">United States</option>
+                                                <option value="us_federal">United States — Federal</option>
+                                                <option value="us_state">United States — State</option>
+                                                <option value="india">India</option>
                                                 <option value="uk">United Kingdom</option>
+                                                <option value="singapore">Singapore</option>
+                                                <option value="global">Global / Multi-Jurisdiction</option>
                                             </select>
                                             <div class="select-chevron" aria-hidden="true">▼</div>
                                         </div>
@@ -794,6 +803,19 @@
                                 </div>
                                 <div class="helper-text" id="mode-helper" style="margin-bottom: 0.75rem;">Regular mode
                                     queries internal knowledge base with customized output styles &amp; citations.</div>
+
+                                <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.65rem;">
+                                    <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
+                                        <span style="font-size: 0.74rem; color: var(--text-muted);">Quick Start:</span>
+                                        <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="founder_dataroom" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Founder Diligence</button>
+                                        <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="academic" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Student Exam Prep</button>
+                                        <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="policy_legislative" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Policy Bill Brief</button>
+                                    </div>
+                                    <div id="scenario-thread-bar" style="display: none; align-items: center; gap: 0.4rem;">
+                                        <span class="badge badge-accent" id="scenario-thread-badge" style="font-size: 0.72rem;">Active Thread</span>
+                                        <button type="button" class="copy-btn" data-action="resetScenarioThread" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;">New Thread</button>
+                                    </div>
+                                </div>
 
                                 <div class="form-row">
                                     <label for="scenario-query-input" class="section-label">Query / Intake</label>
@@ -842,10 +864,11 @@
                                     </div>
 
                                     <div id="scenario-citations-box" style="margin-top: 1rem; display: none;">
-                                        <div class="section-label">Retrieved Internal Citations</div>
+                                        <div class="section-label">Retrieved Internal Citations (Click to Preview Evidence)</div>
                                         <ul id="scenario-citations-list"
                                             style="margin: 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--text-muted);">
                                         </ul>
+                                        <div id="scenario-citation-preview" style="display: none; margin-top: 0.65rem; padding: 0.75rem 0.9rem; border-radius: 0.5rem; border: 1px solid var(--copy-border); background: var(--tag-bg); font-size: 0.8rem; white-space: pre-wrap; color: var(--body-text);"></div>
                                     </div>
 
                                     <!-- Aggressive Compression Conversion Action -->

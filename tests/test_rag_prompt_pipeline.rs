@@ -153,6 +153,10 @@ async fn test_2_retrieval_dedup_diversity_comparison_and_sibling_expansion() {
                 status: DocumentStatus::Ready,
                 created_at: now,
                 updated_at: now,
+                collection_id: None,
+                effective_date: None,
+                version_label: None,
+                supersedes_document_id: None,
             })
             .await
             .expect("insert doc");
@@ -285,6 +289,8 @@ async fn test_2_retrieval_dedup_diversity_comparison_and_sibling_expansion() {
             source_file: "alpha.pdf".into(),
             file_extension: ".pdf".into(),
             sha256: "ha".into(),
+            mtime_secs: None,
+            file_size: None,
             chunks: vec![token_compress_engine::rag::local::IndexedLocalChunk {
                 chunk_index: 0,
                 page_number: 1,
@@ -302,6 +308,8 @@ async fn test_2_retrieval_dedup_diversity_comparison_and_sibling_expansion() {
             source_file: "beta.docx".into(),
             file_extension: ".docx".into(),
             sha256: "hb".into(),
+            mtime_secs: None,
+            file_size: None,
             chunks: vec![token_compress_engine::rag::local::IndexedLocalChunk {
                 chunk_index: 0,
                 page_number: 1,

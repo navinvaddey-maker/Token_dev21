@@ -303,14 +303,161 @@
       ]
     },
     {
+      "key": "founder_dataroom",
+      "label": "Founder Data Room",
+      "schema_class": "Scenario_Model_Founder_Dataroom",
+      "parser": "founder_dataroom_parser_v1",
+      "gap_check_rules": ["kpi_completeness", "cap_table_consistency"],
+      "rag_namespace": "business_strategy",
+      "min_similarity": 0.40,
+      "tool_allowlist": ["internal_citation_indexer", "internal_metric_extractor"],
+      "output_contract": "founder_dataroom_brief",
+      "disclaimer_text": "DISCLAIMER: Founder data room diligence synthesis derived strictly from uploaded internal materials; verify financials and cap table terms prior to investor distribution.",
+      "document_domain_aliases": ["business", "finance", "legal", "general"],
+      "gap_rule_specs": [
+        {
+          "id": "kpi_completeness",
+          "description": "Core operating KPIs (ARR/MRR, burn rate, runway, or margin) not specified for investor diligence",
+          "applicability": "when_triggers_present",
+          "trigger_terms": [
+            "fundraising",
+            "investor",
+            "board",
+            "update",
+            "burn",
+            "runway",
+            "arr",
+            "mrr",
+            "metrics"
+          ],
+          "satisfaction_terms": [
+            "arr",
+            "mrr",
+            "burn",
+            "runway",
+            "nrr",
+            "churn",
+            "revenue",
+            "margin"
+          ],
+          "satisfied_by_geography": false,
+          "satisfied_by_context": true,
+          "severity": "medium",
+          "min_words": 0
+        },
+        {
+          "id": "cap_table_consistency",
+          "description": "Cap table, valuation cap, or dilution parameters not specified for equity/SAFE review",
+          "applicability": "when_triggers_present",
+          "trigger_terms": [
+            "safe",
+            "cap table",
+            "dilution",
+            "valuation",
+            "term sheet",
+            "option pool"
+          ],
+          "satisfaction_terms": [
+            "valuation",
+            "cap",
+            "dilution",
+            "equity",
+            "shares",
+            "vesting",
+            "post-money",
+            "pre-money"
+          ],
+          "satisfied_by_geography": false,
+          "satisfied_by_context": true,
+          "severity": "medium",
+          "min_words": 0
+        }
+      ]
+    },
+    {
+      "key": "policy_legislative",
+      "label": "Policy & Legislative",
+      "schema_class": "Scenario_Model_Policy_Legislative",
+      "parser": "policy_legislative_parser_v1",
+      "gap_check_rules": ["jurisdiction_authority_check", "effective_date_version_check"],
+      "rag_namespace": "legal_docs",
+      "min_similarity": 0.42,
+      "tool_allowlist": ["internal_citation_indexer", "internal_metric_extractor"],
+      "output_contract": "policy_legislative_brief",
+      "disclaimer_text": "DISCLAIMER: Neutral non-partisan policy and legislative brief derived strictly from provided texts; never extrapolate unstated legislative intent.",
+      "document_domain_aliases": ["legal", "policy", "legislation", "government", "general"],
+      "gap_rule_specs": [
+        {
+          "id": "jurisdiction_authority_check",
+          "description": "Enacting jurisdiction, legislative body, or statutory authority not specified",
+          "applicability": "exclude_on_lookup",
+          "severity": "medium",
+          "trigger_terms": [],
+          "satisfaction_terms": [
+            "eu",
+            "federal",
+            "state",
+            "parliament",
+            "congress",
+            "ministry",
+            "agency",
+            "statute",
+            "act",
+            "bill",
+            "india",
+            "us",
+            "uk",
+            "singapore",
+            "jurisdiction",
+            "regulation"
+          ],
+          "satisfied_by_geography": true,
+          "satisfied_by_context": true,
+          "min_words": 0
+        },
+        {
+          "id": "effective_date_version_check",
+          "description": "Effective date, enactment status, version, or sunset schedule not specified",
+          "applicability": "when_triggers_present",
+          "severity": "medium",
+          "trigger_terms": [
+            "bill",
+            "amendment",
+            "statute",
+            "repeal",
+            "effective",
+            "sunset",
+            "enacted",
+            "regulation"
+          ],
+          "satisfaction_terms": [
+            "effective",
+            "enacted",
+            "date",
+            "version",
+            "amendment",
+            "2024",
+            "2025",
+            "2026",
+            "2027",
+            "2028",
+            "sunset"
+          ],
+          "satisfied_by_geography": false,
+          "satisfied_by_context": true,
+          "min_words": 0
+        }
+      ]
+    },
+    {
       "key": "academic",
       "label": "Academic & Study",
       "schema_class": "Scenario_Model_Academic",
       "parser": "academic_parser_v1",
-      "gap_check_rules": ["scope_clarity_check"],
+      "gap_check_rules": ["scope_clarity_check", "citation_style_check"],
       "rag_namespace": "academic_notes",
       "min_similarity": 0.40,
-      "tool_allowlist": ["internal_citation_indexer"],
+      "tool_allowlist": ["internal_citation_indexer", "internal_metric_extractor"],
       "output_contract": "adaptive_academic",
       "disclaimer_text": "NOTE: Study and research synthesis derived strictly from your provided course notes and reference materials.",
       "document_domain_aliases": ["academic", "education", "research", "science", "general"],
@@ -323,6 +470,32 @@
           "min_words": 4,
           "trigger_terms": [],
           "satisfaction_terms": [],
+          "satisfied_by_geography": false,
+          "satisfied_by_context": true
+        },
+        {
+          "id": "citation_style_check",
+          "description": "Target citation or bibliography style (APA, MLA, Chicago, IEEE, BibTeX, Harvard) not specified",
+          "applicability": "when_triggers_present",
+          "severity": "low",
+          "min_words": 0,
+          "trigger_terms": [
+            "thesis",
+            "essay",
+            "bibliography",
+            "citation",
+            "paper",
+            "rubric"
+          ],
+          "satisfaction_terms": [
+            "apa",
+            "mla",
+            "chicago",
+            "ieee",
+            "bibtex",
+            "harvard",
+            "citation"
+          ],
           "satisfied_by_geography": false,
           "satisfied_by_context": true
         }

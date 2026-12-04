@@ -13,7 +13,7 @@ mod scenario;
 use axum::{
     extract::DefaultBodyLimit,
     middleware as axum_middleware,
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 
@@ -49,6 +49,18 @@ fn build_protected_routes(state: &AppState, user_limiter: RateLimiter) -> Router
         .route(
             "/api/rag/documents/:id",
             get(rag::rag_get_document).delete(rag::rag_delete_document),
+        )
+        .route(
+            "/api/rag/documents/:id/metadata",
+            patch(rag::rag_update_document_metadata),
+        )
+        .route(
+            "/api/rag/collections",
+            get(rag::rag_list_collections).post(rag::rag_create_collection),
+        )
+        .route(
+            "/api/rag/collections/:id",
+            delete(rag::rag_delete_collection),
         )
         .route("/api/rag/search", get(rag::rag_search))
         .route("/api/v1/compress", post(npae::npae_compress))

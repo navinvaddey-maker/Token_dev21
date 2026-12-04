@@ -10,9 +10,11 @@ use super::types::{
 
 /// Resolves the FastEmbed cache directory deterministically, checking:
 /// 1. `FASTEMBED_CACHE_DIR` environment variable
-/// 2. `CARGO_MANIFEST_DIR/.fastembed_cache`
-/// 3. Current directory or parent directories containing `.fastembed_cache`
-/// 4. Default fallback to `.fastembed_cache`
+/// 2. Runtime `CARGO_MANIFEST_DIR/.fastembed_cache`
+/// 3. Compile-time `option_env!("CARGO_MANIFEST_DIR")/.fastembed_cache`
+/// 4. Executable directory and parent directories containing `.fastembed_cache`
+/// 5. Current directory or parent directories containing `.fastembed_cache`
+/// 6. Default fallback to `.fastembed_cache`
 fn resolve_fastembed_cache_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("FASTEMBED_CACHE_DIR") {
         if !dir.trim().is_empty() {
@@ -24,6 +26,24 @@ fn resolve_fastembed_cache_dir() -> PathBuf {
         let manifest_cache = PathBuf::from(manifest_dir).join(".fastembed_cache");
         if manifest_cache.exists() {
             return manifest_cache;
+        }
+    }
+
+    if let Some(compile_manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let manifest_cache = PathBuf::from(compile_manifest_dir).join(".fastembed_cache");
+        if manifest_cache.exists() {
+            return manifest_cache;
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        let mut curr_opt = exe_path.parent();
+        while let Some(curr) = curr_opt {
+            let candidate = curr.join(".fastembed_cache");
+            if candidate.exists() {
+                return candidate;
+            }
+            curr_opt = curr.parent();
         }
     }
 

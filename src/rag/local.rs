@@ -1,8 +1,10 @@
 //! Local offline-first RAG engine (`src/rag/local.rs`).
 //!
 //! Implements `ARCHITECTURE.md` §2.1 (Ask RAG Data Source Boundary — Own Data):
-//! - Incremental folder indexing using SHA-256 file hashes persisted locally in JSON.
-//! - Local-only extraction for `.pdf` (`pdf-extract`) and `.docx` (`zip` + `xml-rs`).
+//! - Incremental folder indexing using `(mtime_secs, file_size)` fast-path + SHA-256
+//!   deduplication persisted locally in `.rag_local_index.json`.
+//! - Local-only extraction for `.pdf` (`pdf-extract`), `.docx` (`zip` + `xml-rs`),
+//!   and UTF-8 `.txt`/`.md` documents, bounded by 50 MiB raw size and 20 MiB extracted text.
 //! - Hybrid search combining `all-MiniLM-L6-v2` ONNX embeddings (`EmbeddingEngine`)
 //!   with BM25 lexical scoring via Reciprocal Rank Fusion (RRF, `k = 60.0`).
 //! - Strict JSON IPC request/response contracts with zero cloud egress.
@@ -19,14 +21,21 @@ use xml::reader::{EventReader, XmlEvent};
 use zip::ZipArchive;
 
 use super::embeddings::{cosine_similarity, EmbeddingEngine};
-use super::types::{SourceReliability, VerificationStatus, DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM};
+use super::types::{
+    SourceReliability, VerificationStatus, DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM,
+    HASH_FALLBACK_EMBEDDING_MODEL,
+};
 use crate::utils::chunker::{ChunkingOptions, OryxTextChunker};
 use crate::utils::{hash::OryxHasher, math::OryxVectorMath};
 
 /// Maximum supported local document size (50 MiB).
 pub const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum allowed extracted text size (20 MiB) before chunking and embedding.
+pub const MAX_EXTRACTED_TEXT_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum allowed decompressed size for `word/document.xml` (16 MiB) to prevent decompression bombs.
 pub const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
+/// Default supported local document extensions.
+pub const DEFAULT_LOCAL_EXTENSIONS: [&str; 4] = [".pdf", ".docx", ".txt", ".md"];
 /// Default index filename stored inside the watched folder.
 pub const DEFAULT_INDEX_FILENAME: &str = ".rag_local_index.json";
 
@@ -52,7 +61,10 @@ fn default_top_k() -> usize {
 }
 
 fn default_extensions() -> Vec<String> {
-    vec![".pdf".to_string(), ".docx".to_string()]
+    DEFAULT_LOCAL_EXTENSIONS
+        .iter()
+        .map(|ext| (*ext).to_string())
+        .collect()
 }
 
 /// Strict JSON IPC request accepted by `POST http://127.0.0.1:49152/retrieve` and `--stdin`.
@@ -64,7 +76,7 @@ pub struct LocalRetrieveRequest {
     /// Maximum number of top chunks to return (clamped to `1..=50`).
     #[serde(default = "default_top_k")]
     pub top_k: usize,
-    /// Allowed file extensions (supported: `.pdf`, `.docx`).
+    /// Allowed file extensions (supported: `.pdf`, `.docx`, `.txt`, `.md`).
     #[serde(default = "default_extensions")]
     pub file_extensions: Vec<String>,
 }
@@ -158,10 +170,16 @@ pub struct LocalIndexStore {
 pub struct IndexedLocalFile {
     /// Relative path inside the watched folder.
     pub source_file: String,
-    /// Lowercase file extension (`.pdf` or `.docx`).
+    /// Lowercase file extension (`.pdf`, `.docx`, `.txt`, or `.md`).
     pub file_extension: String,
     /// Hex-encoded SHA-256 digest of raw file bytes.
     pub sha256: String,
+    /// Last-modified UNIX timestamp in whole seconds from filesystem metadata.
+    #[serde(default)]
+    pub mtime_secs: Option<u64>,
+    /// Raw file size in bytes at the time of indexing.
+    #[serde(default)]
+    pub file_size: Option<u64>,
     /// Extracted and embedded chunks belonging to this file.
     pub chunks: Vec<IndexedLocalChunk>,
 }
@@ -238,6 +256,17 @@ impl LocalIndexStore {
         }
         let raw = fs::read_to_string(index_path)?;
         let parsed: Self = serde_json::from_str(&raw)?;
+        if parsed.embedding_dim == EMBEDDING_DIM
+            && parsed.embedding_model == DEFAULT_EMBEDDING_MODEL
+            && expected_model == HASH_FALLBACK_EMBEDDING_MODEL
+        {
+            tracing::warn!(
+                found_model = %parsed.embedding_model,
+                active_model = %expected_model,
+                "Active engine is in hash fallback mode; preserving existing neural local index on disk and skipping dense scoring"
+            );
+            return Ok(parsed);
+        }
         if parsed.embedding_model != expected_model || parsed.embedding_dim != EMBEDDING_DIM {
             tracing::warn!(
                 found_model = %parsed.embedding_model,
@@ -299,8 +328,23 @@ impl LocalIndexStore {
         let mut summary = SyncSummary::default();
         let mut dirty = false;
 
-        // FIX: C2 — Stamp active embedding model and purge stale vectors if engine mode changed.
+        // FIX: C2 / H1 — Preserve an existing neural index on disk if the engine fell back to hash mode;
+        // otherwise stamp active embedding model and purge stale vectors on model upgrade/dim change.
         let active_model = embeddings.active_model_name();
+        if self.embedding_dim == EMBEDDING_DIM
+            && self.embedding_model == DEFAULT_EMBEDDING_MODEL
+            && active_model == HASH_FALLBACK_EMBEDDING_MODEL
+        {
+            tracing::warn!(
+                stored_model = %self.embedding_model,
+                active_model = %active_model,
+                "Preserving existing neural local index while active engine is in hash fallback mode; skipping sync overwrite"
+            );
+            return Ok(SyncSummary {
+                skipped_unchanged: self.files.len(),
+                ..Default::default()
+            });
+        }
         if self.embedding_model != active_model || self.embedding_dim != EMBEDDING_DIM {
             tracing::warn!(
                 previous_model = %self.embedding_model,
@@ -348,6 +392,26 @@ impl LocalIndexStore {
                 continue;
             }
 
+            let file_size = Some(meta.len());
+            let mtime_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+
+            // ARCH: §2.1 — Fast-path skips disk reads and SHA-256 hashing on periodic polls
+            // when both filesystem `mtime_secs` and `file_size` match the persisted index.
+            if let Some(existing) = self.files.get(&rel_path) {
+                if existing.mtime_secs.is_some()
+                    && existing.file_size.is_some()
+                    && existing.mtime_secs == mtime_secs
+                    && existing.file_size == file_size
+                {
+                    summary.skipped_unchanged += 1;
+                    continue;
+                }
+            }
+
             let bytes = match fs::read(&full_path) {
                 Ok(b) => b,
                 Err(err) => {
@@ -358,8 +422,13 @@ impl LocalIndexStore {
             };
             let hash = compute_sha256_hex(&bytes);
 
-            if let Some(existing) = self.files.get(&rel_path) {
+            if let Some(existing) = self.files.get_mut(&rel_path) {
                 if existing.sha256 == hash {
+                    if existing.mtime_secs != mtime_secs || existing.file_size != file_size {
+                        existing.mtime_secs = mtime_secs;
+                        existing.file_size = file_size;
+                        dirty = true;
+                    }
                     summary.skipped_unchanged += 1;
                     continue;
                 }
@@ -384,6 +453,8 @@ impl LocalIndexStore {
                         source_file: rel_path,
                         file_extension: ext,
                         sha256: hash,
+                        mtime_secs,
+                        file_size,
                         chunks: Vec::new(),
                     },
                 );
@@ -425,6 +496,8 @@ impl LocalIndexStore {
                     source_file: rel_path,
                     file_extension: ext,
                     sha256: hash,
+                    mtime_secs,
+                    file_size,
                     chunks: indexed_chunks,
                 },
             );
@@ -721,7 +794,7 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     OryxHasher::compute_sha256_hex_digest(bytes)
 }
 
-/// Normalizes and validates requested file extensions (`.pdf`, `.docx`).
+/// Normalizes and validates requested file extensions (`.pdf`, `.docx`, `.txt`, `.md`).
 fn normalize_extensions(exts: &[String]) -> Result<HashSet<String>, LocalRagError> {
     if exts.is_empty() {
         return Ok(default_extensions().into_iter().collect());
@@ -734,21 +807,18 @@ fn normalize_extensions(exts: &[String]) -> Result<HashSet<String>, LocalRagErro
         } else {
             format!(".{lower}")
         };
-        match normalized.as_str() {
-            ".pdf" | ".docx" => {
-                out.insert(normalized);
-            }
-            other => {
-                return Err(LocalRagError::Validation(format!(
-                    "unsupported file extension '{other}'; allowed: .pdf, .docx"
-                )));
-            }
+        if DEFAULT_LOCAL_EXTENSIONS.contains(&normalized.as_str()) {
+            out.insert(normalized);
+        } else {
+            return Err(LocalRagError::Validation(format!(
+                "unsupported file extension '{normalized}'; allowed: .pdf, .docx, .txt, .md"
+            )));
         }
     }
     Ok(out)
 }
 
-/// Recursively discovers `.pdf` and `.docx` files inside `root`, skipping hidden entries.
+/// Recursively discovers `.pdf`, `.docx`, `.txt`, and `.md` files inside `root`, skipping hidden entries.
 fn discover_supported_files(root: &Path) -> Result<Vec<(String, String, PathBuf)>, LocalRagError> {
     let mut results = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -776,7 +846,7 @@ fn discover_supported_files(root: &Path) -> Result<Vec<(String, String, PathBuf)
                 Some(e) => format!(".{}", e.to_ascii_lowercase()),
                 None => continue,
             };
-            if ext != ".pdf" && ext != ".docx" {
+            if !DEFAULT_LOCAL_EXTENSIONS.contains(&ext.as_str()) {
                 continue;
             }
             let rel = path
@@ -792,22 +862,87 @@ fn discover_supported_files(root: &Path) -> Result<Vec<(String, String, PathBuf)
     Ok(results)
 }
 
-/// Extracts text pages from `.pdf` or `.docx` bytes completely offline.
+/// Extracts text pages from `.pdf`, `.docx`, `.txt`, or `.md` bytes completely offline,
+/// enforcing [`MAX_LOCAL_FILE_BYTES`] (50 MiB) and [`MAX_EXTRACTED_TEXT_BYTES`] (20 MiB).
 ///
 /// # Errors
-/// Returns `LocalRagError::Extraction` if parsing fails.
+/// Returns `LocalRagError::Extraction` if parsing fails, the input is oversized, or UTF-8 decoding fails.
 pub fn extract_document_pages(
     ext: &str,
     bytes: &[u8],
     display_path: &str,
 ) -> Result<Vec<String>, LocalRagError> {
-    match ext {
-        ".pdf" => extract_pdf_pages(bytes, display_path),
-        ".docx" => extract_docx_pages(bytes, display_path),
-        other => Err(LocalRagError::Extraction {
+    if bytes.len() as u64 > MAX_LOCAL_FILE_BYTES {
+        return Err(LocalRagError::Extraction {
             path: display_path.to_string(),
-            reason: format!("unsupported extension '{other}'"),
-        }),
+            reason: format!(
+                "file size ({} bytes) exceeds maximum allowed limit of {} bytes",
+                bytes.len(),
+                MAX_LOCAL_FILE_BYTES
+            ),
+        });
+    }
+
+    let pages = match ext {
+        ".pdf" => extract_pdf_pages(bytes, display_path)?,
+        ".docx" => extract_docx_pages(bytes, display_path)?,
+        ".txt" | ".md" => extract_plain_text_pages(bytes, display_path)?,
+        other => {
+            return Err(LocalRagError::Extraction {
+                path: display_path.to_string(),
+                reason: format!("unsupported extension '{other}'"),
+            });
+        }
+    };
+
+    let total_text_bytes: usize = pages.iter().map(String::len).sum();
+    if total_text_bytes > MAX_EXTRACTED_TEXT_BYTES {
+        return Err(LocalRagError::Extraction {
+            path: display_path.to_string(),
+            reason: format!(
+                "extracted text size ({total_text_bytes} bytes) exceeds maximum allowed limit of {MAX_EXTRACTED_TEXT_BYTES} bytes"
+            ),
+        });
+    }
+
+    Ok(pages)
+}
+
+/// Extracts normalized text from UTF-8 `.txt` or `.md` document bytes.
+///
+/// # Errors
+/// Returns `LocalRagError::Extraction` if the file contains NUL bytes, exceeds
+/// [`MAX_EXTRACTED_TEXT_BYTES`], or is not valid UTF-8.
+fn extract_plain_text_pages(
+    bytes: &[u8],
+    display_path: &str,
+) -> Result<Vec<String>, LocalRagError> {
+    if bytes.len() > MAX_EXTRACTED_TEXT_BYTES {
+        return Err(LocalRagError::Extraction {
+            path: display_path.to_string(),
+            reason: format!(
+                "text file size ({} bytes) exceeds maximum allowed extracted text limit of {} bytes",
+                bytes.len(),
+                MAX_EXTRACTED_TEXT_BYTES
+            ),
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(LocalRagError::Extraction {
+            path: display_path.to_string(),
+            reason: "binary NUL byte detected in text document".to_string(),
+        });
+    }
+    let raw_utf8 = std::str::from_utf8(bytes).map_err(|e| LocalRagError::Extraction {
+        path: display_path.to_string(),
+        reason: format!("invalid UTF-8 text: {e}"),
+    })?;
+    let without_bom = raw_utf8.trim_start_matches('\u{FEFF}');
+    let normalized = normalize_page_preserving_lines(without_bom);
+    if normalized.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Ok(vec![normalized])
     }
 }
 
@@ -1224,6 +1359,8 @@ mod tests {
                 source_file: "alpha_contract.pdf".to_string(),
                 file_extension: ".pdf".to_string(),
                 sha256: "h_alpha".to_string(),
+                mtime_secs: None,
+                file_size: None,
                 chunks: vec![
                     IndexedLocalChunk {
                         chunk_index: 0,
@@ -1252,6 +1389,8 @@ mod tests {
                 source_file: "beta_summary.docx".to_string(),
                 file_extension: ".docx".to_string(),
                 sha256: "h_beta".to_string(),
+                mtime_secs: None,
+                file_size: None,
                 chunks: vec![IndexedLocalChunk {
                     chunk_index: 0,
                     page_number: 1,
@@ -1325,5 +1464,148 @@ mod tests {
         assert_eq!(chunk.section_title, None);
         assert_eq!(chunk.source_reliability, None);
         assert_eq!(chunk.verification_status, None);
+        assert_eq!(parsed.files["doc.pdf"].mtime_secs, None);
+        assert_eq!(parsed.files["doc.pdf"].file_size, None);
+    }
+
+    #[test]
+    fn txt_and_md_indexing_and_mtime_size_fast_path_skip() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("local_rag_txt_md_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("create temp_dir");
+        let index_path = temp_dir.join(DEFAULT_INDEX_FILENAME);
+        let md_path = temp_dir.join("deal_memo.md");
+        let txt_path = temp_dir.join("covenants.txt");
+
+        fs::write(
+            &md_path,
+            "# Deal Valuation\nSeries B pre-money valuation is $120M with a 15% option pool.",
+        )
+        .expect("write md");
+        fs::write(
+            &txt_path,
+            "Debt service coverage ratio covenant requires at least 1.35x quarterly.",
+        )
+        .expect("write txt");
+
+        let engine = EmbeddingEngine::new();
+        let mut store = LocalIndexStore::load_or_empty(&index_path).expect("load empty");
+        let s1 = store
+            .sync_folder(&temp_dir, &index_path, &engine)
+            .expect("initial sync");
+        assert_eq!(s1.indexed, 2);
+        assert_eq!(s1.skipped_unchanged, 0);
+
+        let md_entry = store.files.get("deal_memo.md").expect("md indexed");
+        assert_eq!(md_entry.file_extension, ".md");
+        assert!(md_entry.mtime_secs.is_some());
+        assert!(md_entry.file_size.is_some());
+
+        let txt_entry = store.files.get("covenants.txt").expect("txt indexed");
+        assert_eq!(txt_entry.file_extension, ".txt");
+        assert!(txt_entry.mtime_secs.is_some());
+        assert!(txt_entry.file_size.is_some());
+
+        // Sentinel test: mutate stored sha256 without changing disk mtime/file_size.
+        // Because the fast-path checks (mtime_secs, file_size) before reading/hashing,
+        // sync_folder must skip reading & hashing and leave the sentinel sha256 intact.
+        store
+            .files
+            .get_mut("covenants.txt")
+            .expect("txt entry")
+            .sha256 = "sentinel_unhashed".to_string();
+
+        let s2 = store
+            .sync_folder(&temp_dir, &index_path, &engine)
+            .expect("fast-path sync");
+        assert_eq!(s2.indexed, 0);
+        assert_eq!(s2.skipped_unchanged, 2);
+        assert_eq!(store.files["covenants.txt"].sha256, "sentinel_unhashed");
+
+        // Retrieval across .md and .txt works and respects extension filters.
+        let md_only = store
+            .retrieve(
+                &LocalRetrieveRequest {
+                    query: "Series B pre-money valuation".to_string(),
+                    top_k: 5,
+                    file_extensions: vec![".md".to_string()],
+                },
+                &engine,
+            )
+            .expect("md retrieve");
+        assert_eq!(md_only.chunks.len(), 1);
+        assert_eq!(md_only.chunks[0].source_file, "deal_memo.md");
+        assert_eq!(
+            md_only.chunks[0].section_title.as_deref(),
+            Some("Deal Valuation")
+        );
+
+        // Modifying file_size triggers re-reading, re-hashing, and re-indexing.
+        fs::write(
+            &txt_path,
+            "Debt service coverage ratio covenant requires at least 1.50x quarterly per amendment.",
+        )
+        .expect("update txt");
+        let s3 = store
+            .sync_folder(&temp_dir, &index_path, &engine)
+            .expect("updated sync");
+        assert_eq!(s3.indexed, 1);
+        assert_eq!(s3.skipped_unchanged, 1);
+        assert_ne!(store.files["covenants.txt"].sha256, "sentinel_unhashed");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn extract_document_pages_rejects_oversized_text_and_binary_nul() {
+        let binary_res = extract_document_pages(".txt", b"hello\0world", "bad.txt");
+        assert!(matches!(binary_res, Err(LocalRagError::Extraction { .. })));
+
+        let oversized = vec![b'a'; MAX_EXTRACTED_TEXT_BYTES + 1];
+        let over_res = extract_document_pages(".md", &oversized, "huge.md");
+        assert!(matches!(over_res, Err(LocalRagError::Extraction { .. })));
+    }
+
+    #[test]
+    fn load_or_empty_preserves_neural_index_when_fallback_hash_expected() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("local_preserve_neural_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let index_path = temp_dir.join(DEFAULT_INDEX_FILENAME);
+
+        let mut neural_store = LocalIndexStore {
+            embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
+            embedding_dim: EMBEDDING_DIM,
+            ..LocalIndexStore::default()
+        };
+        neural_store.files.insert(
+            "brief.md".to_string(),
+            IndexedLocalFile {
+                source_file: "brief.md".to_string(),
+                file_extension: ".md".to_string(),
+                sha256: "abc".to_string(),
+                mtime_secs: Some(1),
+                file_size: Some(42),
+                chunks: vec![IndexedLocalChunk {
+                    chunk_index: 0,
+                    page_number: 1,
+                    content: "Preserved neural chunk".to_string(),
+                    embedding: vec![0.1; EMBEDDING_DIM],
+                    section_title: None,
+                    source_reliability: None,
+                    verification_status: None,
+                }],
+            },
+        );
+        neural_store.save_atomic(&index_path).expect("save neural");
+
+        let loaded =
+            LocalIndexStore::load_or_empty_for_model(&index_path, HASH_FALLBACK_EMBEDDING_MODEL)
+                .expect("load preserving neural");
+        assert_eq!(loaded.embedding_model, DEFAULT_EMBEDDING_MODEL);
+        assert_eq!(loaded.files.len(), 1);
+        assert!(loaded.files.contains_key("brief.md"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -720,6 +720,10 @@ async fn seed_eval_cloud_document(
         status: spec.status,
         created_at: now,
         updated_at: now,
+        collection_id: None,
+        effective_date: None,
+        version_label: None,
+        supersedes_document_id: None,
     };
     assert!(
         store
