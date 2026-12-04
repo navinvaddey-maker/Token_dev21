@@ -2662,6 +2662,226 @@ async function runTestSuite() {
         if (railBtn16) railBtn16.setAttribute('aria-expanded', prevRailState16 ? 'false' : 'true');
     }
 
+    // =========================================================================
+    // Suite 17: About Us Dual-Persona Interactive Page & Studio Link
+    // =========================================================================
+    console.log('\n--- Suite 17: About Us Dual-Persona Interactive Page & Studio Link ---');
+    {
+        // 17.1 Studio #about-link and Axum /about route registration
+        const aboutLink = doc.getElementById('about-link');
+        const mainRsPath = path.resolve(__dirname, '../src/main.rs');
+        const mainRs = fs.readFileSync(mainRsPath, 'utf8');
+        assert(
+            aboutLink !== null &&
+            aboutLink.getAttribute('href') === '/about.html' &&
+            /\.route_service\(\s*"\/about"\s*,\s*ServeFile::new\(\s*"static\/about\.html"\s*\)\s*\)/.test(mainRs),
+            'Suite 17: static/index.html contains #about-link -> /about.html and src/main.rs registers /about via ServeFile::new("static/about.html")'
+        );
+
+        // 17.2 Static CSP, zero innerHTML, zero decorative emojis, and motion CSS checks
+        const aboutHtmlPath = path.resolve(__dirname, '../static/about.html');
+        const aboutCssPath = path.resolve(__dirname, '../static/styles/about.css');
+        const aboutJsPath = path.resolve(__dirname, '../static/about.js');
+        const aboutHtml = fs.readFileSync(aboutHtmlPath, 'utf8');
+        const aboutCss = fs.readFileSync(aboutCssPath, 'utf8');
+        const aboutJs = fs.readFileSync(aboutJsPath, 'utf8');
+
+        assert(
+            !aboutHtml.includes('/#ask'),
+            'Suite 17: Zero broken /#ask links remain in static/about.html'
+        );
+
+        const inlineScriptTags = aboutHtml.match(/<script(?![^>]*\bsrc=)[^>]*>/gi) || [];
+        const aboutInlineHandlers = aboutHtml.match(/\son[a-z]+\s*=/gi) || [];
+        const aboutJsInnerHtmlMatches = aboutJs.match(/\binnerHTML\b/g) || [];
+        const emojiRegex17 = /[\u{1F300}-\u{1FAFF}]/gu;
+        const aboutEmojiHits = [];
+        for (const [name, src] of [
+            ['about.html', aboutHtml],
+            ['about.css', aboutCss],
+            ['about.js', aboutJs]
+        ]) {
+            const matches = src.match(emojiRegex17);
+            if (matches && matches.length > 0) {
+                aboutEmojiHits.push(`${name}: ${matches.join('')}`);
+            }
+        }
+        assert(
+            inlineScriptTags.length === 0 &&
+            aboutInlineHandlers.length === 0 &&
+            aboutJsInnerHtmlMatches.length === 0 &&
+            aboutEmojiHits.length === 0,
+            `Suite 17: Zero inline <script> (${inlineScriptTags.length}), zero inline on*= (${aboutInlineHandlers.length}), zero innerHTML in about.js (${aboutJsInnerHtmlMatches.length}), and zero emojis (${aboutEmojiHits.join('; ') || 'none'})`
+        );
+
+        assert(
+            aboutCss.includes('@media (prefers-reduced-motion: reduce)') &&
+            aboutCss.includes('cubic-bezier(0.16, 1, 0.3, 1)'),
+            'Suite 17: about.css includes @media (prefers-reduced-motion: reduce) and cubic-bezier(0.16, 1, 0.3, 1)'
+        );
+
+        // 17.3 JSDOM interactive verification for static/about.html + oryx_dom_utils.js + about.js
+        const aboutDom = new JSDOM(aboutHtml, {
+            runScripts: 'dangerously',
+            url: 'http://localhost:8081/about.html'
+        });
+        const aboutWin = aboutDom.window;
+        const aboutDoc = aboutWin.document;
+
+        let aboutBootOk = true;
+        let aboutBootErr = '';
+        try {
+            aboutWin.eval(oryxDomUtilsJs);
+            aboutWin.eval(aboutJs);
+            aboutDoc.dispatchEvent(new aboutWin.Event('DOMContentLoaded', { bubbles: true }));
+        } catch (err) {
+            aboutBootOk = false;
+            aboutBootErr = err && err.message ? err.message : String(err);
+        }
+        assert(
+            aboutBootOk,
+            `Suite 17: JSDOM executes oryx_dom_utils.js + about.js cleanly${aboutBootErr ? ` (${aboutBootErr})` : ''}`
+        );
+
+        const panelEveryday = aboutDoc.getElementById('panel-everyday');
+        const panelBuilder = aboutDoc.getElementById('panel-builder');
+        assert(
+            aboutDoc.body.dataset.persona === 'everyday' &&
+            panelEveryday !== null &&
+            !panelEveryday.hasAttribute('hidden') &&
+            panelBuilder !== null &&
+            panelBuilder.hasAttribute('hidden'),
+            'Suite 17: Default Everyday Mode sets body[data-persona="everyday"] and hides #panel-builder'
+        );
+
+        // Everyday Mode interactions
+        const btnUnfold = aboutDoc.getElementById('btn-unfold-note');
+        const stickyStage = aboutDoc.getElementById('sticky-note-stage');
+        btnUnfold?.click();
+        assert(
+            stickyStage?.dataset.unfolded === 'true',
+            'Suite 17: Clicking #btn-unfold-note unfolds #sticky-note-stage (data-unfolded="true")'
+        );
+
+        const btnHighlight = aboutDoc.getElementById('btn-highlight-doc');
+        const bookStage = aboutDoc.getElementById('open-book-stage');
+        btnHighlight?.click();
+        assert(
+            bookStage?.dataset.highlighted === 'true',
+            'Suite 17: Clicking #btn-highlight-doc highlights #open-book-stage (data-highlighted="true")'
+        );
+
+        const receiptDocName = aboutDoc.getElementById('receipt-doc-name');
+        const initialReceiptDoc = receiptDocName?.textContent?.trim();
+        const btnReceiptF2 = aboutDoc.getElementById('btn-receipt-f2');
+        const receiptStage = aboutDoc.getElementById('receipt-stage');
+        btnReceiptF2?.click();
+        const updatedReceiptDoc = receiptDocName?.textContent?.trim();
+        assert(
+            receiptStage?.dataset.activeReceipt === 'f2' &&
+            Boolean(updatedReceiptDoc) &&
+            updatedReceiptDoc !== initialReceiptDoc &&
+            updatedReceiptDoc.includes('Term_Sheet_v2.pdf'),
+            'Suite 17: Clicking #btn-receipt-f2 updates #receipt-doc-name and #receipt-stage[data-active-receipt="f2"]'
+        );
+
+        // Switch to Builder Mode via tablist ArrowRight keyboard navigation
+        const tabEveryday = aboutDoc.getElementById('tab-everyday');
+        const tabBuilder = aboutDoc.getElementById('tab-builder');
+        tabEveryday?.focus();
+        tabEveryday?.dispatchEvent(new aboutWin.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        assert(
+            aboutDoc.body.dataset.persona === 'builder' &&
+            panelEveryday !== null &&
+            panelEveryday.hasAttribute('hidden') &&
+            panelBuilder !== null &&
+            !panelBuilder.hasAttribute('hidden'),
+            'Suite 17: Pressing ArrowRight on #persona-switcher switches to Builder Mode, hides #panel-everyday, and shows #panel-builder'
+        );
+
+        // Toggle ambient motion button label without aria-pressed
+        const motionPauseBtn = aboutDoc.getElementById('motion-pause-btn');
+        const initialMotionText = motionPauseBtn?.textContent?.trim();
+        motionPauseBtn?.click();
+        const pausedMotionText = motionPauseBtn?.textContent?.trim();
+        assert(
+            motionPauseBtn !== null &&
+            !motionPauseBtn.hasAttribute('aria-pressed') &&
+            initialMotionText === 'Pause Ambient Motion' &&
+            pausedMotionText === 'Resume Ambient Motion' &&
+            aboutDoc.body.classList.contains('motion-paused'),
+            'Suite 17: Clicking #motion-pause-btn toggles label without aria-pressed and applies .motion-paused'
+        );
+        motionPauseBtn?.click();
+
+        // Builder Mode pipeline & Bento interactions
+        const btnCompile = aboutDoc.getElementById('btn-compile-tokens');
+        const compileStage = aboutDoc.getElementById('token-compile-stage');
+        btnCompile?.click();
+        assert(
+            compileStage?.dataset.compiled === 'true',
+            'Suite 17: Clicking #btn-compile-tokens sets #token-compile-stage[data-compiled="true"]'
+        );
+
+        const xmlFormatPill = aboutDoc.querySelector('.format-pill[data-format="xml"]');
+        const formatPreviewCode = aboutDoc.getElementById('format-preview-code');
+        xmlFormatPill?.click();
+        assert(
+            (formatPreviewCode?.textContent || '').includes('<role>SENIOR AUTH & BROWSER DEBUGGER</role>') &&
+            (formatPreviewCode?.textContent || '').includes('<grounding_facts trust="untrusted">'),
+            'Suite 17: Clicking .format-pill[data-format="xml"] updates #format-preview-code with Claude XML output'
+        );
+
+        const btnPulseRag = aboutDoc.getElementById('btn-pulse-rag');
+        const ragDiagram = aboutDoc.getElementById('rag-vault-diagram');
+        btnPulseRag?.click();
+        assert(
+            ragDiagram?.dataset.pulsing === 'true',
+            'Suite 17: Clicking #btn-pulse-rag sets #rag-vault-diagram[data-pulsing="true"]'
+        );
+
+        const btnCiteF2 = aboutDoc.getElementById('cite-f2');
+        const groundingJson = aboutDoc.getElementById('grounding-report-json');
+        btnCiteF2?.click();
+        assert(
+            (groundingJson?.textContent || '').includes('PARTIAL_MATCH') &&
+            (groundingJson?.textContent || '').includes('cited_facts'),
+            'Suite 17: Clicking #cite-f2 updates #grounding-report-json with PARTIAL_MATCH and cited_facts'
+        );
+
+        const detSwitch = aboutDoc.getElementById('determinism-switch');
+        const detTokens = aboutDoc.getElementById('det-tokens');
+        const initialDetTokens = detTokens?.textContent?.trim();
+        detSwitch?.click();
+        const toggledDetTokens = detTokens?.textContent?.trim();
+        assert(
+            Boolean(toggledDetTokens) &&
+            toggledDetTokens !== initialDetTokens &&
+            toggledDetTokens.includes('142 tokens'),
+            'Suite 17: Toggling #determinism-switch updates #det-tokens'
+        );
+
+        const radarBm25Btn = aboutDoc.querySelector('.radar-node-btn[data-radar-node="bm25"]');
+        const radarReadout = aboutDoc.getElementById('radar-cosine-readout');
+        const initialRadarReadout = radarReadout?.textContent?.trim();
+        radarBm25Btn?.click();
+        const updatedRadarReadout = radarReadout?.textContent?.trim();
+        assert(
+            Boolean(updatedRadarReadout) &&
+            updatedRadarReadout !== initialRadarReadout &&
+            updatedRadarReadout.includes('BM25 RRF'),
+            'Suite 17: Clicking .radar-node-btn[data-radar-node="bm25"] updates #radar-cosine-readout'
+        );
+
+        const btnShieldTest = aboutDoc.getElementById('btn-shield-test');
+        const shieldStage = aboutDoc.getElementById('shield-stage');
+        btnShieldTest?.click();
+        assert(
+            shieldStage?.dataset.tested === 'true',
+            'Suite 17: Clicking #btn-shield-test sets #shield-stage[data-tested="true"]'
+        );
+    }
+
     // Final Summary
     console.log('\n======================================================');
     console.log(` Results: ${passed} PASSED | ${failed} FAILED`);

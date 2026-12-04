@@ -674,4 +674,8 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
   Lean LLM-Ready Scenario RAG Prompt Contract & Multi-Section PDF Retrieval (v3.13.1):
     - Prompt & Copy Hygiene (`src/scenario/{prompt_builder,pipeline,router}.rs`, `src/api/scenario.rs`, `static/{index.html,app.js}`): Removed orchestrator metadata (`# EXECUTED TOOL FINDINGS`, `# RECOMMENDED EXECUTION MODEL`, `# DISCLAIMER`, classifier telemetry) from `output_text` into structured `ScenarioResponse` fields (`recommended_model_tier`, `model_tier_rationale`, `executed_tools`, `disclaimer`) surfaced in UI badges/footer; added `sanitizePromptForLlmCopy` on Copy actions; replaced snowballing/mid-word prior context with word-boundary truncation (`<= 240` chars) and near-duplicate (`>= 0.80`) suppression.
     - Multi-Section PDF Retrieval (`src/scenario/{guards,router}.rs`, `src/rag/{store,local}.rs`, `config/scenario/domains.json`, `static/local_vault.js`): Added `is_chunk_relevant_with_metadata` (content + `section_title`, 3-char domain acronyms, generic meta-word exclusion, financial synonyms), section-title BM25 indexing in `LocalIndexStore` and `OryxLocalVault`, single-PDF `diversityCap` fix + `±1` sibling stitching in `OryxLocalVault`, adaptive Own Data `top_k` (`6`/`8`), and calibrated `finance`/`business` `min_similarity` (`0.38`).
+
+[2026-12-04] [Antigravity] ARCHITECTURE.md
+  Interactive Dual-Persona About Us Page (`static/{about.html,styles/about.css,about.js}`, `src/main.rs`):
+    - Added `/about` (`ServeFile::new("static/about.html")`) and Studio `#about-link` presenting real `PipelineOrchestrator`, Cloud/Own Data RAG, and `verify_grounding` `[F#]` capabilities across Everyday Mode and Builder Mode under strict CSP and `prefers-reduced-motion` safeguards.
 ```

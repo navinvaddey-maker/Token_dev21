@@ -10,7 +10,7 @@ use token_compress_engine::pipeline::orchestrator::PipelineOrchestrator;
 use token_compress_engine::AppState;
 use tokio::sync::{Mutex, Semaphore};
 use tower_http::cors::{AllowOrigin, CorsLayer};
-use tower_http::services::ServeDir;
+use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 fn build_cors_layer() -> CorsLayer {
@@ -305,6 +305,8 @@ async fn main() -> anyhow::Result<()> {
     let api_router = token_compress_engine::api::router(state);
 
     let app = api_router
+        // ARCH: ARCHITECTURE.md §2 — /about serves the static About Us page under security_headers_middleware.
+        .route_service("/about", ServeFile::new("static/about.html"))
         .nest_service("/", ServeDir::new("static"))
         .layer(build_cors_layer())
         .layer(middleware::from_fn(security_headers_middleware));
