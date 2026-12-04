@@ -286,7 +286,10 @@ function purgeSensitiveSessionCache() {
     if (typeof window !== 'undefined') {
         window._lastScenarioLedgerId = null;
         window._lastScenarioResult = null;
+        window._scenarioOutputCache = { standard: null, deep_blueprint: null, key: '' };
+        window._scenarioOutputMode = 'standard';
     }
+    lastAggressivePromptText = '';
     const threadBar = document.getElementById('scenario-thread-bar');
     if (threadBar) threadBar.style.display = 'none';
     const scenarioSec = document.getElementById('scenario-result-section');
@@ -4217,6 +4220,9 @@ function initStudioDeclarativeEvents() {
         runVerify: () => RagWorkspace.runVerify(),
         exportVerifyReport: () => RagWorkspace.exportVerifyReport(),
         executeScenarioAsk: () => executeScenarioAsk(),
+        selectAskLens: (arg) => selectAskLens(arg),
+        setScenarioOutputMode: (arg) => setScenarioOutputMode(arg),
+        launchScenarioInExternalAi: (arg) => launchScenarioInExternalAi(arg),
         executeScenarioAggressiveCompress: () => executeScenarioAggressiveCompress(),
         copyAggressivePrompt: () => copyAggressivePrompt(),
         copyScenarioOutput: () => copyScenarioOutput(),
@@ -4381,13 +4387,8 @@ async function loadScenarioRegistry() {
         const styleSel  = document.getElementById('scenario-style-select');
 
         if (domainSel && reg.domains) {
+            const prevDomain = domainSel.value || 'general';
             domainSel.innerHTML = '';
-            const defaultOpt = document.createElement('option');
-            defaultOpt.value = '';
-            defaultOpt.disabled = true;
-            defaultOpt.selected = true;
-            defaultOpt.textContent = '-- Select Mandatory Domain --';
-            domainSel.appendChild(defaultOpt);
 
             for (const d of reg.domains) {
                 const opt = document.createElement('option');
@@ -4395,6 +4396,9 @@ async function loadScenarioRegistry() {
                 opt.textContent = d.label || '';
                 domainSel.appendChild(opt);
             }
+            const hasPrev = Array.from(domainSel.options).some(o => o.value === prevDomain);
+            domainSel.value = hasPrev ? prevDomain : 'general';
+            syncAskLensChips(domainSel.value || 'general');
         }
 
         if (styleSel && reg.styles) {
@@ -4436,12 +4440,14 @@ function handleScenarioModeChange(mode) {
         if (geoRow) geoRow.style.display = 'block';
         if (styleRow) styleRow.style.display = 'none';
         if (modeHelper) modeHelper.textContent = 'Scenario mode enforces structured domain pipeline & schema completeness check.';
+        const domainSel = document.getElementById('scenario-domain-select');
+        if (domainSel && !domainSel.value) {
+            domainSel.value = 'general';
+        }
+        syncAskLensChips(domainSel?.value || 'general');
         if (qInput) {
-            const existingDomain = document.getElementById('scenario-domain-select')?.value;
-            qInput.disabled = !existingDomain;
-            qInput.placeholder = existingDomain
-                ? 'Ask a question against internal knowledge base...'
-                : 'Please select a mandatory domain first...';
+            qInput.disabled = false;
+            qInput.placeholder = 'Ask a question about your uploaded or local documents...';
         }
     } else {
         if (domainRow) domainRow.style.display = 'none';
@@ -4450,7 +4456,7 @@ function handleScenarioModeChange(mode) {
         if (modeHelper) modeHelper.textContent = 'Regular mode queries internal knowledge base with customized output styles & citations.';
         if (qInput) {
             qInput.disabled = false;
-            qInput.placeholder = 'Ask a question against internal knowledge base...';
+            qInput.placeholder = 'Ask a question about your uploaded or local documents...';
         }
     }
 }
@@ -4461,14 +4467,151 @@ function handleDomainChange(val) {
     }
     const threadBar = document.getElementById('scenario-thread-bar');
     if (threadBar) threadBar.style.display = 'none';
+    const domainKey = val || 'general';
+    syncAskLensChips(domainKey);
     const qInput = document.getElementById('scenario-query-input');
     if (qInput) {
-        qInput.disabled = !val;
-        if (val) qInput.placeholder = `Ask a question in ${val} domain...`;
+        qInput.disabled = false;
+        qInput.placeholder = `Ask a question in ${domainKey} lens...`;
     }
 }
 
-async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, question, mode }) {
+function syncAskLensChips(domainKey) {
+    const target = String(domainKey || 'general');
+    const strip = document.getElementById('ask-lens-strip');
+    if (!strip) return;
+    strip.querySelectorAll('.ask-lens-chip').forEach(btn => {
+        const active = btn.getAttribute('data-arg') === target;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.setAttribute('aria-checked', active ? 'true' : 'false');
+    });
+}
+
+function selectAskLens(domainKey) {
+    const key = String(domainKey || 'general').trim() || 'general';
+    const modeSel = document.getElementById('scenario-mode-select');
+    const domainSel = document.getElementById('scenario-domain-select');
+    const qInput = document.getElementById('scenario-query-input');
+    if (modeSel && modeSel.value !== 'Scenario') {
+        modeSel.value = 'Scenario';
+        handleScenarioModeChange('Scenario');
+    }
+    if (domainSel) {
+        domainSel.value = key;
+    }
+    if (typeof window !== 'undefined') {
+        window._lastScenarioLedgerId = null;
+    }
+    const threadBar = document.getElementById('scenario-thread-bar');
+    if (threadBar) threadBar.style.display = 'none';
+    syncAskLensChips(key);
+    if (qInput) {
+        qInput.disabled = false;
+    }
+}
+
+function activateAskVerifyNudge(source) {
+    const verifyBtn = document.getElementById('verify-scenario-reply-btn');
+    if (verifyBtn) {
+        verifyBtn.classList.add('verify-ready');
+        const providerMap = { chatgpt: 'ChatGPT', claude: 'Claude', gemini: 'Gemini' };
+        const providerName = providerMap[String(source || '').toLowerCase()];
+        verifyBtn.title = providerName
+            ? `Paste ${providerName}'s reply to verify every [F#] claim`
+            : 'Paste the AI reply to verify every [F#] claim';
+    }
+}
+
+function resetAskVerifyNudge() {
+    const verifyBtn = document.getElementById('verify-scenario-reply-btn');
+    if (verifyBtn) {
+        verifyBtn.classList.remove('verify-ready');
+        verifyBtn.removeAttribute('title');
+    }
+}
+
+function syncScenarioOutputModeUi(mode, isLoading = false) {
+    const targetMode = mode === 'deep_blueprint' ? 'deep_blueprint' : 'standard';
+    const stdBtn = document.getElementById('ask-mode-standard-btn');
+    const deepBtn = document.getElementById('scenario-compress-aggressive-btn');
+    const hintEl = document.getElementById('ask-mode-hint');
+    const header = document.getElementById('scenario-result-header');
+
+    if (typeof window !== 'undefined') {
+        window._scenarioOutputMode = targetMode;
+    }
+    if (stdBtn) {
+        stdBtn.classList.toggle('active', targetMode === 'standard');
+        stdBtn.setAttribute('aria-pressed', targetMode === 'standard' ? 'true' : 'false');
+        stdBtn.disabled = Boolean(isLoading);
+    }
+    if (deepBtn) {
+        deepBtn.classList.toggle('active', targetMode === 'deep_blueprint');
+        deepBtn.setAttribute('aria-pressed', targetMode === 'deep_blueprint' ? 'true' : 'false');
+        deepBtn.disabled = Boolean(isLoading);
+        deepBtn.textContent = (isLoading && targetMode === 'deep_blueprint')
+            ? 'Building Blueprint...'
+            : 'Deep Blueprint';
+    }
+    if (hintEl) {
+        if (isLoading && targetMode === 'deep_blueprint') {
+            hintEl.textContent = 'Distilling dense [F#] blueprint with zero hallucination...';
+        } else if (targetMode === 'deep_blueprint') {
+            hintEl.textContent = 'Deep Blueprint: distilled high-signal brief — cuts tokens while preserving every [F#] citation.';
+        } else {
+            hintEl.textContent = 'Standard: verbatim [F#] passages — best for quick answers & exact quotes.';
+        }
+    }
+    if (header) {
+        header.textContent = targetMode === 'deep_blueprint'
+            ? 'AI-Ready Prompt · Deep Blueprint'
+            : 'AI-Ready Prompt';
+    }
+}
+
+function buildScenarioCacheKey({ appMode, domainVal, styleVal, geoVal, question }) {
+    const userId = (typeof State !== 'undefined' && State.userId) ? String(State.userId) : '';
+    const ledgerId = (typeof window !== 'undefined' && window._lastScenarioLedgerId)
+        ? String(window._lastScenarioLedgerId)
+        : '';
+    const dataSource = (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getDataSource === 'function')
+        ? RagWorkspace.getDataSource()
+        : 'cloud';
+    const docIds = (dataSource === 'cloud' && typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getSelectedDocIds === 'function')
+        ? (RagWorkspace.getSelectedDocIds() || [])
+        : [];
+    let ownSig = '';
+    if (dataSource === 'own') {
+        const folderName = (typeof OryxLocalVault !== 'undefined' && OryxLocalVault.folderName)
+            ? String(OryxLocalVault.folderName)
+            : '';
+        const vaultFiles = (typeof OryxLocalVault !== 'undefined' && typeof OryxLocalVault.listFiles === 'function')
+            ? OryxLocalVault.listFiles().map(f => String(f?.source_file || '')).sort()
+            : [];
+        const companionDir = (typeof RagWorkspace !== 'undefined' && RagWorkspace.localHealth?.watched_dir)
+            ? String(RagWorkspace.localHealth.watched_dir)
+            : '';
+        const companionCount = (typeof RagWorkspace !== 'undefined' && RagWorkspace.localHealth?.indexed_files != null)
+            ? String(RagWorkspace.localHealth.indexed_files)
+            : '';
+        ownSig = `${folderName}|${vaultFiles.length}:${vaultFiles.join(',')}|${companionDir}:${companionCount}`;
+    }
+    return JSON.stringify([
+        userId,
+        ledgerId,
+        appMode || 'Scenario',
+        domainVal || 'general',
+        styleVal || '',
+        geoVal || '',
+        question || '',
+        dataSource,
+        docIds,
+        ownSig,
+    ]);
+}
+
+async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, question, mode, skipParentId = false }) {
     const dataSource = (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getDataSource === 'function')
         ? RagWorkspace.getDataSource()
         : 'cloud';
@@ -4494,7 +4637,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         }
     }
 
-    if (typeof window !== 'undefined' && window._lastScenarioLedgerId) {
+    if (!skipParentId && typeof window !== 'undefined' && window._lastScenarioLedgerId) {
         payload.parent_id = window._lastScenarioLedgerId;
     }
 
@@ -4564,8 +4707,8 @@ async function executeScenarioAsk() {
         openAuthModal();
         return;
     }
-    const appMode   = document.getElementById('scenario-mode-select').value;
-    const domainVal = document.getElementById('scenario-domain-select')?.value;
+    const appMode   = document.getElementById('scenario-mode-select')?.value || 'Scenario';
+    const domainVal = document.getElementById('scenario-domain-select')?.value || 'general';
     const styleVal  = document.getElementById('scenario-style-select')?.value;
     const geoVal    = document.getElementById('scenario-geography-select')?.value;
     const question  = document.getElementById('scenario-query-input')?.value.trim();
@@ -4576,6 +4719,7 @@ async function executeScenarioAsk() {
 
     const btn = document.getElementById('ask-btn');
     if (btn) btn.disabled = true;
+    resetAskVerifyNudge();
 
     try {
         const payload = await buildScenarioAskPayload({
@@ -4588,8 +4732,16 @@ async function executeScenarioAsk() {
         });
         const resp = await API.scenarioAsk(payload);
 
-        renderScenarioResult(resp);
-        showToast('Knowledge query complete', 'success');
+        renderScenarioResult(resp, { mode: 'standard' });
+        if (typeof window !== 'undefined') {
+            const cacheKey = buildScenarioCacheKey({ appMode, domainVal, styleVal, geoVal, question });
+            window._scenarioOutputCache = {
+                standard: resp,
+                deep_blueprint: null,
+                key: cacheKey,
+            };
+        }
+        showToast('Grounded prompt ready!', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     } finally {
@@ -4597,7 +4749,8 @@ async function executeScenarioAsk() {
     }
 }
 
-function renderScenarioResult(resp) {
+function renderScenarioResult(resp, opts = {}) {
+    const activeMode = opts.mode === 'deep_blueprint' ? 'deep_blueprint' : 'standard';
     if (typeof window !== 'undefined') {
         window._lastScenarioResult = resp;
         if (resp.ledger_id) {
@@ -4621,7 +4774,6 @@ function renderScenarioResult(resp) {
     const sec = document.getElementById('scenario-result-section');
     const badgeSource = document.getElementById('scenario-badge-source');
     const badgeNs     = document.getElementById('scenario-badge-ns');
-    const header      = document.getElementById('scenario-result-header');
     const output      = document.getElementById('scenario-result-output');
     const confBox     = document.getElementById('scenario-conflicts-box');
     const confList    = document.getElementById('scenario-conflicts-list');
@@ -4661,7 +4813,7 @@ function renderScenarioResult(resp) {
             modelTierBadge.style.display = 'none';
         }
     }
-    if (header) header.textContent = `Response Output [${resp.mode} Mode - ${resp.selection}]`;
+    syncScenarioOutputModeUi(activeMode, false);
     if (output) output.textContent = resp.output_text;
     const disclaimerNote = document.getElementById('scenario-disclaimer-note');
     if (disclaimerNote) {
@@ -4701,13 +4853,121 @@ function renderScenarioResult(resp) {
         resp.warnings.forEach(w => showToast(w, 'error'));
     }
 
-    // Reset aggressive result section when new query arrives
-    const aggrSec = document.getElementById('scenario-aggressive-result-section');
-    if (aggrSec) aggrSec.style.display = 'none';
+    const modeSeg = document.querySelector('.ask-mode-segmented');
+    if (modeSeg) {
+        modeSeg.style.display = resp.is_empty_knowledge ? 'none' : 'inline-flex';
+    }
+}
 
-    const aggrCta = document.getElementById('scenario-aggressive-cta');
-    if (aggrCta) {
-        aggrCta.style.display = resp.is_empty_knowledge ? 'none' : 'block';
+async function setScenarioOutputMode(mode) {
+    const targetMode = mode === 'deep_blueprint' ? 'deep_blueprint' : 'standard';
+    const appMode = document.getElementById('scenario-mode-select')?.value || 'Scenario';
+    const domainVal = document.getElementById('scenario-domain-select')?.value || 'general';
+    const styleVal = document.getElementById('scenario-style-select')?.value;
+    const geoVal = document.getElementById('scenario-geography-select')?.value;
+    const question = document.getElementById('scenario-query-input')?.value?.trim();
+    const cacheKey = buildScenarioCacheKey({ appMode, domainVal, styleVal, geoVal, question });
+
+    const cache = (typeof window !== 'undefined' && window._scenarioOutputCache)
+        ? window._scenarioOutputCache
+        : { standard: null, deep_blueprint: null, key: '' };
+
+    if (cache.key === cacheKey && cache[targetMode]) {
+        resetAskVerifyNudge();
+        renderScenarioResult(cache[targetMode], { mode: targetMode });
+        return cache[targetMode];
+    }
+
+    if (targetMode === 'standard') {
+        return executeScenarioAsk();
+    }
+
+    if (!State.token) {
+        showToast('Sign in to access Ask My Docs.', 'error');
+        openAuthModal();
+        return null;
+    }
+    if (!question) {
+        showToast('Question text is required', 'error');
+        return null;
+    }
+
+    resetAskVerifyNudge();
+    syncScenarioOutputModeUi('deep_blueprint', true);
+    try {
+        const payload = await buildScenarioAskPayload({
+            appMode,
+            domainVal,
+            styleVal,
+            geoVal,
+            question,
+            mode: 'aggressive',
+            skipParentId: true,
+        });
+        const resp = await API.scenarioAsk(payload);
+        if (cache.key === cacheKey && cache.standard) {
+            if (cache.standard.ledger_id) {
+                resp.ledger_id = cache.standard.ledger_id;
+            }
+            if (cache.standard.continuation_turn) {
+                resp.continuation_turn = cache.standard.continuation_turn;
+            }
+        }
+        lastAggressivePromptText = resp.output_text || '';
+        if (typeof window !== 'undefined') {
+            if (!window._scenarioOutputCache || window._scenarioOutputCache.key !== cacheKey) {
+                window._scenarioOutputCache = { standard: null, deep_blueprint: resp, key: cacheKey };
+            } else {
+                window._scenarioOutputCache.deep_blueprint = resp;
+            }
+        }
+        renderScenarioResult(resp, { mode: 'deep_blueprint' });
+        showToast('Deep Blueprint ready!', 'success');
+        return resp;
+    } catch (err) {
+        console.error('[Scenario] Deep Blueprint compression error:', err);
+        syncScenarioOutputModeUi('standard', false);
+        showToast('Compression failed: ' + (err.message || err), 'error');
+        return null;
+    }
+}
+
+function launchScenarioInExternalAi(provider) {
+    const pKey = String(provider || 'chatgpt').toLowerCase();
+    const providerName = pKey === 'gemini' ? 'Gemini' : (pKey === 'claude' ? 'Claude' : 'ChatGPT');
+    try {
+        const rawText = (typeof window !== 'undefined' && window._lastScenarioResult?.output_text)
+            || document.getElementById('scenario-result-output')?.textContent
+            || '';
+        const text = sanitizePromptForLlmCopy(rawText);
+        if (!text.trim()) {
+            showToast('Build a grounded prompt first before launching.', 'error');
+            return;
+        }
+
+        // Security: Never leak private RAG or Own Data excerpts via ?q= URL parameters.
+        const targetUrl = pKey === 'gemini'
+            ? 'https://gemini.google.com/app'
+            : (pKey === 'claude' ? 'https://claude.ai/new' : 'https://chatgpt.com/');
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(text)
+                .then(() => {
+                    activateAskVerifyNudge(pKey);
+                    showToast(`Prompt copied & opened ${providerName}! Bring the reply back to Verify AI Reply.`, 'success');
+                })
+                .catch(err => {
+                    console.warn('Clipboard copy failed:', err);
+                    activateAskVerifyNudge(pKey);
+                    showToast(`Opened ${providerName} — use Copy Prompt if needed.`, 'error');
+                });
+        } else {
+            activateAskVerifyNudge(pKey);
+            showToast(`Opened ${providerName} — bring the reply back to Verify AI Reply.`, 'success');
+        }
+    } catch (err) {
+        showToast(`Failed to open ${providerName}: ${err?.message || 'Unknown error'}`, 'error');
     }
 }
 
@@ -4734,6 +4994,7 @@ async function copyScenarioOutput() {
             return;
         }
         await navigator.clipboard.writeText(text);
+        activateAskVerifyNudge('clipboard');
         showToast('Scenario prompt copied to clipboard!', 'success');
     } catch (err) {
         showToast('Failed to copy output: ' + (err?.message || 'Clipboard unavailable'), 'error');
@@ -4820,6 +5081,7 @@ function applyScenarioPreset(domainKey) {
             domainSel.value = domainKey;
             if (typeof handleDomainChange === 'function') handleDomainChange(domainKey);
         }
+        syncAskLensChips(domainKey);
         if (qInput) {
             qInput.disabled = false;
             qInput.value = presets[domainKey] || '';
@@ -4865,61 +5127,7 @@ function previewScenarioCitation(factId) {
 let lastAggressivePromptText = '';
 
 async function executeScenarioAggressiveCompress() {
-    if (!State.token) {
-        showToast('Sign in to access Ask My Docs.', 'error');
-        openAuthModal();
-        return;
-    }
-    console.log('[Scenario] executeScenarioAggressiveCompress triggered');
-    const appModeEl = document.getElementById('scenario-mode-select');
-    const appMode   = appModeEl ? appModeEl.value : 'Scenario';
-    const domainVal = document.getElementById('scenario-domain-select')?.value;
-    const styleVal  = document.getElementById('scenario-style-select')?.value;
-    const geoVal    = document.getElementById('scenario-geography-select')?.value;
-    const question  = document.getElementById('scenario-query-input')?.value?.trim();
-
-    if (!question) {
-        showToast('Question text is required', 'error');
-        return;
-    }
-
-    const btn = document.getElementById('scenario-compress-aggressive-btn');
-    if (btn) {
-        btn.disabled = true;
-        btn.textContent = 'Compressing with Zero Hallucination...';
-    }
-
-    try {
-        const payload = await buildScenarioAskPayload({
-            appMode,
-            domainVal,
-            styleVal,
-            geoVal,
-            question,
-            mode: 'aggressive',
-        });
-        const resp = await API.scenarioAsk(payload);
-
-        const aggrSec = document.getElementById('scenario-aggressive-result-section');
-        const aggrOutput = document.getElementById('scenario-aggressive-output');
-
-        if (aggrSec && aggrOutput) {
-            aggrSec.style.display = 'block';
-            aggrOutput.textContent = resp.output_text;
-            lastAggressivePromptText = resp.output_text;
-            aggrSec.scrollIntoView({ behavior: 'smooth' });
-        }
-
-        showToast('Prompt compressed into clean LLM contract!', 'success');
-    } catch (err) {
-        console.error('[Scenario] Aggressive compression error:', err);
-        showToast('Compression failed: ' + (err.message || err), 'error');
-    } finally {
-        if (btn) {
-            btn.disabled = false;
-            btn.textContent = 'Build Deep Blueprint Prompt for LLM';
-        }
-    }
+    return setScenarioOutputMode('deep_blueprint');
 }
 
 function copyAggressivePrompt() {
@@ -4954,6 +5162,20 @@ if (typeof window !== 'undefined') {
     window.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     window.buildScenarioAskPayload = buildScenarioAskPayload;
     window.renderScenarioResult = renderScenarioResult;
+    window.executeScenarioAsk = executeScenarioAsk;
+    window.selectAskLens = selectAskLens;
+    window.activateAskVerifyNudge = activateAskVerifyNudge;
+    window.resetAskVerifyNudge = resetAskVerifyNudge;
+    window.setScenarioOutputMode = setScenarioOutputMode;
+    window.launchScenarioInExternalAi = launchScenarioInExternalAi;
+    window.copyScenarioOutput = copyScenarioOutput;
+    window.exportScenarioMarkdown = exportScenarioMarkdown;
+    window.openScenarioVerifyModal = openScenarioVerifyModal;
+    window.applyScenarioPreset = applyScenarioPreset;
+    window.resetScenarioThread = resetScenarioThread;
+    window.previewScenarioCitation = previewScenarioCitation;
+    window.handleScenarioModeChange = handleScenarioModeChange;
+    window.handleDomainChange = handleDomainChange;
     window.updateModelPricing = updateModelPricing;
     window.updateCostMetrics = updateCostMetrics;
     window.detectDomain = detectDomain;
@@ -5026,6 +5248,20 @@ if (typeof globalThis !== 'undefined') {
     globalThis.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     globalThis.buildScenarioAskPayload = buildScenarioAskPayload;
     globalThis.renderScenarioResult = renderScenarioResult;
+    globalThis.executeScenarioAsk = executeScenarioAsk;
+    globalThis.selectAskLens = selectAskLens;
+    globalThis.activateAskVerifyNudge = activateAskVerifyNudge;
+    globalThis.resetAskVerifyNudge = resetAskVerifyNudge;
+    globalThis.setScenarioOutputMode = setScenarioOutputMode;
+    globalThis.launchScenarioInExternalAi = launchScenarioInExternalAi;
+    globalThis.copyScenarioOutput = copyScenarioOutput;
+    globalThis.exportScenarioMarkdown = exportScenarioMarkdown;
+    globalThis.openScenarioVerifyModal = openScenarioVerifyModal;
+    globalThis.applyScenarioPreset = applyScenarioPreset;
+    globalThis.resetScenarioThread = resetScenarioThread;
+    globalThis.previewScenarioCitation = previewScenarioCitation;
+    globalThis.handleScenarioModeChange = handleScenarioModeChange;
+    globalThis.handleDomainChange = handleDomainChange;
     globalThis.updateModelPricing = updateModelPricing;
     globalThis.updateCostMetrics = updateCostMetrics;
     globalThis.detectDomain = detectDomain;

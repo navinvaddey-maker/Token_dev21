@@ -3793,3 +3793,194 @@ dialog.studio-dialog.cmd-palette-dialog {
     }
 }
 
+
+/* ── Ask My Docs Workspace Lens & Unified Standard | Deep Blueprint Toggle ── */
+
+.ask-lens-strip {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+}
+
+.ask-lens-chip {
+    appearance: none;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 0.74rem;
+    font-weight: 500;
+    min-block-size: 1.85rem;
+    padding: 0.25rem 0.68rem;
+    border-radius: 999px;
+    color: var(--text-secondary);
+    background: var(--surface-sub);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.ask-lens-chip:hover:not(:disabled) {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+}
+
+.ask-lens-chip.active,
+.ask-lens-chip[aria-pressed="true"] {
+    background: var(--accent-tint);
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    font-weight: 600;
+}
+
+.ask-advanced-details {
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    border-radius: 10px;
+    background: var(--surface-sub);
+    padding: 0.45rem 0.75rem;
+}
+
+.ask-advanced-details > summary {
+    cursor: pointer;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    list-style: none;
+    user-select: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.ask-advanced-details > summary::-webkit-details-marker {
+    display: none;
+}
+
+.ask-advanced-details > summary::after {
+    content: "\25B8";
+    font-size: 0.72rem;
+    color: var(--text-tertiary);
+    transition: transform 150ms ease;
+}
+
+.ask-advanced-details[open] > summary {
+    color: var(--text-primary);
+}
+
+.ask-advanced-details[open] > summary::after {
+    transform: rotate(90deg);
+}
+
+.ask-prompt-card {
+    background: var(--surface-card);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    border-radius: 12px;
+    padding: 0.9rem 1rem;
+    box-shadow: var(--shadow-card);
+}
+
+.ask-mode-segmented {
+    display: inline-flex;
+    background: var(--surface-control);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 2px;
+}
+
+.ask-mode-pill {
+    appearance: none;
+    cursor: pointer;
+    font-family: inherit;
+    min-block-size: 1.75rem;
+    padding: 0.24rem 0.7rem;
+    border-radius: 6px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: transparent;
+    border: none;
+    transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+}
+
+.ask-mode-pill:hover:not(:disabled) {
+    color: var(--text-primary);
+}
+
+.ask-mode-pill:disabled {
+    opacity: 0.6;
+    cursor: wait;
+}
+
+.ask-mode-pill.active,
+.ask-mode-pill[aria-pressed="true"] {
+    background: var(--segment-thumb);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: var(--shadow-segment);
+}
+
+.ask-handoff-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.65rem;
+}
+
+.ask-primary-copy-btn {
+    appearance: none;
+    cursor: pointer;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-block-size: 2rem;
+    padding: 0.32rem 0.85rem;
+    border-radius: 8px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+    background: var(--accent-primary);
+    color: #FFFFFF;
+    border: var(--border-width-hairline, 0.5px) solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 1px 2px rgba(0, 122, 255, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    transition: background-color 150ms ease, box-shadow 150ms ease, transform 120ms ease;
+}
+
+.ask-primary-copy-btn:hover:not(:disabled) {
+    background: var(--accent-hover);
+}
+
+.ask-primary-copy-btn:active:not(:disabled) {
+    transform: translateY(0.5px);
+}
+
+.ask-secondary-btn {
+    appearance: none;
+    cursor: pointer;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    min-block-size: 2rem;
+    padding: 0.3rem 0.68rem;
+    border-radius: 8px;
+    font-size: 0.74rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: transparent;
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.ask-secondary-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--accent-tint);
+    border-color: var(--border-strong);
+}
+
+#verify-scenario-reply-btn.verify-ready {
+    background: var(--accent-tint);
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    font-weight: 600;
+}

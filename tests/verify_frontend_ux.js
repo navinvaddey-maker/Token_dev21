@@ -1167,25 +1167,72 @@ async function runTestSuite() {
     // =========================================================================
     console.log('\n--- Suite 11: Phase 2/3/4 UI Updates & CSP Strictness ---');
 
-    // Phase 3: Deep Blueprint framing & preserved wire values
+    // Phase 3 / Ask UX Cleanup: Workspace Lens Chips, Unified Standard | Deep Blueprint Toggle & Clean Handoff Row
+    const askLensStrip = doc.getElementById('ask-lens-strip');
+    const askQueryInput = doc.getElementById('scenario-query-input');
+    const askStdBtn = doc.getElementById('ask-mode-standard-btn');
     const scenarioAggrBtn = doc.getElementById('scenario-compress-aggressive-btn');
-    const scenarioAggrBadge = doc.getElementById('scenario-aggr-badge');
+    const scenarioDisclaimerNote = doc.getElementById('scenario-disclaimer-note');
+    const handoffRow = doc.querySelector('.ask-handoff-row');
+    const copyPrimaryBtn = doc.getElementById('copy-scenario-output-btn');
+    const askVerifyBtn = doc.getElementById('verify-scenario-reply-btn');
     const scenarioToneAggressiveOpt = doc.querySelector('#scenario-style-select option[value="aggressive"]');
+    const handoffChatGpt = doc.querySelector('.ask-handoff-row [data-action="launchScenarioInExternalAi"][data-arg="chatgpt"]');
+    const handoffClaude = doc.querySelector('.ask-handoff-row [data-action="launchScenarioInExternalAi"][data-arg="claude"]');
+    const handoffGemini = doc.querySelector('.ask-handoff-row [data-action="launchScenarioInExternalAi"][data-arg="gemini"]');
+
     assert(
-        scenarioAggrBtn !== null &&
-        scenarioAggrBtn.getAttribute('data-action') === 'executeScenarioAggressiveCompress' &&
-        scenarioAggrBtn.textContent.trim() === 'Build Deep Blueprint Prompt for LLM',
-        `Phase 3: #scenario-compress-aggressive-btn updated to "Build Deep Blueprint Prompt for LLM" (got "${scenarioAggrBtn ? scenarioAggrBtn.textContent.trim() : 'null'}")`
+        doc.getElementById('ask-step-strip') === null &&
+        doc.getElementById('ask-verify-bar') === null,
+        'Ask UX: Redundant #ask-step-strip and #ask-verify-bar removed cleanly'
     );
     assert(
-        scenarioAggrBadge !== null &&
-        scenarioAggrBadge.textContent.replace(/\s+/g, ' ').trim() === 'Deep Blueprint: Grounded Prompt',
-        `Phase 3: #scenario-aggr-badge updated to "Deep Blueprint: Grounded Prompt" (got "${scenarioAggrBadge ? scenarioAggrBadge.textContent.trim() : 'null'}")`
+        askLensStrip !== null &&
+        askLensStrip.querySelectorAll('.ask-lens-chip').length === 7 &&
+        askQueryInput !== null &&
+        !askQueryInput.disabled,
+        'Ask UX: #ask-lens-strip renders 7 Workspace Lens chips and #scenario-query-input is never disabled'
+    );
+    assert(
+        askStdBtn !== null &&
+        askStdBtn.getAttribute('data-action') === 'setScenarioOutputMode' &&
+        askStdBtn.getAttribute('data-arg') === 'standard' &&
+        askStdBtn.textContent.trim() === 'Standard',
+        'Ask UX: #ask-mode-standard-btn wired to setScenarioOutputMode("standard")'
+    );
+    assert(
+        scenarioAggrBtn !== null &&
+        scenarioAggrBtn.getAttribute('data-action') === 'setScenarioOutputMode' &&
+        scenarioAggrBtn.getAttribute('data-arg') === 'deep_blueprint' &&
+        scenarioAggrBtn.textContent.trim() === 'Deep Blueprint',
+        `Ask UX: #scenario-compress-aggressive-btn updated to "Deep Blueprint" (got "${scenarioAggrBtn ? scenarioAggrBtn.textContent.trim() : 'null'}")`
+    );
+    assert(
+        handoffRow !== null &&
+        copyPrimaryBtn !== null &&
+        copyPrimaryBtn.classList.contains('ask-primary-copy-btn') &&
+        handoffRow.contains(copyPrimaryBtn) &&
+        askVerifyBtn !== null &&
+        askVerifyBtn.classList.contains('ask-secondary-btn') &&
+        handoffRow.contains(askVerifyBtn) &&
+        askVerifyBtn.getAttribute('data-action') === 'openScenarioVerifyModal' &&
+        scenarioDisclaimerNote !== null &&
+        handoffChatGpt !== null &&
+        handoffClaude !== null &&
+        handoffGemini !== null,
+        'Ask UX: .ask-handoff-row has primary #copy-scenario-output-btn.ask-primary-copy-btn, inline #verify-scenario-reply-btn.ask-secondary-btn, and external AI handoff buttons'
     );
     assert(
         scenarioToneAggressiveOpt !== null &&
         scenarioToneAggressiveOpt.textContent.includes('Assertive & risk-focused'),
         'Phase 3: Scenario tone selector <option value="aggressive"> remains preserved'
+    );
+
+    win.selectAskLens('finance');
+    assert(
+        doc.getElementById('scenario-domain-select')?.value === 'finance' &&
+        doc.querySelector('#ask-lens-strip .ask-lens-chip[data-arg="finance"]')?.classList.contains('active'),
+        'Ask UX: selectAskLens("finance") syncs #scenario-domain-select and active lens chip'
     );
 
     // Phase 2 UI: Blueprint Depth & Target LLM Format inside #advanced-options-disclosure

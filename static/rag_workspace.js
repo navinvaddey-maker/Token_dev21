@@ -138,8 +138,8 @@ const RagWorkspace = {
         if (askBtn) {
             askBtn.dataset.icon = normalized === 'own' ? 'laptop' : 'search';
             askBtn.textContent = normalized === 'own'
-                ? 'Query Own Local Folder'
-                : 'Query Internal Knowledge Base';
+                ? 'Build Prompt from Own Folder'
+                : 'Build Grounded Prompt for AI';
         }
 
         if (normalized === 'own') {

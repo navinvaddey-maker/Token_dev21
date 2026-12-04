@@ -16,7 +16,7 @@
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap"
         rel="stylesheet" />
     <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx4" />
-    <link rel="stylesheet" href="styles/studio.css?v=20261203-oryx4" />
+    <link rel="stylesheet" href="styles/studio.css?v=20261204-ask2" />
     <style>
         /* Critical-path desktop container & responsive breakpoints */
         .glass-card {
@@ -736,96 +736,113 @@
                             </aside>
 
                             <div>
-                                <!-- Compact Horizontal RAG Controls Toolbar (P2) -->
-                                <div class="rag-controls-bar">
-                                    <div class="form-row">
-                                        <label for="scenario-mode-select" class="section-label">Pipeline Mode</label>
-                                        <div class="select-wrap">
-                                            <select id="scenario-mode-select" class="tc-select"
-                                                data-change="handleScenarioModeChange">
-                                                <option value="Scenario">Scenario Mode</option>
-                                                <option value="Regular" selected>Regular Mode</option>
-                                            </select>
-                                            <div class="select-chevron" aria-hidden="true">▼</div>
+                                <!-- Workspace Lens Chip Bar -->
+                                <div style="margin-bottom: 0.65rem;">
+                                    <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.35rem;">
+                                        <span class="section-label" style="margin: 0;">Workspace Lens</span>
+                                        <div id="scenario-thread-bar" style="display: none; align-items: center; gap: 0.4rem;">
+                                            <span class="badge badge-accent" id="scenario-thread-badge" style="font-size: 0.72rem;">Active Thread</span>
+                                            <button type="button" class="copy-btn" data-action="resetScenarioThread" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;">New Thread</button>
                                         </div>
                                     </div>
-
-                                    <div class="form-row" id="domain-selector-row" style="display: none;">
-                                        <label for="scenario-domain-select" class="section-label">Domain Scope</label>
-                                        <div class="select-wrap">
-                                            <select id="scenario-domain-select" class="tc-select"
-                                                data-change="handleDomainChange">
-                                                <option value="" disabled selected>-- Select Domain --</option>
-                                                <option value="founder_dataroom">Founder Data Room</option>
-                                                <option value="policy_legislative">Policy &amp; Legislative</option>
-                                                <option value="academic">Academic &amp; Study</option>
-                                                <option value="legal">Legal</option>
-                                                <option value="business">Business</option>
-                                                <option value="finance">Finance</option>
-                                                <option value="general">General Documents</option>
-                                            </select>
-                                            <div class="select-chevron" aria-hidden="true">▼</div>
-                                        </div>
-                                    </div>
-
-                                    <div class="form-row" id="geography-selector-row" style="display: none;">
-                                        <label for="scenario-geography-select" class="section-label">Geography</label>
-                                        <div class="select-wrap">
-                                            <select id="scenario-geography-select" class="tc-select">
-                                                <option value="">Any Region</option>
-                                                <option value="eu">European Union (EU)</option>
-                                                <option value="us">United States</option>
-                                                <option value="us_federal">United States — Federal</option>
-                                                <option value="us_state">United States — State</option>
-                                                <option value="india">India</option>
-                                                <option value="uk">United Kingdom</option>
-                                                <option value="singapore">Singapore</option>
-                                                <option value="global">Global / Multi-Jurisdiction</option>
-                                            </select>
-                                            <div class="select-chevron" aria-hidden="true">▼</div>
-                                        </div>
-                                    </div>
-
-                                    <div class="form-row" id="style-selector-row">
-                                        <label for="scenario-style-select" class="section-label">Output Style</label>
-                                        <div class="select-wrap">
-                                            <select id="scenario-style-select" class="tc-select">
-                                                <option value="balanced" selected>Balanced — Clear, measured response
-                                                </option>
-                                                <option value="concise">Concise — Direct bulleted findings</option>
-                                                <option value="detailed">Detailed — Comprehensive synthesis</option>
-                                                <option value="aggressive">Aggressive — Assertive &amp; risk-focused
-                                                </option>
-                                            </select>
-                                            <div class="select-chevron" aria-hidden="true">▼</div>
-                                        </div>
+                                    <div id="ask-lens-strip" class="ask-lens-strip" role="radiogroup" aria-label="Workspace Lens">
+                                        <button type="button" class="ask-lens-chip active" role="radio" aria-checked="true" aria-pressed="true" data-action="selectAskLens" data-arg="general">General</button>
+                                        <button type="button" class="ask-lens-chip" role="radio" aria-checked="false" aria-pressed="false" data-action="selectAskLens" data-arg="finance">Finance</button>
+                                        <button type="button" class="ask-lens-chip" role="radio" aria-checked="false" aria-pressed="false" data-action="selectAskLens" data-arg="founder_dataroom">Founder Data Room</button>
+                                        <button type="button" class="ask-lens-chip" role="radio" aria-checked="false" aria-pressed="false" data-action="selectAskLens" data-arg="legal">Legal</button>
+                                        <button type="button" class="ask-lens-chip" role="radio" aria-checked="false" aria-pressed="false" data-action="selectAskLens" data-arg="academic">Academic</button>
+                                        <button type="button" class="ask-lens-chip" role="radio" aria-checked="false" aria-pressed="false" data-action="selectAskLens" data-arg="policy_legislative">Policy &amp; Bills</button>
+                                        <button type="button" class="ask-lens-chip" role="radio" aria-checked="false" aria-pressed="false" data-action="selectAskLens" data-arg="business">Business</button>
                                     </div>
                                 </div>
-                                <div class="helper-text" id="mode-helper" style="margin-bottom: 0.75rem;">Regular mode
-                                    queries internal knowledge base with customized output styles &amp; citations.</div>
 
-                                <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.65rem;">
-                                    <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
-                                        <span style="font-size: 0.74rem; color: var(--text-muted);">Quick Start:</span>
-                                        <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="founder_dataroom" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Founder Diligence</button>
-                                        <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="academic" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Student Exam Prep</button>
-                                        <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="policy_legislative" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Policy Bill Brief</button>
-                                    </div>
-                                    <div id="scenario-thread-bar" style="display: none; align-items: center; gap: 0.4rem;">
-                                        <span class="badge badge-accent" id="scenario-thread-badge" style="font-size: 0.72rem;">Active Thread</span>
-                                        <button type="button" class="copy-btn" data-action="resetScenarioThread" style="font-size: 0.72rem; padding: 0.2rem 0.5rem;">New Thread</button>
-                                    </div>
+                                <!-- Quick Start Presets -->
+                                <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.65rem;">
+                                    <span style="font-size: 0.74rem; color: var(--text-muted);">Quick Start:</span>
+                                    <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="founder_dataroom" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Founder Diligence</button>
+                                    <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="academic" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Student Exam Prep</button>
+                                    <button type="button" class="copy-btn" data-action="applyScenarioPreset" data-arg="policy_legislative" style="font-size: 0.74rem; padding: 0.25rem 0.6rem;">Policy Bill Brief</button>
                                 </div>
+
+                                <!-- Collapsible Style & Region (Optional) Disclosure -->
+                                <details id="ask-advanced-options" class="ask-advanced-details" style="margin-bottom: 0.75rem;">
+                                    <summary>Style &amp; Region (Optional)</summary>
+                                    <div class="rag-controls-bar" style="margin-top: 0.55rem;">
+                                        <div class="form-row">
+                                            <label for="scenario-mode-select" class="section-label">Pipeline Mode</label>
+                                            <div class="select-wrap">
+                                                <select id="scenario-mode-select" class="tc-select"
+                                                    data-change="handleScenarioModeChange">
+                                                    <option value="Scenario" selected>Scenario Mode</option>
+                                                    <option value="Regular">Regular Mode</option>
+                                                </select>
+                                                <div class="select-chevron" aria-hidden="true">▼</div>
+                                            </div>
+                                        </div>
+
+                                        <div class="form-row" id="domain-selector-row">
+                                            <label for="scenario-domain-select" class="section-label">Domain Scope</label>
+                                            <div class="select-wrap">
+                                                <select id="scenario-domain-select" class="tc-select"
+                                                    data-change="handleDomainChange">
+                                                    <option value="general" selected>General Documents</option>
+                                                    <option value="founder_dataroom">Founder Data Room</option>
+                                                    <option value="policy_legislative">Policy &amp; Legislative</option>
+                                                    <option value="academic">Academic &amp; Study</option>
+                                                    <option value="legal">Legal</option>
+                                                    <option value="business">Business</option>
+                                                    <option value="finance">Finance</option>
+                                                </select>
+                                                <div class="select-chevron" aria-hidden="true">▼</div>
+                                            </div>
+                                        </div>
+
+                                        <div class="form-row" id="geography-selector-row">
+                                            <label for="scenario-geography-select" class="section-label">Geography</label>
+                                            <div class="select-wrap">
+                                                <select id="scenario-geography-select" class="tc-select">
+                                                    <option value="">Any Region</option>
+                                                    <option value="eu">European Union (EU)</option>
+                                                    <option value="us">United States</option>
+                                                    <option value="us_federal">United States — Federal</option>
+                                                    <option value="us_state">United States — State</option>
+                                                    <option value="india">India</option>
+                                                    <option value="uk">United Kingdom</option>
+                                                    <option value="singapore">Singapore</option>
+                                                    <option value="global">Global / Multi-Jurisdiction</option>
+                                                </select>
+                                                <div class="select-chevron" aria-hidden="true">▼</div>
+                                            </div>
+                                        </div>
+
+                                        <div class="form-row" id="style-selector-row" style="display: none;">
+                                            <label for="scenario-style-select" class="section-label">Output Style</label>
+                                            <div class="select-wrap">
+                                                <select id="scenario-style-select" class="tc-select">
+                                                    <option value="balanced" selected>Balanced — Clear, measured response
+                                                    </option>
+                                                    <option value="concise">Concise — Direct bulleted findings</option>
+                                                    <option value="detailed">Detailed — Comprehensive synthesis</option>
+                                                    <option value="aggressive">Aggressive — Assertive &amp; risk-focused
+                                                    </option>
+                                                </select>
+                                                <div class="select-chevron" aria-hidden="true">▼</div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="helper-text" id="mode-helper" style="margin-top: 0.4rem;">Scenario mode enforces structured domain pipeline &amp; schema completeness check.</div>
+                                </details>
 
                                 <div class="form-row">
-                                    <label for="scenario-query-input" class="section-label">Query / Intake</label>
+                                    <label for="scenario-query-input" class="section-label">What do you want the AI to answer from your docs?</label>
                                     <textarea id="scenario-query-input" class="tc-textarea"
-                                        placeholder="Ask a question against internal knowledge base..."></textarea>
+                                        placeholder="Ask a question about your uploaded or local documents..."></textarea>
+                                    <div class="helper-text" style="margin-top: 0.35rem;">Builds a citation-locked [F#] prompt ready to paste into ChatGPT, Claude, or Gemini.</div>
                                 </div>
 
                                 <button type="button" class="tc-compress-btn oryx-icon-start" data-action="executeScenarioAsk"
                                     id="ask-btn" data-icon="search">
-                                    Query Internal Knowledge Base
+                                    Build Grounded Prompt for AI
                                 </button>
 
                                 <div id="scenario-result-section" style="display:none; margin-top: 1.25rem;">
@@ -841,34 +858,13 @@
                                         </div>
                                     </div>
 
-                                    <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
-                                        <div class="section-label" id="scenario-result-header" style="margin: 0;">Response Output</div>
-                                        <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">
-                                            <button type="button" class="copy-btn oryx-icon-start" id="copy-scenario-output-btn"
-                                                data-action="copyScenarioOutput" data-icon="clipboard">
-                                                Copy Prompt
-                                            </button>
-                                            <button type="button" class="copy-btn" id="export-scenario-md-btn"
-                                                data-action="exportScenarioMarkdown">
-                                                Export .md
-                                            </button>
-                                            <button type="button" class="copy-btn" id="verify-scenario-reply-btn"
-                                                data-action="openScenarioVerifyModal">
-                                                Verify LLM Reply
-                                            </button>
-                                        </div>
-                                    </div>
-                                    <div class="output-box" id="scenario-result-output"
-                                        style="font-family: 'Inter', sans-serif;"></div>
-                                    <div id="scenario-disclaimer-note" class="helper-text"
-                                        style="display:none; margin-top: 0.55rem; font-size: 0.76rem;"></div>
-
-                                    <div id="scenario-conflicts-box" style="margin-top: 1rem; display: none; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--danger, #e11d48); background: rgba(225, 29, 72, 0.08);">
+                                    <!-- Evidence & Conflicts FIRST -->
+                                    <div id="scenario-conflicts-box" style="margin-bottom: 0.85rem; display: none; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--danger, #e11d48); background: rgba(225, 29, 72, 0.08);">
                                         <div class="section-label" style="color: var(--danger, #e11d48); margin-bottom: 0.25rem;">Detected Cross-Document Conflicts</div>
                                         <ul id="scenario-conflicts-list" style="margin: 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--body-text);"></ul>
                                     </div>
 
-                                    <div id="scenario-citations-box" style="margin-top: 1rem; display: none;">
+                                    <div id="scenario-citations-box" style="margin-bottom: 0.9rem; display: none;">
                                         <div class="section-label">Retrieved Internal Citations (Click to Preview Evidence)</div>
                                         <ul id="scenario-citations-list"
                                             style="margin: 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--text-muted);">
@@ -876,45 +872,50 @@
                                         <div id="scenario-citation-preview" style="display: none; margin-top: 0.65rem; padding: 0.75rem 0.9rem; border-radius: 0.5rem; border: 1px solid var(--copy-border); background: var(--tag-bg); font-size: 0.8rem; white-space: pre-wrap; color: var(--body-text);"></div>
                                     </div>
 
-                                    <!-- Aggressive Compression Conversion Action -->
-                                    <div id="scenario-aggressive-cta"
-                                        style="margin-top: 1.25rem; padding: 1.1rem; border-radius: 0.75rem; background: var(--tag-bg); border: 1px solid var(--copy-border);">
-                                        <div
-                                            style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem;">
-                                            <div>
-                                                <h3
-                                                    style="margin: 0 0 0.25rem 0; font-size: 0.94rem; color: var(--head-text); display: flex; align-items: center; gap: 0.4rem;">
-                                                    <span class="oryx-icon" data-icon="zap" aria-hidden="true"></span> Satisfied with Grounded Evidence?
-                                                </h3>
-                                                <p style="margin: 0; font-size: 0.82rem; color: var(--body-text);">
-                                                    Convert to an ultra-clean prompt for LLMs: strips raw chunk wrappers
-                                                    and compresses context with zero hallucination.
-                                                </p>
+                                    <!-- Single Unified AI-Ready Prompt Card -->
+                                    <div class="ask-prompt-card">
+                                        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.4rem; flex-wrap: wrap; gap: 0.5rem;">
+                                            <div class="section-label" id="scenario-result-header" style="margin: 0;">AI-Ready Prompt</div>
+                                            <div class="ask-mode-segmented" role="group" aria-label="Prompt Output Mode">
+                                                <button type="button" id="ask-mode-standard-btn" class="ask-mode-pill active"
+                                                    data-action="setScenarioOutputMode" data-arg="standard" aria-pressed="true">Standard</button>
+                                                <button type="button" id="scenario-compress-aggressive-btn" class="ask-mode-pill"
+                                                    data-action="setScenarioOutputMode" data-arg="deep_blueprint" aria-pressed="false">Deep Blueprint</button>
                                             </div>
-                                            <button type="button" class="tc-compress-btn oryx-icon-start" id="scenario-compress-aggressive-btn" data-action="executeScenarioAggressiveCompress" data-icon="flame" style="width: auto; padding: 0.65rem 1.25rem; font-size: 0.82rem; margin: 0;">Build Deep Blueprint Prompt for LLM</button>
                                         </div>
-                                    </div>
+                                        <div id="ask-mode-hint" class="helper-text" style="margin-bottom: 0.65rem;">Standard: verbatim [F#] passages — best for quick answers &amp; exact quotes.</div>
 
-                                    <!-- Aggressive Clean LLM Output Section -->
-                                    <div id="scenario-aggressive-result-section"
-                                        style="display: none; margin-top: 1.25rem;">
-                                        <hr class="divider">
-                                        <div
-                                            style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
-                                            <div
-                                                style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
-                                                <span class="badge badge-accent" id="scenario-aggr-badge">Deep Blueprint: Grounded Prompt</span>
-                                                <span class="badge badge-success" id="scenario-aggr-tes">Deterministic Grounding Ready</span>
-                                            </div>
-                                            <button type="button" class="copy-btn oryx-icon-start" id="copy-aggr-prompt-btn"
-                                                data-action="copyAggressivePrompt" data-icon="clipboard">
-                                                Copy for LLM
+                                        <div class="ask-handoff-row">
+                                            <button type="button" class="ask-primary-copy-btn oryx-icon-start" id="copy-scenario-output-btn"
+                                                data-action="copyScenarioOutput" data-icon="clipboard">
+                                                Copy Prompt
+                                            </button>
+                                            <button type="button" class="ask-secondary-btn"
+                                                data-action="launchScenarioInExternalAi" data-arg="chatgpt">
+                                                &#8599; ChatGPT
+                                            </button>
+                                            <button type="button" class="ask-secondary-btn"
+                                                data-action="launchScenarioInExternalAi" data-arg="claude">
+                                                &#8599; Claude
+                                            </button>
+                                            <button type="button" class="ask-secondary-btn"
+                                                data-action="launchScenarioInExternalAi" data-arg="gemini">
+                                                &#8599; Gemini
+                                            </button>
+                                            <button type="button" class="ask-secondary-btn" id="verify-scenario-reply-btn"
+                                                data-action="openScenarioVerifyModal">
+                                                Verify Reply
+                                            </button>
+                                            <button type="button" class="ask-secondary-btn" id="export-scenario-md-btn"
+                                                data-action="exportScenarioMarkdown">
+                                                Export .md
                                             </button>
                                         </div>
 
-                                        <div class="section-label">Clean LLM Prompt Payload (Ready for API / Chat)</div>
-                                        <div class="output-box" id="scenario-aggressive-output"
-                                            style="font-size: 0.78rem;"></div>
+                                        <div class="output-box" id="scenario-result-output"
+                                            style="font-family: 'Inter', sans-serif;"></div>
+                                        <div id="scenario-disclaimer-note" class="helper-text"
+                                            style="display:none; margin-top: 0.55rem; font-size: 0.76rem;"></div>
                                     </div>
                                 </div>
                             </div>
@@ -1168,9 +1169,9 @@
 
     <script src="oryx_dom_utils.js?v=20261203-oryx4"></script>
     <script src="mock_api.js?v=20261203-oryx4"></script>
-    <script src="local_vault.js?v=20261203-oryx4"></script>
-    <script src="rag_workspace.js?v=20261203-oryx4"></script>
-    <script src="app.js?v=20261203-oryx4"></script>
+    <script src="local_vault.js?v=20261204-ask2"></script>
+    <script src="rag_workspace.js?v=20261204-ask2"></script>
+    <script src="app.js?v=20261204-ask2"></script>
 </body>
 
 </html>
