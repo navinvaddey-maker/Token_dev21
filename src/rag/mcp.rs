@@ -5,10 +5,10 @@
 //! verification with tamper-evident SHA-256 audit certificates):
 //! - Speaks strict newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (zero external MCP crates).
 //! - Never writes logs or diagnostics to `stdout`; all operational output uses `tracing`/`stderr`.
-//! - Exposes four deterministic local tools: `vault_search`, `detect_conflicts`,
-//!   `compress_context`, and `verify_answer`.
+//! - Exposes six deterministic local tools: `vault_search`, `detect_conflicts`,
+//!   `compress_context`, `verify_answer`, `firewall_prepare`, and `firewall_verify_restore`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -22,7 +22,9 @@ use tokio::sync::Mutex;
 
 use crate::npae::aggressive::config::{ConfigHandle, ConfigLoader, UnifiedConfig};
 use crate::npae::aggressive::structurer::{EvidenceBundle, PromptBudget, Provenance};
-use crate::npae::grounding::verifier::{verify_grounding, NumberedFact, VerifyGroundingRequest};
+use crate::npae::grounding::verifier::{
+    verify_grounding, GroundingReport, NumberedFact, VerifyGroundingRequest,
+};
 use crate::npae::ory::OryEngine;
 use crate::npae::schema::types::{NpaeConfig, RenderStyle};
 use crate::pipeline::orchestrator::PipelineOrchestrator;
@@ -33,6 +35,7 @@ use crate::utils::sync::OryxSyncGuard;
 use crate::utils::tokens::estimate_tokens;
 
 use super::embeddings::EmbeddingEngine;
+use super::firewall::{OryxContextFirewall, PiiRedactionMap};
 use super::local::{
     LocalIndexStore, LocalRagError, LocalRetrieveRequest, DEFAULT_LOCAL_EXTENSIONS,
 };
@@ -47,6 +50,8 @@ pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
 const MAX_MCP_PROMPT_BYTES: usize = 64 * 1024;
 /// Maximum accepted prompt length in whitespace-delimited words for `compress_context`.
 const MAX_MCP_PROMPT_WORDS: usize = 8_000;
+/// Maximum number of reversible PII vaults retained in-memory on [`OryxMcpServer`] (FIFO eviction).
+const MAX_MCP_FIREWALL_VAULT_ENTRIES: usize = 256;
 
 /// Supported MCP protocol revision announced in `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -68,6 +73,8 @@ pub struct OryxMcpServer {
     store: Arc<RwLock<LocalIndexStore>>,
     embeddings: EmbeddingEngine,
     orchestrator: Arc<PipelineOrchestrator>,
+    firewall: OryxContextFirewall,
+    firewall_vault: std::sync::Mutex<VecDeque<(String, PiiRedactionMap)>>,
     runtime_handle: Option<tokio::runtime::Handle>,
 }
 
@@ -171,6 +178,45 @@ struct VerifyAnswerArgs {
     harness_prompt: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct FirewallPrepareArgs {
+    prompt: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    conflict_count: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirewallVerifyRestoreArgs {
+    llm_answer: String,
+    #[serde(default)]
+    facts: Option<Vec<FactArgInput>>,
+    #[serde(default)]
+    harness_prompt: Option<String>,
+    #[serde(default)]
+    vault_id: Option<String>,
+    #[serde(default)]
+    redaction_map: Option<PiiRedactionMap>,
+    #[serde(default)]
+    restore_secrets: Option<bool>,
+}
+
+/// Sanitized MCP response for `firewall_prepare` keeping raw PII/secrets strictly in the
+/// server-local vault indexed by `vault_id`.
+#[derive(Debug, Clone, Serialize)]
+struct McpFirewallPrepareResponse {
+    vault_id: String,
+    sanitized_prompt: String,
+    compressed_prompt: String,
+    input_tokens: u32,
+    output_tokens: u32,
+    savings_pct: f64,
+    pii_entities_masked: usize,
+    placeholders: Vec<String>,
+    recommended_model_tier: String,
+}
+
 /// Internal dispatch error separating JSON-RPC protocol errors (`-32602`) from
 /// tool execution failures (`isError: true`).
 enum ToolDispatchError {
@@ -190,21 +236,27 @@ impl OryxMcpServer {
         embeddings: EmbeddingEngine,
         orchestrator: Arc<PipelineOrchestrator>,
     ) -> Self {
+        let firewall = OryxContextFirewall::new(Arc::clone(&orchestrator));
         Self {
             store,
             embeddings,
             orchestrator,
+            firewall,
+            firewall_vault: std::sync::Mutex::new(VecDeque::with_capacity(
+                MAX_MCP_FIREWALL_VAULT_ENTRIES,
+            )),
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
     /// Attaches an explicit Tokio runtime [`tokio::runtime::Handle`] so `compress_context`
-    /// reuses the caller's runtime instead of spawning a new thread/runtime per call.
+    /// and `firewall_prepare` reuse the caller's runtime instead of spawning a new thread/runtime per call.
     ///
     /// # Panics
     /// Never.
     #[must_use]
     pub fn with_runtime_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.firewall = self.firewall.with_runtime_handle(handle.clone());
         self.runtime_handle = Some(handle);
         self
     }
@@ -420,6 +472,8 @@ impl OryxMcpServer {
             "detect_conflicts" => self.exec_detect_conflicts(args_val),
             "compress_context" => self.exec_compress_context(args_val),
             "verify_answer" => Self::exec_verify_answer(args_val),
+            "firewall_prepare" => self.exec_firewall_prepare(args_val),
+            "firewall_verify_restore" => self.exec_firewall_verify_restore(args_val),
             unknown => Err(ToolDispatchError::InvalidParams(format!(
                 "Invalid params: unknown tool '{unknown}'"
             ))),
@@ -712,15 +766,10 @@ impl OryxMcpServer {
             }
         }
 
-        let harness_prompt_sha256 = args
-            .harness_prompt
-            .as_deref()
-            .map(|h| OryxHasher::compute_sha256_hex_digest(h.as_bytes()));
-
         let req = VerifyGroundingRequest {
             facts: plain_facts.clone(),
             numbered_facts: numbered_facts.clone(),
-            harness_prompt: args.harness_prompt,
+            harness_prompt: args.harness_prompt.clone(),
             requested_items: Vec::new(),
             llm_answer: args.llm_answer.clone(),
         };
@@ -728,75 +777,14 @@ impl OryxMcpServer {
         let report =
             verify_grounding(&req).map_err(|e| ToolDispatchError::Execution(e.to_string()))?;
 
-        // Collect all fact IDs (supplied + cited across grounded, partial, and not_found) and
-        // canonical `{id, text}` tuples deterministically for the tamper-evident audit certificate.
-        let mut fact_ids: Vec<String> = Vec::new();
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut canonical_facts: Vec<Value> = Vec::new();
-        for nf in &numbered_facts {
-            let norm = nf
-                .id
-                .trim()
-                .trim_matches(|c| c == '[' || c == ']')
-                .to_string();
-            if !norm.is_empty() && seen_ids.insert(norm.clone()) {
-                fact_ids.push(norm.clone());
-            }
-            canonical_facts.push(json!({ "id": norm, "text": nf.text }));
-        }
-        for (idx, plain) in plain_facts.iter().enumerate() {
-            let id = format!("F{}", idx + 1);
-            if seen_ids.insert(id.clone()) {
-                fact_ids.push(id.clone());
-            }
-            canonical_facts.push(json!({ "id": id, "text": plain }));
-        }
-        for cited in report
-            .grounded
-            .iter()
-            .chain(report.partial.iter())
-            .chain(report.not_found.iter())
-            .flat_map(|item| item.cited_facts.iter())
-            .chain(
-                report
-                    .unsupported_claims
-                    .iter()
-                    .flat_map(|claim| claim.cited_facts.iter()),
-            )
-        {
-            if !cited.is_empty() && seen_ids.insert(cited.clone()) {
-                fact_ids.push(cited.clone());
-            }
-        }
-
-        let certificate_id = format!("oryx-cert-{}", uuid::Uuid::new_v4());
-        let timestamp_utc = chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        let unsupported_count = report.unsupported_claims.len();
-        let canonical = json!({
-            "certificate_id": certificate_id,
-            "llm_answer": args.llm_answer,
-            "fact_ids": fact_ids,
-            "facts": canonical_facts,
-            "harness_prompt_sha256": harness_prompt_sha256,
-            "passed": report.passed,
-            "grounding_score": report.grounding_score,
-            "unsupported_count": unsupported_count,
-            "timestamp_utc": timestamp_utc,
-        });
-        let canonical_bytes = serde_json::to_vec(&canonical).map_err(|e| {
-            ToolDispatchError::Execution(format!("failed to serialize audit certificate: {e}"))
-        })?;
-        let content_sha256 = OryxHasher::compute_sha256_hex_digest(&canonical_bytes);
-
-        let certificate = VerificationCertificate {
-            certificate_id,
-            timestamp_utc,
-            passed: report.passed,
-            grounding_score: report.grounding_score,
-            fact_ids,
-            content_sha256,
-            unsupported_count,
-        };
+        let certificate = build_verification_certificate(
+            &args.llm_answer,
+            &plain_facts,
+            &numbered_facts,
+            args.harness_prompt.as_deref(),
+            &report,
+        )
+        .map_err(ToolDispatchError::Execution)?;
 
         Ok(json!({
             "passed": report.passed,
@@ -810,12 +798,210 @@ impl OryxMcpServer {
             "verification_certificate": certificate
         }))
     }
+
+    fn exec_firewall_prepare(&self, args_val: Value) -> Result<Value, ToolDispatchError> {
+        let args: FirewallPrepareArgs = serde_json::from_value(args_val)
+            .map_err(|e| ToolDispatchError::InvalidParams(format!("Invalid params: {e}")))?;
+
+        let result = self
+            .firewall
+            .prepare_request(
+                &args.prompt,
+                args.mode.as_deref(),
+                args.conflict_count.unwrap_or(0),
+            )
+            .map_err(|err| {
+                if err.starts_with("Invalid params:") {
+                    ToolDispatchError::InvalidParams(err)
+                } else {
+                    ToolDispatchError::Execution(err)
+                }
+            })?;
+
+        // ARCH: ARCHITECTURE.md §2.1 — Retain raw `redaction_map` strictly on-device inside the
+        // bounded FIFO vault and return only an opaque `vault_id` over MCP `tools/call`.
+        let vault_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut vault = OryxSyncGuard::lock_mutex_recovering_poison(&self.firewall_vault);
+            while vault.len() >= MAX_MCP_FIREWALL_VAULT_ENTRIES {
+                vault.pop_front();
+            }
+            vault.push_back((vault_id.clone(), result.redaction_map));
+        }
+
+        let response = McpFirewallPrepareResponse {
+            vault_id,
+            sanitized_prompt: result.sanitized_prompt,
+            compressed_prompt: result.compressed_prompt,
+            input_tokens: result.input_tokens,
+            output_tokens: result.output_tokens,
+            savings_pct: result.savings_pct,
+            pii_entities_masked: result.pii_entities_masked,
+            placeholders: result.placeholders,
+            recommended_model_tier: result.recommended_model_tier,
+        };
+
+        serde_json::to_value(response)
+            .map_err(|e| ToolDispatchError::Execution(format!("serialization error: {e}")))
+    }
+
+    fn exec_firewall_verify_restore(&self, args_val: Value) -> Result<Value, ToolDispatchError> {
+        let args: FirewallVerifyRestoreArgs = serde_json::from_value(args_val)
+            .map_err(|e| ToolDispatchError::InvalidParams(format!("Invalid params: {e}")))?;
+
+        let mut numbered_facts = Vec::new();
+        if let Some(raw_facts) = args.facts {
+            for (idx, item) in raw_facts.into_iter().enumerate() {
+                match item {
+                    FactArgInput::Numbered(nf) => numbered_facts.push(nf),
+                    FactArgInput::Plain(text) => numbered_facts.push(NumberedFact {
+                        id: format!("F{}", idx + 1),
+                        text,
+                    }),
+                }
+            }
+        }
+
+        let redaction_map = if let Some(direct_map) = args.redaction_map {
+            direct_map
+        } else if let Some(ref vault_id) = args.vault_id {
+            let trimmed_id = vault_id.trim();
+            if trimmed_id.is_empty() {
+                return Err(ToolDispatchError::InvalidParams(
+                    "Invalid params: 'vault_id' must not be empty".to_string(),
+                ));
+            }
+            let vault = OryxSyncGuard::lock_mutex_recovering_poison(&self.firewall_vault);
+            vault
+                .iter()
+                .rev()
+                .find(|(id, _)| id == trimmed_id)
+                .map(|(_, map)| map.clone())
+                .ok_or_else(|| {
+                    ToolDispatchError::InvalidParams(format!(
+                        "Invalid params: unknown or evicted vault_id '{trimmed_id}'"
+                    ))
+                })?
+        } else {
+            PiiRedactionMap::default()
+        };
+        let restore_secrets = args.restore_secrets.unwrap_or(false);
+
+        let result = self
+            .firewall
+            .verify_and_restore(
+                &args.llm_answer,
+                &numbered_facts,
+                args.harness_prompt.as_deref(),
+                &redaction_map,
+                restore_secrets,
+            )
+            .map_err(|err| {
+                if err.starts_with("Invalid params:") {
+                    ToolDispatchError::InvalidParams(err)
+                } else {
+                    ToolDispatchError::Execution(err)
+                }
+            })?;
+
+        serde_json::to_value(result)
+            .map_err(|e| ToolDispatchError::Execution(format!("serialization error: {e}")))
+    }
+}
+
+/// Builds a tamper-evident EU AI Act Article 12 SHA-256 [`VerificationCertificate`] from a
+/// deterministic [`GroundingReport`] and its canonical facts.
+///
+/// // ARCH: ARCHITECTURE.md §7.2 (`GAP-42`) — Single canonical certificate builder shared across
+/// // `verify_answer` and [`OryxContextFirewall::verify_and_restore`].
+///
+/// # Errors
+/// Returns `Err(String)` if canonical certificate payload serialization fails.
+///
+/// # Panics
+/// Never.
+pub fn build_verification_certificate(
+    llm_answer: &str,
+    plain_facts: &[String],
+    numbered_facts: &[NumberedFact],
+    harness_prompt: Option<&str>,
+    report: &GroundingReport,
+) -> Result<VerificationCertificate, String> {
+    let harness_prompt_sha256 =
+        harness_prompt.map(|h| OryxHasher::compute_sha256_hex_digest(h.as_bytes()));
+
+    let mut fact_ids: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut canonical_facts: Vec<Value> = Vec::new();
+    for nf in numbered_facts {
+        let norm = nf
+            .id
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_string();
+        if !norm.is_empty() && seen_ids.insert(norm.clone()) {
+            fact_ids.push(norm.clone());
+        }
+        canonical_facts.push(json!({ "id": norm, "text": nf.text }));
+    }
+    for (idx, plain) in plain_facts.iter().enumerate() {
+        let id = format!("F{}", idx + 1);
+        if seen_ids.insert(id.clone()) {
+            fact_ids.push(id.clone());
+        }
+        canonical_facts.push(json!({ "id": id, "text": plain }));
+    }
+    for cited in report
+        .grounded
+        .iter()
+        .chain(report.partial.iter())
+        .chain(report.not_found.iter())
+        .flat_map(|item| item.cited_facts.iter())
+        .chain(
+            report
+                .unsupported_claims
+                .iter()
+                .flat_map(|claim| claim.cited_facts.iter()),
+        )
+    {
+        if !cited.is_empty() && seen_ids.insert(cited.clone()) {
+            fact_ids.push(cited.clone());
+        }
+    }
+
+    let certificate_id = format!("oryx-cert-{}", uuid::Uuid::new_v4());
+    let timestamp_utc = chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let unsupported_count = report.unsupported_claims.len();
+    let canonical = json!({
+        "certificate_id": certificate_id,
+        "llm_answer": llm_answer,
+        "fact_ids": fact_ids,
+        "facts": canonical_facts,
+        "harness_prompt_sha256": harness_prompt_sha256,
+        "passed": report.passed,
+        "grounding_score": report.grounding_score,
+        "unsupported_count": unsupported_count,
+        "timestamp_utc": timestamp_utc,
+    });
+    let canonical_bytes = serde_json::to_vec(&canonical)
+        .map_err(|e| format!("failed to serialize audit certificate: {e}"))?;
+    let content_sha256 = OryxHasher::compute_sha256_hex_digest(&canonical_bytes);
+
+    Ok(VerificationCertificate {
+        certificate_id,
+        timestamp_utc,
+        passed: report.passed,
+        grounding_score: report.grounding_score,
+        fact_ids,
+        content_sha256,
+        unsupported_count,
+    })
 }
 
 /// Resolves `UnifiedConfig` from `ORYX_CONFIG_PATH`, CWD/exe-relative `config/unified.json`,
 /// or the compile-time embedded `config/unified.json` fallback so MCP launches from `/` or `$HOME`
 /// retain full domain taxonomy coverage.
-fn load_default_unified_config() -> UnifiedConfig {
+pub(crate) fn load_default_unified_config() -> UnifiedConfig {
     if let Ok(env_path) = std::env::var("ORYX_CONFIG_PATH") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
@@ -866,7 +1052,7 @@ fn drain_until_newline<R: BufRead>(reader: &mut R) -> io::Result<()> {
 /// Executes an async orchestrator future, reusing `runtime_handle` directly when off-runtime
 /// (e.g. `spawn_blocking` stdio worker) or isolating via `std::thread::scope` if already inside
 /// an active Tokio runtime (e.g. `#[tokio::test]`).
-fn block_on_orchestrator<F, T>(
+pub(crate) fn block_on_orchestrator<F, T>(
     runtime_handle: Option<&tokio::runtime::Handle>,
     fut: F,
 ) -> Result<T, String>
@@ -903,7 +1089,7 @@ where
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn compute_savings_pct(input_tokens: u32, output_tokens: u32) -> f64 {
+pub(crate) fn compute_savings_pct(input_tokens: u32, output_tokens: u32) -> f64 {
     if input_tokens == 0 {
         return 0.0;
     }
@@ -950,7 +1136,20 @@ fn tool_entry(name: &str, description: &str, schema: &Value) -> Value {
 }
 
 fn build_tools_list_result() -> Value {
-    let vault_search = tool_entry(
+    json!({
+        "tools": [
+            vault_search_tool_spec(),
+            detect_conflicts_tool_spec(),
+            compress_context_tool_spec(),
+            verify_answer_tool_spec(),
+            firewall_prepare_tool_spec(),
+            firewall_verify_restore_tool_spec()
+        ]
+    })
+}
+
+fn vault_search_tool_spec() -> Value {
+    tool_entry(
         "vault_search",
         "Search the local offline RAG document vault (.pdf, .docx, .txt, .md) using hybrid ONNX/hash dense + BM25 RRF retrieval and return [F#]-numbered grounded chunks.",
         &json!({
@@ -962,9 +1161,11 @@ fn build_tools_list_result() -> Value {
             },
             "required": ["query"]
         }),
-    );
+    )
+}
 
-    let detect_conflicts = tool_entry(
+fn detect_conflicts_tool_spec() -> Value {
+    tool_entry(
         "detect_conflicts",
         "Run deterministic EvidenceBundle cross-document numeric and multi-currency contradiction detection over either provided facts or local vault chunks retrieved for a query.",
         &json!({
@@ -975,9 +1176,11 @@ fn build_tools_list_result() -> Value {
                 "top_k": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10, "description": "Maximum number of vault chunks to inspect when searching by query." }
             }
         }),
-    );
+    )
+}
 
-    let compress_context = tool_entry(
+fn compress_context_tool_spec() -> Value {
+    tool_entry(
         "compress_context",
         "Compress and structure an LLM prompt in-memory using PipelineOrchestrator while preserving CONSTRAINT_LOCK tokens, negations, and numerical bounds.",
         &json!({
@@ -988,9 +1191,11 @@ fn build_tools_list_result() -> Value {
             },
             "required": ["prompt"]
         }),
-    );
+    )
+}
 
-    let verify_answer = tool_entry(
+fn verify_answer_tool_spec() -> Value {
+    tool_entry(
         "verify_answer",
         "Deterministically verify an LLM answer against cited [F#] facts via verify_grounding() and emit a tamper-evident SHA-256 verification_certificate for EU AI Act Article 12 auditability.",
         &json!({
@@ -1010,11 +1215,53 @@ fn build_tools_list_result() -> Value {
             },
             "required": ["llm_answer"]
         }),
-    );
+    )
+}
 
-    json!({
-        "tools": [vault_search, detect_conflicts, compress_context, verify_answer]
-    })
+fn firewall_prepare_tool_spec() -> Value {
+    tool_entry(
+        "firewall_prepare",
+        "Sanitize raw PII/secrets locally into deterministic placeholders ([EMAIL_#], [PHONE_#], [SSN_#], [SECRET_#]), compress via PipelineOrchestrator while preserving placeholders, and recommend a deterministic model tier.",
+        &json!({
+            "type": "object",
+            "properties": {
+                "prompt": { "type": "string", "description": "Raw prompt text to sanitize, compress, and route." },
+                "mode": { "type": "string", "enum": ["balanced", "gentle", "aggressive"], "default": "balanced", "description": "Compression mode: balanced (default), gentle, or aggressive." },
+                "conflict_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of unresolved evidence conflicts used in deterministic tier routing." }
+            },
+            "required": ["prompt"]
+        }),
+    )
+}
+
+fn firewall_verify_restore_tool_spec() -> Value {
+    tool_entry(
+        "firewall_verify_restore",
+        "Verify a downstream LLM answer against [F#] facts with a tamper-evident SHA-256 certificate and restore non-secret PII placeholders locally on-device.",
+        &json!({
+            "type": "object",
+            "properties": {
+                "llm_answer": { "type": "string", "description": "Candidate LLM answer containing [F#] citations and/or redaction placeholders." },
+                "facts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": { "id": { "type": "string" }, "text": { "type": "string" } },
+                        "required": ["id", "text"]
+                    },
+                    "description": "Optional list of {id, text} numbered facts to verify against."
+                },
+                "harness_prompt": { "type": "string", "description": "Optional rendered harness prompt containing <facts> or <context> XML tags." },
+                "vault_id": { "type": "string", "description": "Opaque vault identifier returned by firewall_prepare for on-device PII restoration." },
+                "redaction_map": {
+                    "type": "object",
+                    "description": "Optional explicit reversible PII redaction map for direct callers."
+                },
+                "restore_secrets": { "type": "boolean", "default": false, "description": "Whether to restore [SECRET_#] placeholders (defaults to false for defense-in-depth)." }
+            },
+            "required": ["llm_answer"]
+        }),
+    )
 }
 
 fn serialize_jsonrpc_result(id: &Value, result: &Value) -> String {
@@ -1122,7 +1369,7 @@ mod tests {
         assert_eq!(ping_json["id"], "p1");
         assert_eq!(ping_json["result"], json!({}));
 
-        // 4. tools/list -> 4 tools
+        // 4. tools/list -> 6 tools
         let list_resp = server
             .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list returns response");
@@ -1130,7 +1377,7 @@ mod tests {
         let tools = list_json["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 6);
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         assert_eq!(
             names,
@@ -1138,7 +1385,9 @@ mod tests {
                 "vault_search",
                 "detect_conflicts",
                 "compress_context",
-                "verify_answer"
+                "verify_answer",
+                "firewall_prepare",
+                "firewall_verify_restore"
             ]
         );
         for tool in tools {
@@ -1485,6 +1734,89 @@ mod tests {
                 .map(str::len),
             Some(64)
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mcp_firewall_prepare_and_verify_restore_roundtrip() {
+        let (server, dir) = make_test_server_with_vault(&[]);
+
+        let prep_req = json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "firewall_prepare",
+                "arguments": {
+                    "prompt": "What is the termination notice period for alice@acme.com with key sk-test1234567890?",
+                    "mode": "balanced",
+                    "conflict_count": 0
+                }
+            }
+        });
+        let prep_resp = server
+            .handle_jsonrpc_line(&prep_req.to_string())
+            .expect("firewall_prepare response");
+        assert!(
+            !prep_resp.contains("alice@acme.com") && !prep_resp.contains("sk-test1234567890"),
+            "firewall_prepare MCP response must never leak raw PII or secrets: {prep_resp}"
+        );
+        let (prep_payload, is_err) = parse_tool_payload(&prep_resp);
+        assert!(!is_err);
+        assert!(
+            prep_payload.get("redaction_map").is_none(),
+            "firewall_prepare MCP response must omit raw redaction_map"
+        );
+        let vault_id = prep_payload["vault_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .expect("non-empty vault_id");
+        assert!(prep_payload["sanitized_prompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("[EMAIL_1]") && !s.contains("alice@acme.com")));
+        assert!(prep_payload["compressed_prompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("[EMAIL_1]") && s.contains("[SECRET_1]")));
+        assert_eq!(
+            prep_payload["recommended_model_tier"].as_str(),
+            Some("Tier 1: Local SLM")
+        );
+
+        let verify_req = json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "firewall_verify_restore",
+                "arguments": {
+                    "llm_answer": "### Summary\n- Notice period for [EMAIL_1] is 30 days using [SECRET_1] [F1].",
+                    "facts": [
+                        { "id": "F1", "text": "Notice period for [EMAIL_1] is 30 days using [SECRET_1]." }
+                    ],
+                    "vault_id": vault_id,
+                    "restore_secrets": false
+                }
+            }
+        });
+        let verify_resp = server
+            .handle_jsonrpc_line(&verify_req.to_string())
+            .expect("firewall_verify_restore response");
+        let (verify_payload, verify_err) = parse_tool_payload(&verify_resp);
+        assert!(!verify_err);
+        assert_eq!(verify_payload["passed"], true);
+        assert_eq!(
+            verify_payload["verification_certificate"]["content_sha256"]
+                .as_str()
+                .map(str::len),
+            Some(64)
+        );
+        let restored = verify_payload["restored_answer"]
+            .as_str()
+            .expect("restored_answer");
+        assert!(restored.contains("alice@acme.com"));
+        assert!(restored.contains("[SECRET_1]"));
+        assert!(!restored.contains("sk-test1234567890"));
 
         let _ = fs::remove_dir_all(dir);
     }

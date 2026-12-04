@@ -375,6 +375,14 @@ impl ScenarioModeRouter {
                     self.egress_guard.validate_tool_registration(tool, None)?;
                 }
 
+                let detail_override = DetailLevelOverride::from_opt(detail_level);
+                let parser_summary = ScenarioParser::parse(question, domain_cfg);
+                // ARCH: ARCHITECTURE.md §3.2 — Classify pre-retrieval query complexity to adapt
+                // Cloud RAG retrieval breadth (`DirectLookup` -> 5, `StandardAnalysis` -> 7, `ComplexAnalysis` -> 10).
+                let pre_retrieval_complexity =
+                    classify_query_complexity(question, &[], &[], detail_override);
+                let adaptive_top_k = adaptive_top_k_for_complexity(pre_retrieval_complexity);
+
                 let is_own_data = matches!(data_source, ScenarioDataSource::Own { .. });
                 let (filtered_chunks, base_namespace) = match data_source {
                     ScenarioDataSource::Own { local_chunks } => {
@@ -408,7 +416,7 @@ impl ScenarioModeRouter {
                             query_text: question.to_string(),
                             user_id: user_id.to_string(),
                             document_ids: document_ids.map(<[String]>::to_vec),
-                            top_k: 5,
+                            top_k: adaptive_top_k,
                             min_similarity: min_sim,
                         };
 
@@ -437,8 +445,6 @@ impl ScenarioModeRouter {
                     }
                 };
 
-                let detail_override = DetailLevelOverride::from_opt(detail_level);
-                let parser_summary = ScenarioParser::parse(question, domain_cfg);
                 let prelim_complexity =
                     classify_query_complexity(question, &filtered_chunks, &[], detail_override);
                 let (_ok, mut gap_findings) = ScenarioGapCheck::evaluate_contextual(
@@ -748,6 +754,19 @@ impl ScenarioModeRouter {
                 app_mode
             )),
         }
+    }
+}
+
+/// Maps pre-retrieval [`QueryComplexity`] to adaptive Cloud RAG `top_k` retrieval depth.
+///
+/// # Panics
+/// Never.
+#[must_use]
+const fn adaptive_top_k_for_complexity(complexity: QueryComplexity) -> usize {
+    match complexity {
+        QueryComplexity::DirectLookup => 5,
+        QueryComplexity::StandardAnalysis => 7,
+        QueryComplexity::ComplexAnalysis => 10,
     }
 }
 
@@ -1233,5 +1252,45 @@ mod tests {
             .expect("regular ask with document_ids");
         assert!(regular_resp.output_text.contains("30 days"));
         assert!(!regular_resp.output_text.contains("90 days"));
+    }
+
+    #[test]
+    fn test_adaptive_top_k_for_complexity_tiers() {
+        assert_eq!(
+            adaptive_top_k_for_complexity(QueryComplexity::DirectLookup),
+            5
+        );
+        assert_eq!(
+            adaptive_top_k_for_complexity(QueryComplexity::StandardAnalysis),
+            7
+        );
+        assert_eq!(
+            adaptive_top_k_for_complexity(QueryComplexity::ComplexAnalysis),
+            10
+        );
+
+        let direct = classify_query_complexity(
+            "What is the termination notice period?",
+            &[],
+            &[],
+            DetailLevelOverride::Auto,
+        );
+        assert_eq!(adaptive_top_k_for_complexity(direct), 5);
+
+        let standard = classify_query_complexity(
+            "Explain indemnification obligations for suppliers.",
+            &[],
+            &[],
+            DetailLevelOverride::Auto,
+        );
+        assert_eq!(adaptive_top_k_for_complexity(standard), 7);
+
+        let complex = classify_query_complexity(
+            "Compare the indemnification cap and governing law risk across both agreements.",
+            &[],
+            &[],
+            DetailLevelOverride::Auto,
+        );
+        assert_eq!(adaptive_top_k_for_complexity(complex), 10);
     }
 }

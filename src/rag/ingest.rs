@@ -203,6 +203,7 @@ impl DocumentIngester {
 
         let sanitized_filename = sanitize_upload_filename(filename);
         let filename_for_chunking = sanitized_filename.clone();
+        let effective_date_for_embed: Option<String> = None;
 
         // Calculate SHA-256 content hash
         let content_hash = crate::utils::hash::OryxHasher::compute_sha256_hex_digest(bytes);
@@ -390,7 +391,21 @@ impl DocumentIngester {
                     if cancelled_worker.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err("PDF ingestion cancelled due to timeout".to_string());
                     }
-                    let text_refs: Vec<&str> = batch.iter().map(|c| c.content.as_str()).collect();
+                    let contextual_texts: Vec<String> = batch
+                        .iter()
+                        .map(|c| {
+                            let meta = c.metadata.as_ref();
+                            OryxTextChunker::format_contextual_embedding_text(
+                                &filename_for_chunking,
+                                meta.and_then(|m| m.section_title.as_deref()),
+                                meta.and_then(|m| m.page_number),
+                                effective_date_for_embed.as_deref(),
+                                &c.content,
+                            )
+                        })
+                        .collect();
+                    let text_refs: Vec<&str> =
+                        contextual_texts.iter().map(String::as_str).collect();
                     let (vectors, batch_model, batch_version) =
                         embeddings_engine.embed_batch_with_model(&text_refs);
                     for (chunk, vector) in batch.iter_mut().zip(vectors.into_iter()) {

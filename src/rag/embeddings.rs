@@ -1,8 +1,17 @@
-use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
+//! Local in-process ONNX embedding and optional cross-encoder reranking engine.
+//!
+//! // ARCH: ARCHITECTURE.md §3.1, §3.2 — Provides deterministic 384-dim embeddings
+//! // (`all-MiniLM-L6-v2` with FNV-1a feature-hashing fallback) and an optional lazy
+//! // cross-encoder reranker (`BAAI/bge-reranker-base`) guarded against offline downloads.
+
+use fastembed::{
+    EmbeddingModel, RerankInitOptions, RerankResult, RerankerModel, TextEmbedding, TextInitOptions,
+    TextRerank,
+};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use super::types::{
     DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION, EMBEDDING_DIM, HASH_FALLBACK_EMBEDDING_MODEL,
@@ -280,6 +289,168 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     crate::utils::math::OryxVectorMath::compute_unit_dot_similarity(a, b)
 }
 
+/// Converts a raw cross-encoder logit score into `(0.0, 1.0)` via monotonic logistic sigmoid.
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub fn sigmoid_logit(logit: f32) -> f32 {
+    if !logit.is_finite() {
+        return 0.0;
+    }
+    1.0 / (1.0 + (-logit.clamp(-30.0, 30.0)).exp())
+}
+
+/// Returns `true` iff `ORYX_ENABLE_RERANKER` is explicitly set to `"1"` or `"true"`.
+fn is_reranker_env_enabled() -> bool {
+    std::env::var("ORYX_ENABLE_RERANKER").is_ok_and(|raw| {
+        let norm = raw.trim().to_ascii_lowercase();
+        norm == "1" || norm == "true"
+    })
+}
+
+/// Verifies whether `cache_dir` already contains a complete local `refs/main` snapshot
+/// for `model` (`onnx/model.onnx` + tokenizer files) so `TextRerank::try_new` never triggers
+/// unexpected network downloads in offline or CI environments.
+fn has_local_reranker_cache(cache_dir: &Path, model: &RerankerModel) -> bool {
+    let model_info = TextRerank::get_model_info(model);
+    let repo_dir = cache_dir.join(format!(
+        "models--{}",
+        model_info.model_code.replace('/', "--")
+    ));
+    let refs_main = repo_dir.join("refs").join("main");
+    let Ok(rev_raw) = std::fs::read_to_string(&refs_main) else {
+        return false;
+    };
+    let rev = rev_raw.trim();
+    if rev.is_empty() || rev == "." || rev == ".." || rev.contains('/') || rev.contains('\\') {
+        return false;
+    }
+
+    let snap = repo_dir.join("snapshots").join(rev);
+    if !snap.is_dir() {
+        return false;
+    }
+
+    let has_model = snap.join(&model_info.model_file).exists()
+        && model_info
+            .additional_files
+            .iter()
+            .all(|f| snap.join(f).exists());
+    let has_tokenizer = [
+        "tokenizer.json",
+        "config.json",
+        "special_tokens_map.json",
+        "tokenizer_config.json",
+    ]
+    .iter()
+    .all(|f| snap.join(f).exists());
+    has_model && has_tokenizer
+}
+
+/// Globally shared optional in-process ONNX cross-encoder reranker (`BAAI/bge-reranker-base`).
+static FASTEMBED_RERANKER: LazyLock<Option<Mutex<TextRerank>>> = LazyLock::new(|| {
+    if !is_reranker_env_enabled() {
+        return None;
+    }
+
+    let cache_dir = resolve_fastembed_cache_dir();
+    let model = RerankerModel::BGERerankerBase;
+    if !has_local_reranker_cache(&cache_dir, &model) {
+        tracing::info!(
+            cache_dir = %cache_dir.display(),
+            model = %model,
+            "ORYX_ENABLE_RERANKER is enabled, but local reranker cache is absent; skipping initialization to avoid network download"
+        );
+        return None;
+    }
+
+    let options = RerankInitOptions::new(model.clone())
+        .with_cache_dir(cache_dir.clone())
+        .with_show_download_progress(false);
+
+    match TextRerank::try_new(options) {
+        Ok(reranker) => {
+            tracing::info!(
+                cache_dir = %cache_dir.display(),
+                model = %model,
+                "FastEmbed ONNX cross-encoder reranker initialized successfully"
+            );
+            Some(Mutex::new(reranker))
+        }
+        Err(err) => {
+            tracing::warn!(
+                cache_dir = %cache_dir.display(),
+                error = %err,
+                "FastEmbed cross-encoder reranker failed to initialize; falling back to RRF"
+            );
+            None
+        }
+    }
+});
+
+/// Optional in-process ONNX cross-encoder reranker (`BAAI/bge-reranker-base`) via `fastembed`.
+///
+/// Only initializes when `ORYX_ENABLE_RERANKER` is `"1"` or `"true"` AND the local model
+/// cache is already present, ensuring offline tests and CI never initiate network downloads.
+/// When disabled or unavailable, [`OryxReranker::rerank`] returns `None` so callers fall back
+/// cleanly to hybrid RRF ranking.
+///
+/// // ARCH: ARCHITECTURE.md §3.2, §6 — Cross-encoder reranking stage for Cloud & Local RAG.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OryxReranker;
+
+impl OryxReranker {
+    /// Constructs a new [`OryxReranker`] handle, triggering lazy environment/cache inspection.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn new() -> Self {
+        let _ = &*FASTEMBED_RERANKER;
+        Self
+    }
+
+    /// Returns `true` when the in-process ONNX cross-encoder model is initialized and ready.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        FASTEMBED_RERANKER.is_some()
+    }
+
+    /// Reranks `documents` against `query` using the local ONNX cross-encoder.
+    ///
+    /// Returns `None` when the reranker is disabled, uncached, `query` is blank, `documents`
+    /// is empty, or runtime inference fails—allowing seamless fallback to RRF ordering.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn rerank(&self, query: &str, documents: &[&str]) -> Option<Vec<RerankResult>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || documents.is_empty() {
+            return None;
+        }
+        let mutex = FASTEMBED_RERANKER.as_ref()?;
+        let mut model = match mutex.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("OryxReranker mutex was poisoned; recovering inner guard");
+                poisoned.into_inner()
+            }
+        };
+        match model.rerank(trimmed, documents, false, Some(32)) {
+            Ok(results) => Some(results),
+            Err(err) => {
+                tracing::warn!(error = %err, "Cross-encoder reranking failed; falling back to RRF");
+                None
+            }
+        }
+    }
+}
+
 // ── Internals ──────────────────────────────────────────────────────────────
 
 /// Simple whitespace + punctuation tokenizer with lowercasing and stop-word removal.
@@ -448,5 +619,54 @@ mod tests {
             "Expected resolved cache dir {:?} to exist",
             cache_dir
         );
+    }
+
+    #[test]
+    fn test_reranker_disabled_or_uncached_falls_back_cleanly() {
+        let temp_cache =
+            std::env::temp_dir().join(format!("oryx_rerank_cache_check_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_cache).expect("create temp dir");
+        assert!(!has_local_reranker_cache(
+            &temp_cache,
+            &RerankerModel::BGERerankerBase
+        ));
+
+        // Even if a snapshot exists, missing refs/main must return false.
+        let repo_dir = temp_cache.join("models--BAAI--bge-reranker-base");
+        let snap_dir = repo_dir.join("snapshots").join("rev123");
+        std::fs::create_dir_all(snap_dir.join("onnx")).expect("create onnx dir");
+        std::fs::write(snap_dir.join("onnx/model.onnx"), b"stub").expect("write model");
+        for f in [
+            "tokenizer.json",
+            "config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+        ] {
+            std::fs::write(snap_dir.join(f), b"{}").expect("write tok");
+        }
+        assert!(!has_local_reranker_cache(
+            &temp_cache,
+            &RerankerModel::BGERerankerBase
+        ));
+
+        // Adding refs/main pointing to rev123 satisfies the strict cache check.
+        std::fs::create_dir_all(repo_dir.join("refs")).expect("create refs dir");
+        std::fs::write(repo_dir.join("refs/main"), b"rev123\n").expect("write refs/main");
+        assert!(has_local_reranker_cache(
+            &temp_cache,
+            &RerankerModel::BGERerankerBase
+        ));
+        let _ = std::fs::remove_dir_all(temp_cache);
+
+        let reranker = OryxReranker::new();
+        // Unless explicitly enabled AND cached locally, reranker stays inactive and returns None.
+        if !reranker.is_active() {
+            assert!(reranker
+                .rerank("notice period", &["Notice period is 30 days."])
+                .is_none());
+        }
+        assert!(reranker.rerank("   ", &["doc"]).is_none());
+        assert!(reranker.rerank("query", &[]).is_none());
+        assert!((sigmoid_logit(0.0) - 0.5).abs() < 1e-6);
     }
 }

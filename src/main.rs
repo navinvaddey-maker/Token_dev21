@@ -92,6 +92,14 @@ async fn main() -> anyhow::Result<()> {
 
     let embedding_engine = Arc::new(token_compress_engine::rag::embeddings::EmbeddingEngine::new());
 
+    // ARCH: ARCHITECTURE.md §3.2, §6 — Warm optional ONNX cross-encoder reranker on spawn_blocking
+    // so async Tokio worker threads never block on first retrieval.
+    if let Err(err) =
+        tokio::task::spawn_blocking(token_compress_engine::rag::embeddings::OryxReranker::new).await
+    {
+        tracing::warn!(error = %err, "Cross-encoder reranker startup warm task failed");
+    }
+
     // Seed ScenarioClassifier archetypes
     let classifier =
         token_compress_engine::classifier::ScenarioClassifier::new(&pool, &embedding_engine);

@@ -1,4 +1,5 @@
 pub mod embeddings;
+pub mod firewall;
 pub mod ingest;
 pub mod local;
 pub mod mcp;

@@ -546,6 +546,54 @@ impl OryxTextChunker {
 
         combined
     }
+
+    /// Formats a zero-LLM contextual provenance header around `content` strictly for embedding
+    /// generation while keeping stored chunk text clean for display and `[F#]` citations.
+    ///
+    /// Produces `[Doc: <name> | Section: <sec> | Page: <p> | Date: <date>]\n<content>`,
+    /// omitting any `None`, empty, or whitespace-only fields (and non-positive page numbers).
+    /// Returns `content.to_string()` unchanged when no provenance metadata is present.
+    ///
+    /// // ARCH: ARCHITECTURE.md §3.1 — Contextual chunk headers improve dense retrieval recall
+    /// // without polluting user-facing citations.
+    ///
+    /// # Arguments
+    /// * `source_name` - Document filename or relative path.
+    /// * `section_title` - Optional active section heading detected during chunking.
+    /// * `page_number` - Optional 1-based page number.
+    /// * `effective_date` - Optional document effective date string (e.g. `"2026-01-15"`).
+    /// * `content` - Clean raw chunk body text.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn format_contextual_embedding_text(
+        source_name: &str,
+        section_title: Option<&str>,
+        page_number: Option<i64>,
+        effective_date: Option<&str>,
+        content: &str,
+    ) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        let clean_source = source_name.trim();
+        if !clean_source.is_empty() {
+            parts.push(format!("Doc: {clean_source}"));
+        }
+        if let Some(sec) = section_title.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!("Section: {sec}"));
+        }
+        if let Some(page) = page_number.filter(|&p| p > 0) {
+            parts.push(format!("Page: {page}"));
+        }
+        if let Some(date) = effective_date.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!("Date: {date}"));
+        }
+        if parts.is_empty() {
+            content.to_string()
+        } else {
+            format!("[{}]\n{}", parts.join(" | "), content)
+        }
+    }
 }
 
 /// Parses a single page string into atomic prose sentences and table-row units while tracking
@@ -1490,5 +1538,41 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn test_format_contextual_embedding_text_omits_empty_and_preserves_clean_body() {
+        let full = OryxTextChunker::format_contextual_embedding_text(
+            "msa_2026.pdf",
+            Some("2.1 Indemnification"),
+            Some(4),
+            Some("2026-01-15"),
+            "Liability cap is $1M.",
+        );
+        assert_eq!(
+            full,
+            "[Doc: msa_2026.pdf | Section: 2.1 Indemnification | Page: 4 | Date: 2026-01-15]\nLiability cap is $1M."
+        );
+
+        let partial = OryxTextChunker::format_contextual_embedding_text(
+            "notes.md",
+            Some("   "),
+            Some(2),
+            None,
+            "Notice period is 30 days.",
+        );
+        assert_eq!(
+            partial,
+            "[Doc: notes.md | Page: 2]\nNotice period is 30 days."
+        );
+
+        let none_meta = OryxTextChunker::format_contextual_embedding_text(
+            "   ",
+            None,
+            None,
+            Some(""),
+            "Raw content only.",
+        );
+        assert_eq!(none_meta, "Raw content only.");
     }
 }

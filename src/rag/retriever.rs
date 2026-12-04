@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use tracing::warn;
 
-use super::embeddings::EmbeddingEngine;
+use super::embeddings::{sigmoid_logit, EmbeddingEngine, OryxReranker};
 use super::store::RagStore;
 use super::types::{RetrievalQuery, SearchResult};
 use crate::utils::chunker::OryxTextChunker;
@@ -17,6 +17,7 @@ use crate::utils::chunker::OryxTextChunker;
 pub struct DocumentRetriever {
     store: RagStore,
     embeddings: EmbeddingEngine,
+    reranker: OryxReranker,
 }
 
 impl DocumentRetriever {
@@ -24,6 +25,7 @@ impl DocumentRetriever {
         Self {
             store,
             embeddings: EmbeddingEngine::new(),
+            reranker: OryxReranker::new(),
         }
     }
 
@@ -89,6 +91,13 @@ impl DocumentRetriever {
     {
         let start = Instant::now();
         let embeddings_engine = self.embeddings;
+        let reranker = self.reranker;
+        let rerank_active = reranker.is_active();
+        let fetch_top_k = if rerank_active {
+            query.top_k.saturating_mul(3).min(30).max(query.top_k)
+        } else {
+            query.top_k
+        };
 
         let active_model = self.embeddings.active_model_name();
         let active_version = self.embeddings.active_model_version();
@@ -104,7 +113,7 @@ impl DocumentRetriever {
             .await
             .map_err(|e| format!("Worker thread error generating comparison embeddings: {e}"))?;
 
-            let per_sub_top_k = query.top_k.div_ceil(2).max(2);
+            let per_sub_top_k = fetch_top_k.div_ceil(2).max(2);
             let mut fused_by_id: HashMap<String, SearchResult> = HashMap::new();
 
             for (subq, vec) in subqueries.iter().zip(vectors) {
@@ -146,7 +155,7 @@ impl DocumentRetriever {
                 }
             }
 
-            let max_per_doc = Some(query.top_k.div_ceil(2).max(1));
+            let max_per_doc = Some(fetch_top_k.div_ceil(2).max(1));
             let mut merged_hits: Vec<SearchResult> = fused_by_id.into_values().collect();
             merged_hits.sort_by(|a, b| {
                 b.similarity_score
@@ -156,7 +165,7 @@ impl DocumentRetriever {
             });
             OryxTextChunker::deduplicate_and_diversify(
                 merged_hits,
-                query.top_k,
+                fetch_top_k,
                 0.78,
                 0.25,
                 max_per_doc,
@@ -181,7 +190,7 @@ impl DocumentRetriever {
                     &query_vector,
                     &query.user_id,
                     query.document_ids.as_deref(),
-                    query.top_k,
+                    fetch_top_k,
                     query.min_similarity,
                     active_model,
                     active_version,
@@ -196,6 +205,34 @@ impl DocumentRetriever {
                 }
             }
         };
+
+        // Optional ONNX cross-encoder reranking when enabled & cached locally; offloaded to spawn_blocking.
+        if rerank_active && results.len() > 1 {
+            let query_for_rerank = query.query_text.clone();
+            let doc_texts: Vec<String> = results.iter().map(|r| r.chunk.content.clone()).collect();
+            let reranked_opt = tokio::task::spawn_blocking(move || {
+                let refs: Vec<&str> = doc_texts.iter().map(String::as_str).collect();
+                reranker.rerank(&query_for_rerank, &refs)
+            })
+            .await
+            .map_err(|e| format!("Worker thread error running cross-encoder reranker: {e}"))?;
+
+            if let Some(reranked) = reranked_opt {
+                let mut slots: Vec<Option<SearchResult>> = results.into_iter().map(Some).collect();
+                let mut reordered = Vec::with_capacity(slots.len());
+                for rr in reranked {
+                    if let Some(mut item) = slots.get_mut(rr.index).and_then(Option::take) {
+                        item.similarity_score = sigmoid_logit(rr.score);
+                        reordered.push(item);
+                    }
+                }
+                for leftover in slots.into_iter().flatten() {
+                    reordered.push(leftover);
+                }
+                results = reordered;
+            }
+        }
+        results.truncate(query.top_k);
 
         // Enrich the top 2 hits with adjacent `chunk_index ± 1` sibling context (same doc & section,
         // 350-word cap) so boundary provisos/exceptions are preserved without mutating `chunk_index`.

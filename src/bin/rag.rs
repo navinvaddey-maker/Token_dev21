@@ -3,9 +3,9 @@
 //! Implements `ARCHITECTURE.md` §2.1 (Own Data mode):
 //! - Watches a local directory for `.pdf`, `.docx`, `.txt`, and `.md` documents without uploading raw files.
 //! - Runs incremental `(mtime_secs, file_size)` + SHA-256 indexing and local `all-MiniLM-L6-v2` + BM25 hybrid retrieval.
-//! - Serves `GET /health`, `POST /retrieve`, and `POST /reindex` on `127.0.0.1:49152`,
-//!   processes strict JSON requests via `--stdin`, or runs the `oryx-mcp` JSON-RPC 2.0
-//!   stdio server via `--mcp`.
+//! - Serves `GET /health`, `POST /retrieve`, `POST /reindex`, `POST /v1/firewall/prepare`,
+//!   and `POST /v1/firewall/verify-restore` on `127.0.0.1:49152`, processes strict JSON requests
+//!   via `--stdin`, or runs the `oryx-mcp` JSON-RPC 2.0 stdio server via `--mcp`.
 
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
@@ -14,14 +14,17 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::json;
+use token_compress_engine::npae::grounding::verifier::NumberedFact;
 use token_compress_engine::rag::embeddings::EmbeddingEngine;
+use token_compress_engine::rag::firewall::{OryxContextFirewall, PiiRedactionMap};
 use token_compress_engine::rag::local::{
     LocalHealthResponse, LocalIndexStore, LocalRagError, LocalRetrieveRequest,
     DEFAULT_INDEX_FILENAME, DEFAULT_LOCAL_EXTENSIONS,
@@ -49,6 +52,36 @@ struct CompanionState {
     index_path: PathBuf,
     store: Arc<RwLock<LocalIndexStore>>,
     embeddings: EmbeddingEngine,
+    firewall: OryxContextFirewall,
+}
+
+#[derive(Debug, Deserialize)]
+struct FirewallPrepareHttpRequest {
+    prompt: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    conflict_count: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum HttpFactInput {
+    Numbered(NumberedFact),
+    Plain(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct FirewallVerifyRestoreHttpRequest {
+    llm_answer: String,
+    #[serde(default)]
+    facts: Option<Vec<HttpFactInput>>,
+    #[serde(default)]
+    harness_prompt: Option<String>,
+    #[serde(default)]
+    redaction_map: Option<PiiRedactionMap>,
+    #[serde(default)]
+    restore_secrets: Option<bool>,
 }
 
 fn parse_args() -> Result<CompanionConfig> {
@@ -209,9 +242,10 @@ fn is_local_origin(origin: &HeaderValue) -> bool {
 }
 
 /// Axum middleware rejecting any request whose `Host` header is missing or not a loopback
-/// host (`localhost`, `127.0.0.1`, `[::1]`, with optional `:port`) with `403 Forbidden`.
+/// host (`localhost`, `127.0.0.1`, `[::1]`, with optional `:port`) with `403 Forbidden`, and
+/// rejecting any request carrying a non-loopback `Origin` header with `403 Forbidden`.
 ///
-/// // FIX: C1 — DNS rebinding defense for the loopback RAG companion HTTP server.
+/// // FIX: C1 / H3 — DNS rebinding and cross-origin CSRF defense for the loopback companion HTTP server.
 async fn validate_loopback_host_header(req: Request, next: Next) -> Response {
     let mut host_headers = req.headers().get_all(header::HOST).iter();
     let host_ok = match (host_headers.next(), host_headers.next()) {
@@ -223,6 +257,19 @@ async fn validate_loopback_host_header(req: Request, next: Next) -> Response {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "status": "error", "error": "Forbidden: non-loopback Host header" })),
+        )
+            .into_response();
+    }
+
+    let origin_ok = req
+        .headers()
+        .get_all(header::ORIGIN)
+        .iter()
+        .all(is_local_origin);
+    if !origin_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "status": "error", "error": "Forbidden: non-loopback Origin header" })),
         )
             .into_response();
     }
@@ -333,6 +380,134 @@ async fn retrieve_handler(
     }
 }
 
+async fn firewall_prepare_handler(
+    State(state): State<CompanionState>,
+    Json(req): Json<FirewallPrepareHttpRequest>,
+) -> Response {
+    let firewall = state.firewall.clone();
+    // ARCH: §6 Async Rules — run reversible PII masking & PipelineOrchestrator compression off Tokio worker threads.
+    let timed = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || {
+            firewall.prepare_request(
+                &req.prompt,
+                req.mode.as_deref(),
+                req.conflict_count.unwrap_or(0),
+            )
+        }),
+    )
+    .await;
+
+    match timed {
+        Ok(Ok(Ok(prepared))) => (StatusCode::OK, Json(prepared)).into_response(),
+        Ok(Ok(Err(msg))) if msg.starts_with("Invalid params:") => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "status": "error", "error": msg })),
+        )
+            .into_response(),
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "error": err })),
+        )
+            .into_response(),
+        Ok(Err(join_err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "error": join_err.to_string() })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "status": "error", "error": "Firewall prepare request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn firewall_verify_restore_handler(
+    State(state): State<CompanionState>,
+    Json(req): Json<FirewallVerifyRestoreHttpRequest>,
+) -> Response {
+    let firewall = state.firewall.clone();
+    let timed = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || {
+            let mut numbered_facts = Vec::new();
+            if let Some(raw_facts) = req.facts {
+                for (idx, item) in raw_facts.into_iter().enumerate() {
+                    match item {
+                        HttpFactInput::Numbered(nf) => numbered_facts.push(nf),
+                        HttpFactInput::Plain(text) => numbered_facts.push(NumberedFact {
+                            id: format!("F{}", idx + 1),
+                            text,
+                        }),
+                    }
+                }
+            }
+            let redaction_map = req.redaction_map.unwrap_or_default();
+            let restore_secrets = req.restore_secrets.unwrap_or(false);
+            firewall.verify_and_restore(
+                &req.llm_answer,
+                &numbered_facts,
+                req.harness_prompt.as_deref(),
+                &redaction_map,
+                restore_secrets,
+            )
+        }),
+    )
+    .await;
+
+    match timed {
+        Ok(Ok(Ok(verified))) => (StatusCode::OK, Json(verified)).into_response(),
+        Ok(Ok(Err(msg)))
+            if msg.starts_with("Invalid params:") || msg.contains("must not be empty") =>
+        {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "status": "error", "error": msg })),
+            )
+                .into_response()
+        }
+        Ok(Ok(Err(err))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "error": err })),
+        )
+            .into_response(),
+        Ok(Err(join_err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "error": join_err.to_string() })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(
+                json!({ "status": "error", "error": "Firewall verify-restore request timed out" }),
+            ),
+        )
+            .into_response(),
+    }
+}
+
+fn build_companion_router(state: CompanionState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| is_local_origin(origin)))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE]);
+
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/retrieve", post(retrieve_handler))
+        .route("/reindex", post(reindex_handler))
+        .route("/v1/firewall/prepare", post(firewall_prepare_handler))
+        .route(
+            "/v1/firewall/verify-restore",
+            post(firewall_verify_restore_handler),
+        )
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(cors)
+        .layer(axum::middleware::from_fn(validate_loopback_host_header))
+}
+
 fn run_stdin_loop(state: &CompanionState) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -398,11 +573,14 @@ async fn main() -> Result<()> {
         "Local offline RAG index synchronized"
     );
 
+    let firewall = OryxContextFirewall::with_in_memory_orchestrator()
+        .with_runtime_handle(tokio::runtime::Handle::current());
     let state = CompanionState {
         watch_dir: cfg.watch_dir.clone(),
         index_path: cfg.index_path.clone(),
         store: Arc::clone(&store_lock),
         embeddings,
+        firewall,
     };
 
     if cfg.stdin_mode {
@@ -422,18 +600,7 @@ async fn main() -> Result<()> {
             .context("mcp stdio worker failed")?;
     }
 
-    let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin, _| is_local_origin(origin)))
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE]);
-
-    let app = Router::new()
-        .route("/health", get(health_handler))
-        .route("/retrieve", post(retrieve_handler))
-        .route("/reindex", post(reindex_handler))
-        .with_state(state)
-        .layer(cors)
-        .layer(axum::middleware::from_fn(validate_loopback_host_header));
+    let app = build_companion_router(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], cfg.port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -682,5 +849,145 @@ mod tests {
             conflict.is_err(),
             "--mcp and --stdin must be mutually exclusive"
         );
+    }
+
+    #[tokio::test]
+    async fn test_loopback_firewall_routes_prepare_verify_restore_and_host_guard() {
+        let state = CompanionState {
+            watch_dir: PathBuf::from("./rag_docs"),
+            index_path: PathBuf::from("./rag_docs/.rag_local_index.json"),
+            store: Arc::new(RwLock::new(LocalIndexStore::default())),
+            embeddings: EmbeddingEngine::new(),
+            firewall: OryxContextFirewall::with_in_memory_orchestrator()
+                .with_runtime_handle(tokio::runtime::Handle::current()),
+        };
+        let app = build_companion_router(state);
+
+        // 1. Spoofed Host header is rejected with 403 Forbidden on /v1/firewall/*
+        let blocked = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/firewall/prepare")
+                    .header(header::HOST, "evil.com")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hello"}"#))
+                    .expect("build blocked request"),
+            )
+            .await
+            .expect("execute blocked request");
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        // 1b. Non-loopback Origin header is rejected with 403 Forbidden on /v1/firewall/*
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/firewall/prepare")
+                    .header(header::HOST, "127.0.0.1:49152")
+                    .header(header::ORIGIN, "https://evil.com")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prompt":"hello"}"#))
+                    .expect("build bad origin request"),
+            )
+            .await
+            .expect("execute bad origin request");
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // 1c. Request exceeding 256 KiB DefaultBodyLimit is rejected with 413 Payload Too Large
+        let huge_payload = format!("{{\"prompt\":\"{}\"}}", "x".repeat(260 * 1024));
+        let oversized = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/firewall/prepare")
+                    .header(header::HOST, "127.0.0.1:49152")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(huge_payload))
+                    .expect("build oversized request"),
+            )
+            .await
+            .expect("execute oversized request");
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 2. POST /v1/firewall/prepare succeeds on loopback Host
+        let prep_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/firewall/prepare")
+                    .header(header::HOST, "127.0.0.1:49152")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "prompt": "What is the SLA uptime for alice@acme.com with Bearer tok_abc123?",
+                            "mode": "balanced",
+                            "conflict_count": 0
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build prepare request"),
+            )
+            .await
+            .expect("execute prepare request");
+        assert_eq!(prep_resp.status(), StatusCode::OK);
+        let prep_bytes = axum::body::to_bytes(prep_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read prepare body");
+        let prep_json: serde_json::Value =
+            serde_json::from_slice(&prep_bytes).expect("parse prepare json");
+        assert!(prep_json["sanitized_prompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("[EMAIL_1]") && !s.contains("alice@acme.com")));
+        assert!(prep_json["compressed_prompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("[EMAIL_1]") && s.contains("[SECRET_1]")));
+
+        // 3. POST /v1/firewall/verify-restore verifies grounding, emits SHA-256 cert, and restores non-secrets
+        let verify_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/firewall/verify-restore")
+                    .header(header::HOST, "127.0.0.1:49152")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "llm_answer": "### Summary\n- SLA uptime for [EMAIL_1] is 99.95% under [SECRET_1] [F1].",
+                            "facts": [
+                                { "id": "F1", "text": "SLA uptime for [EMAIL_1] is 99.95% under [SECRET_1]." }
+                            ],
+                            "redaction_map": prep_json["redaction_map"].clone(),
+                            "restore_secrets": false
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build verify-restore request"),
+            )
+            .await
+            .expect("execute verify-restore request");
+        assert_eq!(verify_resp.status(), StatusCode::OK);
+        let verify_bytes = axum::body::to_bytes(verify_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read verify body");
+        let verify_json: serde_json::Value =
+            serde_json::from_slice(&verify_bytes).expect("parse verify json");
+        assert_eq!(verify_json["passed"], true);
+        assert_eq!(
+            verify_json["verification_certificate"]["content_sha256"]
+                .as_str()
+                .map(str::len),
+            Some(64)
+        );
+        let restored = verify_json["restored_answer"]
+            .as_str()
+            .expect("restored_answer");
+        assert!(restored.contains("alice@acme.com"));
+        assert!(restored.contains("[SECRET_1]"));
+        assert!(!restored.contains("tok_abc123"));
     }
 }

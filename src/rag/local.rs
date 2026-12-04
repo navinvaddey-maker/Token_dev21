@@ -20,7 +20,7 @@ use thiserror::Error;
 use xml::reader::{EventReader, XmlEvent};
 use zip::ZipArchive;
 
-use super::embeddings::{cosine_similarity, EmbeddingEngine};
+use super::embeddings::{cosine_similarity, sigmoid_logit, EmbeddingEngine, OryxReranker};
 use super::types::{
     SourceReliability, VerificationStatus, DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM,
     HASH_FALLBACK_EMBEDDING_MODEL,
@@ -463,7 +463,19 @@ impl LocalIndexStore {
                 continue;
             }
 
-            let text_refs: Vec<&str> = raw_chunks.iter().map(|c| c.content.as_str()).collect();
+            let contextual_texts: Vec<String> = raw_chunks
+                .iter()
+                .map(|c| {
+                    OryxTextChunker::format_contextual_embedding_text(
+                        &rel_path,
+                        c.section_title.as_deref(),
+                        Some(i64::from(c.page_number)),
+                        None,
+                        &c.content,
+                    )
+                })
+                .collect();
+            let text_refs: Vec<&str> = contextual_texts.iter().map(String::as_str).collect();
             let (vectors, batch_model, _) = embeddings.embed_batch_with_model(&text_refs);
             if batch_model != self.embedding_model {
                 tracing::warn!(
@@ -531,6 +543,13 @@ impl LocalIndexStore {
         }
 
         let top_k = req.top_k.clamp(1, 50);
+        let reranker = OryxReranker::new();
+        let rerank_active = reranker.is_active();
+        let fetch_top_k = if rerank_active {
+            top_k.saturating_mul(3).min(30).max(top_k)
+        } else {
+            top_k
+        };
         let allowed_exts = normalize_extensions(&req.file_extensions)?;
 
         // Collect candidate chunks filtered by requested file extensions.
@@ -576,7 +595,7 @@ impl LocalIndexStore {
         let scored_pool: Vec<(usize, f32)> = if let Some(subqueries) =
             OryxTextChunker::extract_comparison_subqueries(query_trimmed)
         {
-            let per_sub_limit = top_k.saturating_mul(2).max(4);
+            let per_sub_limit = fetch_top_k.saturating_mul(2).max(4);
             let mut best_by_cand: HashMap<usize, f32> = HashMap::new();
             for subq in &subqueries {
                 for (cand_idx, score) in score_local_candidates(
@@ -609,11 +628,11 @@ impl LocalIndexStore {
                 dense_enabled,
             )
             .into_iter()
-            .take(top_k.saturating_mul(2))
+            .take(fetch_top_k.saturating_mul(2))
             .collect()
         };
 
-        let max_per_doc = Some(top_k.div_ceil(2).max(2));
+        let max_per_doc = Some(fetch_top_k.div_ceil(2).max(2));
         let scored_items: Vec<(usize, f32, &str, &str)> = scored_pool
             .into_iter()
             .map(|(idx, score)| {
@@ -628,7 +647,7 @@ impl LocalIndexStore {
             .collect();
         let diversified = OryxTextChunker::deduplicate_and_diversify(
             scored_items,
-            top_k,
+            fetch_top_k,
             0.78,
             0.25,
             max_per_doc,
@@ -654,6 +673,27 @@ impl LocalIndexStore {
                 }
             })
             .collect();
+
+        if rerank_active && chunks.len() > 1 {
+            let doc_refs: Vec<&str> = chunks.iter().map(|c| c.content.as_str()).collect();
+            if let Some(reranked) = reranker.rerank(query_trimmed, &doc_refs) {
+                let mut slots: Vec<Option<LocalRetrievedChunk>> =
+                    chunks.into_iter().map(Some).collect();
+                let mut reordered = Vec::with_capacity(slots.len());
+                for rr in reranked {
+                    if let Some(mut item) = slots.get_mut(rr.index).and_then(Option::take) {
+                        let norm = sigmoid_logit(rr.score);
+                        item.score = (norm * 10_000.0).round() / 10_000.0;
+                        reordered.push(item);
+                    }
+                }
+                for leftover in slots.into_iter().flatten() {
+                    reordered.push(leftover);
+                }
+                chunks = reordered;
+            }
+        }
+        chunks.truncate(top_k);
 
         // Stitch ±1 adjacent sibling chunk context within the same file & section for top 2 hits.
         for hit in chunks.iter_mut().take(2) {
