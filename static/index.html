@@ -220,7 +220,7 @@
                                     aria-label="Toggle Sessions and Privacy Rail"
                                     title="Toggle Sessions &amp; Privacy Rail"></button>
                                 <h1 class="tc-headline">Oryx Studio</h1>
-                                <p class="tc-sub">Shorter, clearer, hallucination-free prompts for ChatGPT, Claude &amp; Gemini</p>
+                                <p class="tc-sub">Paste messy thoughts. Copy precision. Shorter, hallucination-free prompts for ChatGPT, Claude &amp; Gemini.</p>
                             </div>
                             <div class="preset-strip">
                                 <span class="preset-label">Try sample:</span>
@@ -355,13 +355,13 @@
                                     aria-label="Outcome Preset">
                                     <button type="button" role="radio" class="mode-pill" data-outcome="factchecked"
                                         id="po-factchecked" aria-checked="false" data-action="selectOutcomePreset"
-                                        data-arg="factchecked" title="Deep Blueprint + Hallucination-Proof Contract">Fact-Checked</button>
+                                        data-arg="factchecked" title="Deep Blueprint + citation-locked anti-hallucination contract">Fact-Checked</button>
                                     <button type="button" role="radio" class="mode-pill active" data-outcome="saver"
                                         id="po-saver" aria-checked="true" data-action="selectOutcomePreset"
-                                        data-arg="saver" title="Smart Trim: 30-55% token reduction with 100% constraint locks">Token Saver</button>
+                                        data-arg="saver" title="30–55% smaller. 100% of your numbers &amp; rules intact.">Token Saver</button>
                                     <button type="button" role="radio" class="mode-pill" data-outcome="blueprint"
                                         id="po-blueprint" aria-checked="false" data-action="selectOutcomePreset"
-                                        data-arg="blueprint" title="Deep Blueprint: CRISP multi-phase scaffolding">Full Blueprint</button>
+                                        data-arg="blueprint" title="Structured multi-phase CRISP blueprint with QA gates">Full Blueprint</button>
                                 </div>
 
                                 <!-- Fine-tune & Sources Disclosure (Collapsed by default) -->
@@ -377,11 +377,11 @@
                                                     Polish</button>
                                                 <button type="button" role="radio" class="mode-pill active"
                                                     data-mode="balanced" id="pm-balanced" aria-checked="true"
-                                                    title="Smart Trim: 30-55% token reduction with 100% constraint locks" data-action="selectMode" data-arg="balanced">Smart
+                                                    title="30–55% smaller. 100% of your numbers &amp; rules intact." data-action="selectMode" data-arg="balanced">Smart
                                                     Trim</button>
                                                 <button type="button" role="radio" class="mode-pill"
                                                     data-mode="aggressive" id="pm-aggressive" aria-checked="false"
-                                                    title="Deep Blueprint: CRISP multi-phase scaffolding"
+                                                    title="Structured multi-phase CRISP blueprint with QA gates"
                                                     data-action="selectMode" data-arg="aggressive">Deep Blueprint</button>
                                             </div>
                                             <input type="hidden" id="mode" value="balanced">
@@ -417,7 +417,7 @@
                                 <div class="pane-actions-row">
                                     <button type="button" class="tc-compress-btn workbench-compress-btn"
                                         data-action="compress" id="compress-btn" disabled>
-                                        <span id="compress-btn-label">Update Prompt</span>
+                                        <span id="compress-btn-label">Compress &amp; Sharpen</span>
                                         <kbd id="compress-btn-kbd" class="btn-kbd-badge">⌘↩</kbd>
                                     </button>
                                 </div>
@@ -440,6 +440,10 @@
                                             <input type="checkbox" id="diff-toggle" checked data-change="toggleDiffView">
                                             <span>Highlight changes</span>
                                         </label>
+                                        <label class="diff-toggle-label" for="auto-copy-toggle" title="Auto-copy optimized prompt after each run">
+                                            <input type="checkbox" id="auto-copy-toggle" data-change="toggleAutoCopy">
+                                            <span>Auto-copy</span>
+                                        </label>
                                     </div>
                                     <div class="output-header-exports">
                                         <button type="button" class="copy-btn toolbar-export-btn" id="copy-result-btn"
@@ -451,7 +455,7 @@
                                         <button type="button" class="copy-btn toolbar-export-btn" id="launch-gemini-btn"
                                             data-action="launchInExternalAi" data-arg="gemini" title="Copy prompt and open in Gemini">↗ Gemini</button>
                                         <button type="button" class="copy-btn toolbar-export-btn" id="btn-verify-workbench"
-                                            data-action="openWorkbenchVerifyModal" title="Paste an AI reply to verify it against your source facts">Verify Reply</button>
+                                            data-action="openWorkbenchVerifyModal" title="Trust, but deterministically verify against your source facts">Verify Reply</button>
                                     </div>
                                 </div>
 
@@ -472,7 +476,7 @@
                                     </div>
                                     <button type="button" class="privacy-inline-pill oryx-icon-start" id="btn-output-privacy-pill"
                                         data-action="showPrivacyLocalInfo" data-icon="lock"
-                                        title="Zero-upload local document RAG &amp; deterministic reply verification">Local-First Privacy</button>
+                                        title="Your files stay on your metal. Only verified snippets move.">Local-First Privacy</button>
                                 </div>
 
                                 <!-- Output Box with Non-Blocking Inline Progress (R5) -->
@@ -493,8 +497,7 @@
                                     </div>
                                     <div id="result-output" class="output-box workbench-output" aria-live="polite"><span
                                             class="text-placeholder"
-                                            style="color: var(--text-muted); opacity: 0.85;">Enter a prompt on the left
-                                            to preview CRISP compression...</span></div>
+                                            style="color: var(--text-muted); opacity: 0.85;">Paste messy thoughts. Copy precision.</span></div>
                                 </div>
 
                                 <!-- Result Section & Live Telemetry (R3) -->
@@ -610,7 +613,7 @@
 
                     <!-- ── Ask (RAG) Tab ── -->
                     <div class="tab-content" role="tabpanel" aria-labelledby="nav-ask" id="tab-ask-content">
-                        <div class="tag">Ask My Docs · Grounded Knowledge</div>
+                        <div class="tag">Ask My Docs · Cite every claim. Catch every contradiction. Zero cloud leak.</div>
 
                         <div class="ask-layout">
                             <!-- Self-Service User Knowledge Base Sidebar -->
@@ -657,7 +660,7 @@
                                         style="font-size:0.72rem;color:var(--text-muted);word-break:break-all;">
                                         Folder: Not connected</div>
                                     <div id="local-rag-counts" style="font-size:0.72rem;color:var(--text-muted);">
-                                        Raw .pdf, .docx, .txt &amp; .md stay strictly on your device.</div>
+                                        Your files stay on your metal. Only verified snippets move.</div>
 
                                     <div id="local-rag-signin-gate" class="local-folder-gate" style="display:none;">
                                         <div class="rag-empty-note">Sign in to create or connect a private on-device folder.</div>
@@ -731,7 +734,7 @@
                                     </details>
                                 </div>
 
-                                <button type="button" class="btn-ghost oryx-icon-start" data-action="openVerifyModal" data-icon="shield-check"
+                                <button type="button" class="btn-ghost oryx-icon-start" data-action="openVerifyModal" data-icon="shield-check" title="Trust, but deterministically verify against your source facts"
                                     style="width:100%;font-size:0.78rem;">Verify LLM Reply</button>
                             </aside>
 
@@ -842,7 +845,7 @@
 
                                 <button type="button" class="tc-compress-btn oryx-icon-start" data-action="executeScenarioAsk"
                                     id="ask-btn" data-icon="search">
-                                    Build Grounded Prompt for AI
+                                    Extract Cited Prompt
                                 </button>
 
                                 <div id="scenario-result-section" style="display:none; margin-top: 1.25rem;">
@@ -1057,7 +1060,7 @@
             <div class="form-row">
                 <label for="verify-answer-input" class="section-label">LLM Reply to Check</label>
                 <textarea id="verify-answer-input" class="tc-textarea" style="min-height: 5.5rem;"
-                    placeholder="Paste the AI's answer here..."></textarea>
+                    placeholder="Paste the AI's answer here — checks automatically when facts are loaded..."></textarea>
             </div>
             <button type="button" class="tc-compress-btn" data-action="runVerify">Run Grounding
                 Check</button>

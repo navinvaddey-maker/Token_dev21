@@ -6,6 +6,8 @@ const RagWorkspace = {
     selectedDocIds: new Set(),
     selectedLocalFiles: new Set(),
     pollTimer: null,
+    verifyPasteTimer: null,
+    verifySeqId: 0,
     dataSource: 'cloud', // 'cloud' | 'own' (mutually exclusive)
     localConnected: false,
     localHealth: null,
@@ -29,8 +31,11 @@ const RagWorkspace = {
             fileInput.addEventListener('change', async (e) => {
                 const file = e.target.files?.[0];
                 if (!file) return;
-                await this.uploadPdf(file);
-                fileInput.value = '';
+                try {
+                    await this.uploadPdf(file);
+                } finally {
+                    fileInput.value = '';
+                }
             });
         }
 
@@ -57,6 +62,25 @@ const RagWorkspace = {
                 } finally {
                     localDirInput.value = '';
                 }
+            });
+        }
+
+        // ARCH: ARCHITECTURE.md §2.1 — 0-click paste auto-verify when source facts are already populated.
+        const verifyAnswerInput = document.getElementById('verify-answer-input');
+        if (verifyAnswerInput) {
+            verifyAnswerInput.addEventListener('paste', () => {
+                if (this.verifyPasteTimer) {
+                    clearTimeout(this.verifyPasteTimer);
+                    this.verifyPasteTimer = null;
+                }
+                this.verifyPasteTimer = setTimeout(() => {
+                    this.verifyPasteTimer = null;
+                    const factsVal = document.getElementById('verify-facts-input')?.value?.trim() || '';
+                    const answerVal = verifyAnswerInput.value?.trim() || '';
+                    if (factsVal && answerVal) {
+                        this.runVerify();
+                    }
+                }, 30);
             });
         }
 
@@ -106,6 +130,11 @@ const RagWorkspace = {
             clearTimeout(this.pollTimer);
             this.pollTimer = null;
         }
+        if (this.verifyPasteTimer) {
+            clearTimeout(this.verifyPasteTimer);
+            this.verifyPasteTimer = null;
+        }
+        this.verifySeqId++;
         if (typeof OryxLocalVault !== 'undefined' && typeof OryxLocalVault.clearSessionOnLogout === 'function') {
             try {
                 await OryxLocalVault.clearSessionOnLogout();
@@ -140,8 +169,8 @@ const RagWorkspace = {
         if (askBtn) {
             askBtn.dataset.icon = normalized === 'own' ? 'laptop' : 'search';
             askBtn.textContent = normalized === 'own'
-                ? 'Build Prompt from Own Folder'
-                : 'Build Grounded Prompt for AI';
+                ? 'Extract from Own Folder'
+                : 'Extract Cited Prompt';
         }
 
         if (normalized === 'own') {
@@ -367,7 +396,7 @@ const RagWorkspace = {
                     pill.textContent = 'not connected';
                 }
                 if (watchEl) watchEl.textContent = 'Folder: Not connected';
-                if (countsEl) countsEl.textContent = 'Create Oryx-Docs or choose an existing folder.';
+                if (countsEl) countsEl.textContent = 'Your files stay on your metal. Only verified snippets move.';
             }
         }
 
@@ -594,7 +623,7 @@ const RagWorkspace = {
                 }, 1800);
             }
             showToast('Local companion start command copied.', 'success');
-        }).catch(err => showToast('Copy failed: ' + err.message, 'error'));
+        }).catch(err => showToast('Copy failed: ' + (err?.message || 'Clipboard unavailable'), 'error'));
     },
 
     async loadDocuments() {
@@ -619,7 +648,10 @@ const RagWorkspace = {
                 }, 3000);
             }
         } catch (err) {
-            listEl.innerHTML = `<div class="rag-empty-note">Could not load documents: ${escapeHtml(err.message)}</div>`;
+            const safeEscape = typeof escapeHtml === 'function'
+                ? escapeHtml
+                : (v) => String(v ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+            listEl.innerHTML = `<div class="rag-empty-note">Could not load documents: ${safeEscape(err?.message || 'Unknown error')}</div>`;
         }
     },
 
@@ -733,6 +765,11 @@ const RagWorkspace = {
     },
 
     closeVerifyModal() {
+        if (this.verifyPasteTimer) {
+            clearTimeout(this.verifyPasteTimer);
+            this.verifyPasteTimer = null;
+        }
+        this.verifySeqId++;
         const modal = document.getElementById('verify-modal');
         if (!modal) return;
         if (typeof closeDialogSafe === 'function') {
@@ -847,7 +884,7 @@ const RagWorkspace = {
         }
         navigator.clipboard.writeText(md).then(() => {
             showToast('Verification report copied!', 'success');
-        }).catch(err => showToast('Copy failed: ' + err.message, 'error'));
+        }).catch(err => showToast('Copy failed: ' + (err?.message || 'Clipboard unavailable'), 'error'));
     },
 
     evaluateGuestVerifyPreview(numberedFacts, answerRaw) {
@@ -964,6 +1001,7 @@ const RagWorkspace = {
     },
 
     async runVerify() {
+        const seqId = ++this.verifySeqId;
         try {
             const factsRaw = document.getElementById('verify-facts-input')?.value.trim() || '';
             const answerRaw = document.getElementById('verify-answer-input')?.value.trim() || '';
@@ -991,10 +1029,12 @@ const RagWorkspace = {
                 numbered_facts,
                 requested_items: []
             });
+            if (seqId !== this.verifySeqId) return;
             this.renderVerifyReport(report);
             showToast('Verification complete.', 'success');
         } catch (err) {
-            showToast(err.message || 'Verification failed', 'error');
+            if (seqId !== this.verifySeqId) return;
+            showToast(err?.message || 'Verification failed', 'error');
         }
     }
 };

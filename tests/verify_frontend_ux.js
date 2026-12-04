@@ -2337,6 +2337,331 @@ async function runTestSuite() {
         );
     }
 
+    // =========================================================================
+    // Suite 16: Click-Reduction Patterns & 2C Micro-Taglines
+    // =========================================================================
+    console.log('\n--- Suite 16: Click-Reduction Patterns & 2C Micro-Taglines ---');
+    {
+        // 16.1 #nav-ask stays hidden & disabled in Guest Mode
+        win.State.token = null;
+        win.updateUserBar();
+        const navAsk = doc.getElementById('nav-ask');
+        assert(
+            navAsk !== null &&
+            navAsk.style.display === 'none' &&
+            navAsk.disabled === true &&
+            navAsk.getAttribute('aria-disabled') === 'true',
+            'Suite 16: #nav-ask stays hidden and disabled in Guest Mode'
+        );
+
+        // 16.2 Turn-0 vs Follow-up CTA Label ('Compress & Sharpen' vs 'Update Prompt')
+        const initialCtaHasSharpen = html.includes('id="compress-btn-label">Compress &amp; Sharpen</span>');
+        win.resetParentSession(true);
+        const afterResetLabel = doc.getElementById('compress-btn-label')?.textContent?.trim();
+        win.clearInput();
+        const afterClearLabel = doc.getElementById('compress-btn-label')?.textContent?.trim();
+        win.State.parentId = 'suite16-parent-ledger';
+        win.State.turnNumber = 1;
+        win.updateContinuationModePill();
+        const followUpLabel = doc.getElementById('compress-btn-label')?.textContent?.trim();
+        win.resetParentSession(true);
+        win.clearInput();
+        assert(
+            initialCtaHasSharpen &&
+            afterResetLabel === 'Compress & Sharpen' &&
+            afterClearLabel === 'Compress & Sharpen' &&
+            followUpLabel === 'Update Prompt',
+            `Suite 16: CTA label transitions cleanly between 'Compress & Sharpen' (Turn 0) and 'Update Prompt' (Follow-up)`
+        );
+
+        // 16.3 2C Micro-Taglines across Studio, Ask, Local Vault, and Empty States
+        const tcSubText = doc.querySelector('#tab-compress .tc-sub')?.textContent?.trim();
+        const poSaverTitle = doc.getElementById('po-saver')?.getAttribute('title');
+        const resultPlaceholderText = doc.querySelector('#result-output .text-placeholder')?.textContent?.trim();
+        const askTagText = doc.querySelector('#tab-ask-content .tag')?.textContent?.trim();
+        const verifyBtnTitle = doc.getElementById('btn-verify-workbench')?.getAttribute('title');
+
+        win.State.token = 'suite16-auth-token';
+        win.RagWorkspace.localConnected = false;
+        win.RagWorkspace.localHealth = null;
+        win.RagWorkspace.renderOwnDataState();
+        const localCountsText = doc.getElementById('local-rag-counts')?.textContent?.trim();
+        win.RagWorkspace.setDataSource('own');
+        const askBtnOwnText = doc.getElementById('ask-btn')?.textContent?.trim();
+        win.RagWorkspace.setDataSource('cloud');
+        const askBtnCloudText = doc.getElementById('ask-btn')?.textContent?.trim();
+        win.State.token = null;
+        win.RagWorkspace.renderOwnDataState();
+
+        win.renderHistoryList([]);
+        const historyEmptyDesc = doc.querySelector('#history-list .auth-gate-desc')?.textContent?.trim();
+        win.renderInsightsBento({ total_compressions: 0 });
+        const insightsEmptyDesc = doc.querySelector('#global-stats .auth-gate-desc')?.textContent?.trim();
+
+        assert(
+            tcSubText === 'Paste messy thoughts. Copy precision. Shorter, hallucination-free prompts for ChatGPT, Claude & Gemini.' &&
+            poSaverTitle === '30–55% smaller. 100% of your numbers & rules intact.' &&
+            resultPlaceholderText === 'Paste messy thoughts. Copy precision.' &&
+            askTagText === 'Ask My Docs · Cite every claim. Catch every contradiction. Zero cloud leak.' &&
+            localCountsText === 'Your files stay on your metal. Only verified snippets move.' &&
+            askBtnOwnText === 'Extract from Own Folder' &&
+            askBtnCloudText === 'Extract Cited Prompt' &&
+            verifyBtnTitle === 'Trust, but deterministically verify against your source facts' &&
+            historyEmptyDesc === 'Every run saved with side-by-side diffs and 1-click restore.' &&
+            insightsEmptyDesc === 'Run one prompt to unlock 14-day token trajectories and model cost ROI.',
+            'Suite 16: All 2C micro-taglines and concise action labels match specification'
+        );
+
+        // 16.4 #auto-copy-toggle updates State.autoCopy + localStorage and copies automatically on compress(true)
+        const prevGuestUses = win.localStorage.getItem('tce_guest_uses');
+        const prevAutoCopy = win.localStorage.getItem('oryx_auto_copy');
+        const origClipboard = win.navigator.clipboard;
+        let autoCopiedText = '';
+        Object.defineProperty(win.navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: async (text) => {
+                    autoCopiedText = text;
+                }
+            }
+        });
+
+        win.localStorage.setItem('tce_guest_uses', '0');
+        win.State.guestUses = 0;
+        const autoCopyToggle = doc.getElementById('auto-copy-toggle');
+        autoCopyToggle.checked = true;
+        autoCopyToggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+        const autoCopyEnabledState = win.State.autoCopy === true && win.localStorage.getItem('oryx_auto_copy') === '1';
+
+        const promptEl = doc.getElementById('prompt-input');
+        promptEl.value = 'Please carefully draft a concise deployment checklist for a Rust Axum service with SQLite WAL mode and strict CSP headers.';
+        win.validatePromptLength();
+        await win.compress(true);
+        await new Promise(r => setTimeout(r, 30));
+        const copiedOnCompress = autoCopiedText.length > 0;
+
+        // Also check idempotent copyResult rapid double-click does not disable button or lose origLabel
+        const copyBtn = doc.getElementById('copy-result-btn');
+        win.copyResult();
+        await new Promise(r => setTimeout(r, 15));
+        win.copyResult();
+        await new Promise(r => setTimeout(r, 15));
+        const copyBtnIdempotent = copyBtn && copyBtn.disabled === false && copyBtn.dataset.origLabel === 'Copy';
+        if (copyBtn && copyBtn._copyResetTimer) {
+            clearTimeout(copyBtn._copyResetTimer);
+            copyBtn.textContent = copyBtn.dataset.origLabel || 'Copy';
+            copyBtn.classList.remove('btn-copied');
+            copyBtn._copyResetTimer = null;
+        }
+
+        autoCopyToggle.checked = false;
+        autoCopyToggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+        const autoCopyDisabledState = win.State.autoCopy === false && win.localStorage.getItem('oryx_auto_copy') === '0';
+
+        assert(
+            autoCopyEnabledState && copiedOnCompress && copyBtnIdempotent && autoCopyDisabledState,
+            'Suite 16: #auto-copy-toggle persists State.autoCopy/localStorage, auto-copies on compress(true), and copyResult() is idempotent'
+        );
+
+        // 16.5 Substantial paste (>= 18 words) on #prompt-input auto-triggers compression
+        // even when followed immediately by a trailing 'input' event (regular Event or InputEvent),
+        // while a subsequent manual 'input' event 10ms later cancels pending paste auto-compress.
+        const samplePastePrompt = 'Walk me through designing a multi-tenant SQLite knowledge base in Rust with strict tenant isolation, bounded queries, zero unsafe code, and deterministic citation checks.';
+
+        // 16.5a Regular trailing 'input' event immediately after 'paste' exercises pasteEventPending
+        win.resetParentSession(true);
+        win.clearInput();
+        win.localStorage.setItem('tce_guest_uses', '0');
+        win.State.guestUses = 0;
+        promptEl.value = samplePastePrompt;
+        promptEl.dispatchEvent(new win.Event('paste', { bubbles: true }));
+        promptEl.dispatchEvent(new win.Event('input', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 450));
+        assert(
+            win.State.lastResult !== null &&
+            (doc.getElementById('result-output')?.textContent || '').trim().length > 0 &&
+            doc.querySelector('#result-output .text-placeholder') === null,
+            'Suite 16: Substantial paste (>= 18 words) followed by immediate input event still auto-triggers compression'
+        );
+
+        // 16.5b Trailing InputEvent (insertFromPaste) immediately after 'paste' also preserves auto-compress
+        win.resetParentSession(true);
+        win.clearInput();
+        win.localStorage.setItem('tce_guest_uses', '0');
+        win.State.guestUses = 0;
+        promptEl.value = samplePastePrompt;
+        promptEl.dispatchEvent(new win.Event('paste', { bubbles: true }));
+        const pasteInputEv = typeof win.InputEvent === 'function'
+            ? new win.InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' })
+            : Object.assign(new win.Event('input', { bubbles: true }), { inputType: 'insertFromPaste' });
+        promptEl.dispatchEvent(pasteInputEv);
+        await new Promise(r => setTimeout(r, 450));
+        assert(
+            win.State.lastResult !== null &&
+            (doc.getElementById('result-output')?.textContent || '').trim().length > 0 &&
+            doc.querySelector('#result-output .text-placeholder') === null,
+            'Suite 16: Substantial paste (>= 18 words) with insertFromPaste InputEvent auto-triggers compression'
+        );
+
+        // 16.5c Subsequent manual 'input' event 10ms later cancels pending paste auto-compress
+        win.resetParentSession(true);
+        win.clearInput();
+        win.localStorage.setItem('tce_guest_uses', '0');
+        win.State.guestUses = 0;
+        promptEl.value = samplePastePrompt;
+        promptEl.dispatchEvent(new win.Event('paste', { bubbles: true }));
+        promptEl.dispatchEvent(new win.Event('input', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 10));
+        promptEl.value = `${samplePastePrompt} Also add an audit log.`;
+        promptEl.dispatchEvent(new win.Event('input', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 450));
+        assert(
+            win.State.lastResult === null,
+            'Suite 16: Subsequent manual input event 10ms after paste cancels pending paste auto-compress'
+        );
+
+        // Restore guest uses, clipboard, and clear studio state cleanly
+        if (prevAutoCopy === null) win.localStorage.removeItem('oryx_auto_copy');
+        else win.localStorage.setItem('oryx_auto_copy', prevAutoCopy);
+        if (prevGuestUses === null) win.localStorage.removeItem('tce_guest_uses');
+        else win.localStorage.setItem('tce_guest_uses', prevGuestUses);
+        win.State.guestUses = parseInt(prevGuestUses || '0', 10) || 0;
+        Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: origClipboard });
+        win.resetParentSession(true);
+        win.clearInput();
+        win.updateUserBar();
+
+        // 16.6 Paste on #verify-answer-input when #verify-facts-input is populated auto-triggers RagWorkspace.runVerify()
+        const verifyFactsEl = doc.getElementById('verify-facts-input');
+        const verifyAnswerEl = doc.getElementById('verify-answer-input');
+        const verifyResultBox = doc.getElementById('verify-result-box');
+        verifyFactsEl.value = '[F1] The refund window is 30 calendar days from purchase.';
+        verifyAnswerEl.value = 'The refund window is 30 calendar days from purchase [F1].';
+        verifyAnswerEl.dispatchEvent(new win.Event('paste', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 80));
+        assert(
+            verifyResultBox !== null &&
+            verifyResultBox.style.display !== 'none' &&
+            verifyResultBox.innerHTML.trim().length > 0,
+            'Suite 16: Paste on #verify-answer-input with populated #verify-facts-input auto-triggers RagWorkspace.runVerify()'
+        );
+        win.clearInput();
+
+        // 16.7 Zero inline on*= attributes and zero decorative emojis remain
+        const htmlNow = fs.readFileSync(htmlPath, 'utf8');
+        const adminHtmlNow = fs.readFileSync(path.resolve(__dirname, '../static/admin.html'), 'utf8');
+        const appJsNow = fs.readFileSync(appJsPath, 'utf8');
+        const adminJsNow = fs.readFileSync(path.resolve(__dirname, '../static/admin.js'), 'utf8');
+        const ragJsNow = fs.readFileSync(ragWorkspaceJsPath, 'utf8');
+        const inlineHandlersNow = [
+            ...(htmlNow.match(/\son[a-z]+\s*=/gi) || []),
+            ...(adminHtmlNow.match(/\son[a-z]+\s*=/gi) || [])
+        ];
+        const emojiRegex16 = /[\u{1F300}-\u{1FAFF}]/gu;
+        const emojiHits16 = [];
+        for (const [name, src] of [
+            ['index.html', htmlNow],
+            ['admin.html', adminHtmlNow],
+            ['app.js', appJsNow],
+            ['admin.js', adminJsNow],
+            ['rag_workspace.js', ragJsNow]
+        ]) {
+            const matches = src.match(emojiRegex16);
+            if (matches && matches.length > 0) {
+                emojiHits16.push(`${name}: ${matches.join('')}`);
+            }
+        }
+        assert(
+            inlineHandlersNow.length === 0 && emojiHits16.length === 0,
+            `Suite 16: Zero inline on*= handlers (found ${inlineHandlersNow.length}) and zero decorative emojis remain (hits: ${emojiHits16.join('; ') || 'none'})`
+        );
+
+        // 16.8 copyResult() on an empty placeholder (clearInput()) does NOT write placeholder tagline to clipboard
+        win.clearInput();
+        let placeholderClipboardAttempted = false;
+        const origClipboard16_8 = win.navigator.clipboard;
+        Object.defineProperty(win.navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: async () => {
+                    placeholderClipboardAttempted = true;
+                }
+            }
+        });
+        win.copyResult();
+        await new Promise(r => setTimeout(r, 15));
+        Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: origClipboard16_8 });
+        assert(
+            !placeholderClipboardAttempted,
+            'Suite 16: copyResult() on empty placeholder does NOT write placeholder tagline to clipboard'
+        );
+
+        // 16.9 applyScenarioPreset('founder_dataroom') auto-triggers API.scenarioAsk when authenticated with selected Cloud docs,
+        // and showMainSection() expands #studio-rail when oryx_rail_collapsed is unset.
+        const origScenarioAsk16 = win.API.scenarioAsk;
+        let scenarioAskCalled16 = 0;
+        let scenarioAskPayload16 = null;
+        win.API.scenarioAsk = async (req) => {
+            scenarioAskCalled16++;
+            scenarioAskPayload16 = req;
+            return {
+                mode: 'Scenario',
+                selection: req.selection || 'founder_dataroom',
+                output_text: 'Mock grounded brief [F1].',
+                grounding_facts: [{ id: 'F1', text: 'ARR is $1.2M.' }],
+                citations: ['[F1]'],
+                conflicts: []
+            };
+        };
+        const prevRailStorage16 = win.localStorage.getItem('oryx_rail_collapsed');
+        const prevRailState16 = win.State.railCollapsed;
+        const studioGrid16 = doc.getElementById('studio-workspace-grid');
+        const railBtn16 = doc.getElementById('btn-toggle-rail');
+
+        win.localStorage.removeItem('oryx_rail_collapsed');
+        win.State.railCollapsed = true;
+        if (studioGrid16) studioGrid16.classList.add('rail-collapsed');
+        if (railBtn16) railBtn16.setAttribute('aria-expanded', 'false');
+
+        win.State.token = 'suite16-auth-token';
+        win.showMainSection();
+        const railExpandedOnAuth = Boolean(
+            studioGrid16 &&
+            !studioGrid16.classList.contains('rail-collapsed') &&
+            win.State.railCollapsed === false &&
+            railBtn16 &&
+            railBtn16.getAttribute('aria-expanded') === 'true' &&
+            win.localStorage.getItem('oryx_rail_collapsed') === null
+        );
+
+        win.RagWorkspace.setDataSource('cloud');
+        win.RagWorkspace.selectedDocIds.clear();
+        win.RagWorkspace.selectedDocIds.add('doc-suite16-1');
+        win.applyScenarioPreset('founder_dataroom');
+        await new Promise(r => setTimeout(r, 30));
+
+        assert(
+            railExpandedOnAuth &&
+            scenarioAskCalled16 === 1 &&
+            scenarioAskPayload16 &&
+            scenarioAskPayload16.domain === 'founder_dataroom' &&
+            Array.isArray(scenarioAskPayload16.document_ids) &&
+            scenarioAskPayload16.document_ids.includes('doc-suite16-1'),
+            'Suite 16: applyScenarioPreset(founder_dataroom) auto-triggers API.scenarioAsk with selected Cloud docs and showMainSection() expands #studio-rail when unset'
+        );
+
+        // Cleanup 16.9 state
+        win.API.scenarioAsk = origScenarioAsk16;
+        win.RagWorkspace.selectedDocIds.clear();
+        win.State.token = null;
+        win.updateUserBar();
+        if (prevRailStorage16 === null) win.localStorage.removeItem('oryx_rail_collapsed');
+        else win.localStorage.setItem('oryx_rail_collapsed', prevRailStorage16);
+        win.State.railCollapsed = prevRailState16;
+        if (studioGrid16) studioGrid16.classList.toggle('rail-collapsed', Boolean(prevRailState16));
+        if (railBtn16) railBtn16.setAttribute('aria-expanded', prevRailState16 ? 'false' : 'true');
+    }
+
     // Final Summary
     console.log('\n======================================================');
     console.log(` Results: ${passed} PASSED | ${failed} FAILED`);

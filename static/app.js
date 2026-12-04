@@ -9,6 +9,7 @@ const GUEST_MAX_USES = 3;
 const GUEST_USES_KEY = 'tce_guest_uses';
 
 const RECENT_RUNS_KEY = 'oryx_recent_runs';
+const AUTO_COPY_KEY = 'oryx_auto_copy';
 
 // ARCH: ARCHITECTURE.md §2 Full Component Map (Presentation Layer) — macOS Apple HIG platform
 // shortcut adaptation & Spotlight recent-runs ring buffer (purged on logout/session expiry).
@@ -119,7 +120,8 @@ const State = {
     pendingClarifySlot: null,
     recentLedgers: [],
     perspectiveOverride: null,
-    railCollapsed: false
+    railCollapsed: false,
+    autoCopy: false
 };
 
 /**
@@ -344,7 +346,20 @@ function showMainSection() {
     if (authSec) authSec.style.display = 'none';
     const mainSec = document.getElementById('main-section');
     if (mainSec) mainSec.style.display = 'block';
-    
+
+    // ARCH: ARCHITECTURE.md §2.1 — Guests start collapsed to avoid CLS; expand rail on auth when unset.
+    try {
+        if (localStorage.getItem('oryx_rail_collapsed') === null) {
+            State.railCollapsed = false;
+            const studioGrid = document.getElementById('studio-workspace-grid');
+            if (studioGrid) studioGrid.classList.remove('rail-collapsed');
+            const railBtn = document.getElementById('btn-toggle-rail');
+            if (railBtn) railBtn.setAttribute('aria-expanded', 'true');
+        }
+    } catch (err) {
+        console.warn('Failed to sync studio rail state:', err);
+    }
+
     updateUserBar();
 
     if (isAdminUser()) {
@@ -684,6 +699,7 @@ function loadPreset(key) {
     // FIX: Defect 4 - Preset clobbered by in-flight compression.
     // Invalidate any earlier in-flight compress requests so preset output is never overwritten.
     currentCompressId++;
+    clearPasteAutoRunTimers();
 
     const preset = SAMPLE_PRESETS[key];
     if (!preset) return;
@@ -773,6 +789,7 @@ function selectOutcomePreset(preset) {
  * All 3 modes are available in the guest trial sandbox (up to GUEST_MAX_USES runs).
  */
 function selectMode(mode) {
+    clearPasteAutoRunTimers();
     State.currentMode = mode;
     ['gentle', 'balanced', 'aggressive'].forEach(m => {
         const btn = document.getElementById('pm-' + m);
@@ -839,6 +856,7 @@ function syncTargetModelFormat(explicitFormat) {
  * * `format` - One of `'standard_markdown'`, `'claude_xml'`, or `'reasoning_minimal'`.
  */
 function selectTargetModelFormat(format) {
+    clearPasteAutoRunTimers();
     const normalized = syncTargetModelFormat(format);
     const promptInput = document.getElementById('prompt-input');
     const minWords = State.parentId ? 2 : 8;
@@ -1156,6 +1174,7 @@ function clearInput() {
     // FIX: Defect 3 - Ghost Output Repopulation on clearInput() While In-Flight.
     // Invalidate any in-flight compress requests to prevent ghost results
     currentCompressId++;
+    clearPasteAutoRunTimers();
 
     const promptInput = document.getElementById('prompt-input');
     if (promptInput) {
@@ -1167,7 +1186,7 @@ function clearInput() {
     updateDetectedDomain(State.parentId ? (State.parentRawPrompt || '') : '');
     const resultOutput = document.getElementById('result-output');
     if (resultOutput) {
-        resultOutput.innerHTML = '<span class="text-placeholder" style="color: var(--text-muted); opacity: 0.85;">Enter a prompt on the left to preview CRISP compression...</span>';
+        resultOutput.innerHTML = '<span class="text-placeholder" style="color: var(--text-muted); opacity: 0.85;">Paste messy thoughts. Copy precision.</span>';
         resultOutput.style.opacity = '1';
     }
     const inlineProgress = document.getElementById('inline-progress');
@@ -1191,7 +1210,16 @@ function clearInput() {
     if (btn) {
         btn.disabled = true;
     }
-    setCompressButtonLabel('Update Prompt');
+    const copyBtn = document.getElementById('copy-result-btn');
+    if (copyBtn) {
+        if (copyBtn._copyResetTimer) {
+            clearTimeout(copyBtn._copyResetTimer);
+            copyBtn._copyResetTimer = null;
+        }
+        copyBtn.textContent = copyBtn.dataset.origLabel || 'Copy';
+        copyBtn.classList.remove('btn-copied');
+    }
+    setCompressButtonLabel(State.parentId ? 'Update Prompt' : 'Compress & Sharpen');
     closeClarifyInlineBox();
     const pillsEl = document.getElementById('clarifying-pills');
     if (pillsEl) {
@@ -1260,6 +1288,11 @@ function clearInput() {
         verifyResultBox.innerHTML = '';
     }
     if (typeof RagWorkspace !== 'undefined') {
+        if (RagWorkspace.verifyPasteTimer) {
+            clearTimeout(RagWorkspace.verifyPasteTimer);
+            RagWorkspace.verifyPasteTimer = null;
+        }
+        RagWorkspace.verifySeqId = (RagWorkspace.verifySeqId || 0) + 1;
         RagWorkspace.lastVerifyReport = null;
     }
 }
@@ -1273,6 +1306,7 @@ function clearInput() {
  * * `silent` - When true, suppresses the confirmation toast.
  */
 function resetParentSession(silent = false) {
+    clearPasteAutoRunTimers();
     State.parentId = null;
     State.parentRawPrompt = '';
     State.turnNumber = 0;
@@ -1309,7 +1343,7 @@ function resetParentSession(silent = false) {
         deltaBtn.title = 'Run a follow-up turn to generate a Turn Delta';
     }
 
-    setCompressButtonLabel('Update Prompt');
+    setCompressButtonLabel('Compress & Sharpen');
 
     validatePromptLength();
     if (typeof renderStudioRailChains === 'function') {
@@ -1364,7 +1398,7 @@ function updateContinuationModePill() {
     if (lockBar) {
         lockBar.style.display = hasParent ? 'flex' : 'none';
     }
-    setCompressButtonLabel('Update Prompt');
+    setCompressButtonLabel(hasParent ? 'Update Prompt' : 'Compress & Sharpen');
     if (!hasParent) return;
 
     if (lockBadge) {
@@ -1837,6 +1871,24 @@ async function generateRepairFromVerify() {
 
 // FIX: Defects 2, 3, 4 - Sequence token tracking latest compression request to prevent async race conditions
 let currentCompressId = 0;
+let pasteCheckTimer = null;
+let pasteAutoRunTimer = null;
+let pasteEventPending = false;
+
+/**
+ * Cancels any pending paste-detection or paste-auto-compress timers cleanly.
+ */
+function clearPasteAutoRunTimers() {
+    pasteEventPending = false;
+    if (pasteCheckTimer) {
+        clearTimeout(pasteCheckTimer);
+        pasteCheckTimer = null;
+    }
+    if (pasteAutoRunTimer) {
+        clearTimeout(pasteAutoRunTimer);
+        pasteAutoRunTimer = null;
+    }
+}
 
 /**
  * Executes prompt compression. Employs non-blocking inline skeleton progress (R5)
@@ -1845,6 +1897,7 @@ let currentCompressId = 0;
 async function compress(isSilent = false, opts = {}) {
     // FIX: Defects 2, 3, 4 - Tag request with monotonically increasing sequence ID
     const reqId = ++currentCompressId;
+    clearPasteAutoRunTimers();
 
     const promptInput = document.getElementById('prompt-input');
     const typedRaw = promptInput ? promptInput.value.trim() : '';
@@ -1873,131 +1926,132 @@ async function compress(isSilent = false, opts = {}) {
     }
 
     const btn = document.getElementById('compress-btn');
-    if (btn) btn.disabled = true;
-
     // ARCH: §1 Reality Check — Non-blocking inline progress replacing full-screen overlay (R5)
     const inlineProgress = document.getElementById('inline-progress');
     const inlineFill = document.getElementById('inline-progress-fill');
     const inlineStatus = document.getElementById('inline-status-text');
     const resultOutput = document.getElementById('result-output');
-
-    if (inlineProgress) {
-        inlineProgress.style.display = 'block';
-    }
-    if (resultOutput && !State.lastResult) {
-        resultOutput.style.opacity = '0.5';
-    }
-
-    const phases = [
-        "Initializing CRISP Neuro-Engine...",
-        "Mapping Prompt Topology...",
-        "Deconstructing Syntax Delimiters...",
-        "Enforcing CRISP Invariants...",
-        "Synthesizing Distilled Payload..."
-    ];
-
-    let phaseIdx = 0;
-    if (inlineStatus) inlineStatus.textContent = phases[0];
-    if (inlineFill) inlineFill.style.width = '20%';
-
-    const phaseTimer = setInterval(() => {
-        phaseIdx = (phaseIdx + 1) % phases.length;
-        if (inlineStatus) inlineStatus.textContent = phases[phaseIdx];
-        if (inlineFill) inlineFill.style.width = `${Math.min(90, (phaseIdx + 1) * 22)}%`;
-    }, 180);
-
-    const minDelay = new Promise(r => setTimeout(r, isSilent ? 80 : 250));
-
-    const ragEnabled = !isGuest && (document.getElementById('opt-rag-enabled')?.checked || false);
-    const renderStyle = document.getElementById('opt-harness-enabled')?.checked ? 'harness' : 'crisp';
-    const promptDepth = document.getElementById('opt-prompt-depth')?.value || 'full';
-    const targetModelFamily = document.getElementById('opt-target-model')?.value || 'standard_markdown';
-    const ragDocIds = (typeof RagWorkspace !== 'undefined' && ragEnabled) ? RagWorkspace.getSelectedDocIds() : [];
-
-    // Prepare request payload (client-side rehydration in Guest Mode vs native stateful ledger when authed)
-    let requestPayload = {
-        raw_text: raw,
-        task: 'Optimize prompt',
-        use_case: domain,
-        mode: mode,
-        domain: domain,
-        rag_enabled: ragEnabled,
-        rag_document_ids: ragDocIds.length > 0 ? ragDocIds : undefined,
-        npae_render_style: renderStyle,
-        npae_prompt_depth: promptDepth,
-        npae_target_model_family: targetModelFamily
-    };
-
-    if (isGuest && State.parentId && typeof ClientContinuation !== 'undefined' && ClientContinuation.isTopicReset(raw)) {
-        State.parentId = null;
-        State.parentRawPrompt = '';
-        State.turnNumber = 0;
-        State.activeConstraints = [];
-        State.revokedConstraints = [];
-        State.phases = [];
-        State.activePhase = null;
-        State.resolvedSlots = {};
-        State.pendingClarifySlot = null;
-    }
-
-    let guestContinuationPlan = null;
-    if (isGuest && State.parentId && typeof ClientContinuation !== 'undefined') {
-        const isEditMode = !overrideRaw && typedRaw ? detectContinuationInputMode(typedRaw) === 'edit' : false;
-        const { activeConstraints, supersededLabels } = ClientContinuation.reconcileConstraints(
-            State.activeConstraints,
-            raw,
-            State.revokedConstraints
-        );
-        const nextActivePhase = ClientContinuation.detectPhaseSelection(raw, State.activePhase, State.phases);
-        const rehydratedRaw = ClientContinuation.buildGuestRehydratedPrompt({
-            parentRawPrompt: State.parentRawPrompt,
-            followUpText: raw,
-            isEditMode,
-            activeConstraints,
-            revokedLabels: supersededLabels,
-            phases: State.phases,
-            activePhase: nextActivePhase,
-            resolvedSlots: State.resolvedSlots,
-            repairContext,
-        });
-        const deltaPrompt = ClientContinuation.buildDeltaPrompt({
-            activeConstraints,
-            revokedLabels: supersededLabels,
-            phases: State.phases,
-            activePhase: nextActivePhase,
-            resolvedSlots: State.resolvedSlots,
-            followUpText: raw,
-            repairContext,
-        });
-        requestPayload.raw_text = rehydratedRaw;
-        guestContinuationPlan = {
-            isEditMode,
-            activeConstraints,
-            supersededLabels,
-            nextActivePhase,
-            deltaPrompt,
-        };
-    } else if (!isGuest) {
-        if (State.parentId) {
-            requestPayload.parent_id = State.parentId;
-        }
-        if (State.revokedConstraints.length > 0) {
-            requestPayload.revoked_constraints = State.revokedConstraints.slice();
-        }
-        if (State.activePhase !== null && State.activePhase !== undefined) {
-            requestPayload.active_phase = State.activePhase;
-        }
-        if (State.resolvedSlots && Object.keys(State.resolvedSlots).length > 0) {
-            requestPayload.resolved_slots = { ...State.resolvedSlots };
-        }
-        if (repairContext) {
-            requestPayload.repair_context = repairContext;
-        }
-    } else if (isGuest && repairContext) {
-        requestPayload.raw_text = `${raw}\n\nFailed Claims: ${(repairContext.failed_items || []).join('; ') || 'none'}\nMissing Items: ${(repairContext.missing_items || []).join('; ') || 'none'}`;
-    }
+    let phaseTimer = null;
 
     try {
+        if (btn) btn.disabled = true;
+
+        if (inlineProgress) {
+            inlineProgress.style.display = 'block';
+        }
+        if (resultOutput && !State.lastResult) {
+            resultOutput.style.opacity = '0.5';
+        }
+
+        const phases = [
+            "Initializing CRISP Neuro-Engine...",
+            "Mapping Prompt Topology...",
+            "Deconstructing Syntax Delimiters...",
+            "Enforcing CRISP Invariants...",
+            "Synthesizing Distilled Payload..."
+        ];
+
+        let phaseIdx = 0;
+        if (inlineStatus) inlineStatus.textContent = phases[0];
+        if (inlineFill) inlineFill.style.width = '20%';
+
+        phaseTimer = setInterval(() => {
+            phaseIdx = (phaseIdx + 1) % phases.length;
+            if (inlineStatus) inlineStatus.textContent = phases[phaseIdx];
+            if (inlineFill) inlineFill.style.width = `${Math.min(90, (phaseIdx + 1) * 22)}%`;
+        }, 180);
+
+        const minDelay = new Promise(r => setTimeout(r, isSilent ? 80 : 250));
+
+        const ragEnabled = !isGuest && (document.getElementById('opt-rag-enabled')?.checked || false);
+        const renderStyle = document.getElementById('opt-harness-enabled')?.checked ? 'harness' : 'crisp';
+        const promptDepth = document.getElementById('opt-prompt-depth')?.value || 'full';
+        const targetModelFamily = document.getElementById('opt-target-model')?.value || 'standard_markdown';
+        const ragDocIds = (typeof RagWorkspace !== 'undefined' && ragEnabled) ? RagWorkspace.getSelectedDocIds() : [];
+
+        // Prepare request payload (client-side rehydration in Guest Mode vs native stateful ledger when authed)
+        let requestPayload = {
+            raw_text: raw,
+            task: 'Optimize prompt',
+            use_case: domain,
+            mode: mode,
+            domain: domain,
+            rag_enabled: ragEnabled,
+            rag_document_ids: ragDocIds.length > 0 ? ragDocIds : undefined,
+            npae_render_style: renderStyle,
+            npae_prompt_depth: promptDepth,
+            npae_target_model_family: targetModelFamily
+        };
+
+        if (isGuest && State.parentId && typeof ClientContinuation !== 'undefined' && ClientContinuation.isTopicReset(raw)) {
+            State.parentId = null;
+            State.parentRawPrompt = '';
+            State.turnNumber = 0;
+            State.activeConstraints = [];
+            State.revokedConstraints = [];
+            State.phases = [];
+            State.activePhase = null;
+            State.resolvedSlots = {};
+            State.pendingClarifySlot = null;
+        }
+
+        let guestContinuationPlan = null;
+        if (isGuest && State.parentId && typeof ClientContinuation !== 'undefined') {
+            const isEditMode = !overrideRaw && typedRaw ? detectContinuationInputMode(typedRaw) === 'edit' : false;
+            const { activeConstraints, supersededLabels } = ClientContinuation.reconcileConstraints(
+                State.activeConstraints,
+                raw,
+                State.revokedConstraints
+            );
+            const nextActivePhase = ClientContinuation.detectPhaseSelection(raw, State.activePhase, State.phases);
+            const rehydratedRaw = ClientContinuation.buildGuestRehydratedPrompt({
+                parentRawPrompt: State.parentRawPrompt,
+                followUpText: raw,
+                isEditMode,
+                activeConstraints,
+                revokedLabels: supersededLabels,
+                phases: State.phases,
+                activePhase: nextActivePhase,
+                resolvedSlots: State.resolvedSlots,
+                repairContext,
+            });
+            const deltaPrompt = ClientContinuation.buildDeltaPrompt({
+                activeConstraints,
+                revokedLabels: supersededLabels,
+                phases: State.phases,
+                activePhase: nextActivePhase,
+                resolvedSlots: State.resolvedSlots,
+                followUpText: raw,
+                repairContext,
+            });
+            requestPayload.raw_text = rehydratedRaw;
+            guestContinuationPlan = {
+                isEditMode,
+                activeConstraints,
+                supersededLabels,
+                nextActivePhase,
+                deltaPrompt,
+            };
+        } else if (!isGuest) {
+            if (State.parentId) {
+                requestPayload.parent_id = State.parentId;
+            }
+            if (State.revokedConstraints.length > 0) {
+                requestPayload.revoked_constraints = State.revokedConstraints.slice();
+            }
+            if (State.activePhase !== null && State.activePhase !== undefined) {
+                requestPayload.active_phase = State.activePhase;
+            }
+            if (State.resolvedSlots && Object.keys(State.resolvedSlots).length > 0) {
+                requestPayload.resolved_slots = { ...State.resolvedSlots };
+            }
+            if (repairContext) {
+                requestPayload.repair_context = repairContext;
+            }
+        } else if (isGuest && repairContext) {
+            requestPayload.raw_text = `${raw}\n\nFailed Claims: ${(repairContext.failed_items || []).join('; ') || 'none'}\nMissing Items: ${(repairContext.missing_items || []).join('; ') || 'none'}`;
+        }
+
         const [result] = await Promise.all([
             API.compress(requestPayload),
             minDelay
@@ -2110,15 +2164,35 @@ async function compress(isSilent = false, opts = {}) {
                 loadRecentLedgers().catch(err => console.warn('[Ledgers] Background refresh failed:', err));
         }
         renderResult(result);
-        if (!isSilent) {
+        // ARCH: ARCHITECTURE.md §2 Full Component Map (Presentation Layer) — Auto-copy express mode
+        // writes active prompt output without blocking render or raising unhandled rejections.
+        if (State.autoCopy && !opts.skipAutoCopy) {
+            const autoCopyText = getActiveOutputText(result);
+            if (autoCopyText && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                navigator.clipboard.writeText(autoCopyText)
+                    .then(() => {
+                        if (!isSilent) {
+                            showToast('Optimized & copied to clipboard!', 'success');
+                        }
+                    })
+                    .catch((err) => {
+                        console.warn('Auto-copy failed:', err);
+                        if (!isSilent) {
+                            showToast(repairContext ? 'Surgical repair prompt generated!' : 'Prompt compressed successfully', 'success');
+                        }
+                    });
+            } else if (!isSilent) {
+                showToast(repairContext ? 'Surgical repair prompt generated!' : 'Prompt compressed successfully', 'success');
+            }
+        } else if (!isSilent) {
             showToast(repairContext ? 'Surgical repair prompt generated!' : 'Prompt compressed successfully', 'success');
         }
     } catch (err) {
         if (reqId !== currentCompressId) return;
         console.error('Compression error:', err);
-        showToast(err.message, 'error');
+        showToast(err?.message || 'Compression failed', 'error');
     } finally {
-        clearInterval(phaseTimer);
+        if (phaseTimer) clearInterval(phaseTimer);
         // Only reset progress indicators if this is still the active request
         if (reqId === currentCompressId) {
             if (inlineFill) inlineFill.style.width = '100%';
@@ -2523,7 +2597,7 @@ function copyToClipboardSafe(text, onSuccess, errorPrefix = 'Copy failed') {
     }
     navigator.clipboard.writeText(text).then(() => {
         if (typeof onSuccess === 'function') onSuccess();
-    }).catch(err => showToast(`${errorPrefix}: ${err.message}`, 'error'));
+    }).catch(err => showToast(`${errorPrefix}: ${err?.message || 'Clipboard unavailable'}`, 'error'));
 }
 
 function exportAuditCard() {
@@ -3005,20 +3079,51 @@ async function submitFeedback(rating) {
     }
 }
 
+/**
+ * Toggles Auto-Copy Express mode from `#auto-copy-toggle`, persists to `localStorage`,
+ * and informs the user via a non-blocking toast.
+ */
+function toggleAutoCopy() {
+    // ARCH: ARCHITECTURE.md §2 Full Component Map (Presentation Layer) — Click-reduction Auto-Copy toggle
+    const toggleEl = document.getElementById('auto-copy-toggle');
+    const enabled = Boolean(toggleEl?.checked);
+    State.autoCopy = enabled;
+    try {
+        localStorage.setItem(AUTO_COPY_KEY, enabled ? '1' : '0');
+    } catch (err) {
+        console.warn('Failed to persist auto-copy setting:', err);
+    }
+    showToast(
+        enabled ? 'Auto-copy enabled — results copy automatically' : 'Auto-copy disabled',
+        'success'
+    );
+}
+
+/**
+ * Copies the active output prompt to the clipboard with idempotent button feedback
+ * so rapid repeated clicks never leave `#copy-result-btn` stuck on `✓ Copied`.
+ */
 function copyResult() {
     const cleanPrompt = getActiveOutputText(State.lastResult);
-    const text = cleanPrompt || document.getElementById('result-output')?.textContent;
+    const resultOutputEl = document.getElementById('result-output');
+    const text = cleanPrompt || (resultOutputEl && !resultOutputEl.querySelector('.text-placeholder') ? resultOutputEl.textContent : '');
     if (!text) return showToast('No output to copy', 'error');
     copyToClipboardSafe(text, () => {
         showToast('Copied to clipboard!', 'success');
         const btn = document.getElementById('copy-result-btn');
         if (btn) {
-            const originalHTML = btn.innerHTML;
-            btn.innerHTML = '✓ Copied';
+            if (!btn.dataset.origLabel) {
+                btn.dataset.origLabel = btn.textContent || 'Copy';
+            }
+            if (btn._copyResetTimer) {
+                clearTimeout(btn._copyResetTimer);
+            }
+            btn.textContent = '✓ Copied';
             btn.classList.add('btn-copied');
-            setTimeout(() => {
-                btn.innerHTML = originalHTML;
+            btn._copyResetTimer = setTimeout(() => {
+                btn.textContent = btn.dataset.origLabel || 'Copy';
                 btn.classList.remove('btn-copied');
+                btn._copyResetTimer = null;
             }, 2000);
         }
     }, 'Failed to copy');
@@ -3145,11 +3250,19 @@ function copyHistoryOptimized(recordId, btnEl) {
     }
     navigator.clipboard.writeText(text).then(() => {
         if (btnEl) {
-            const origLabel = btnEl.textContent;
+            if (!btnEl.dataset.origLabel) {
+                btnEl.dataset.origLabel = btnEl.textContent || 'Copy';
+            }
+            if (btnEl._copyResetTimer) {
+                clearTimeout(btnEl._copyResetTimer);
+            }
             btnEl.textContent = '✓ Copied';
-            setTimeout(() => { btnEl.textContent = origLabel; }, 1600);
+            btnEl._copyResetTimer = setTimeout(() => {
+                btnEl.textContent = btnEl.dataset.origLabel || 'Copy';
+                btnEl._copyResetTimer = null;
+            }, 1600);
         }
-    }).catch(err => showToast('Failed to copy: ' + err.message, 'error'));
+    }).catch(err => showToast('Failed to copy: ' + (err?.message || 'Clipboard unavailable'), 'error'));
 }
 
 function renderHistoryList(records) {
@@ -3167,7 +3280,7 @@ function renderHistoryList(records) {
             <div class="bento-card insights-empty">
                 <div class="auth-gate-icon" aria-hidden="true"><img src="icons/badge-vault-1x.png?v=20261127" srcset="icons/badge-vault-1x.png?v=20261127 1x, icons/badge-vault.png?v=20261127 2x" alt="" width="56" height="56" class="oryx-hero-badge-img" loading="lazy" decoding="async" /></div>
                 <div class="auth-gate-title">No Compression History Yet</div>
-                <div class="auth-gate-desc">Your past prompt optimizations will appear here with side-by-side CRISP diffs and one-click restore.</div>
+                <div class="auth-gate-desc">Every run saved with side-by-side diffs and 1-click restore.</div>
                 <button type="button" class="tc-compress-btn" data-action="switchTab" data-arg="compress" style="width: auto; padding: 10px 22px;">Optimize a Prompt</button>
             </div>`;
         return;
@@ -3405,7 +3518,7 @@ function renderInsightsBento(stats) {
             <div class="bento-card bento-span-12 insights-empty">
                 <div class="auth-gate-icon" aria-hidden="true"><img src="icons/badge-telemetry-1x.png?v=20261127" srcset="icons/badge-telemetry-1x.png?v=20261127 1x, icons/badge-telemetry.png?v=20261127 2x" alt="" width="56" height="56" class="oryx-hero-badge-img" loading="lazy" decoding="async" /></div>
                 <div class="auth-gate-title">No Compression Telemetry Yet</div>
-                <div class="auth-gate-desc">Run your first prompt optimization to unlock 14-day token trajectories, mode efficiency, and model cost savings.</div>
+                <div class="auth-gate-desc">Run one prompt to unlock 14-day token trajectories and model cost ROI.</div>
                 <button type="button" class="tc-compress-btn" data-action="switchTab" data-arg="compress" style="width: auto; padding: 10px 22px;">Optimize a Prompt</button>
             </div>
         `;
@@ -4254,6 +4367,7 @@ function initStudioDeclarativeEvents() {
         const act = el.getAttribute('data-change');
         if (act === 'handleFileSelect') handleFileSelect(e);
         else if (act === 'toggleDiffView') toggleDiffView();
+        else if (act === 'toggleAutoCopy') toggleAutoCopy();
         else if (act === 'updateModelPricing') updateModelPricing();
         else if (act === 'updateRoiScale') updateRoiScale();
         else if (act === 'syncTargetModelFormat') syncTargetModelFormat(el.value);
@@ -4291,16 +4405,27 @@ document.addEventListener('DOMContentLoaded', async () => {
     loadRecentPromptRuns();
     syncPlatformShortcutBadges();
     initStudioDeclarativeEvents();
+    let savedRail = null;
     try {
-        const savedRail = localStorage.getItem('oryx_rail_collapsed');
-        const isCollapsed = savedRail === '1';
-        State.railCollapsed = isCollapsed;
-        const studioGrid = document.getElementById('studio-workspace-grid');
-        if (studioGrid) studioGrid.classList.toggle('rail-collapsed', isCollapsed);
-        const railBtn = document.getElementById('btn-toggle-rail');
-        if (railBtn) railBtn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+        savedRail = localStorage.getItem('oryx_rail_collapsed');
     } catch (err) {
         console.warn('Failed to restore studio rail state:', err);
+    }
+    // ARCH: ARCHITECTURE.md §2.1 — Default Guests to collapsed rail before /api/me to avoid CLS,
+    // without writing oryx_rail_collapsed to localStorage.
+    const initialRailCollapsed = savedRail === null ? true : savedRail === '1';
+    State.railCollapsed = initialRailCollapsed;
+    const initialStudioGrid = document.getElementById('studio-workspace-grid');
+    if (initialStudioGrid) initialStudioGrid.classList.toggle('rail-collapsed', initialRailCollapsed);
+    const initialRailBtn = document.getElementById('btn-toggle-rail');
+    if (initialRailBtn) initialRailBtn.setAttribute('aria-expanded', initialRailCollapsed ? 'false' : 'true');
+    try {
+        const savedAutoCopy = localStorage.getItem(AUTO_COPY_KEY) === '1';
+        State.autoCopy = savedAutoCopy;
+        const autoCopyToggle = document.getElementById('auto-copy-toggle');
+        if (autoCopyToggle) autoCopyToggle.checked = savedAutoCopy;
+    } catch (err) {
+        console.warn('Failed to restore auto-copy state:', err);
     }
     syncTargetModelFormat();
     initTheme();
@@ -4329,8 +4454,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.syncAuthState === 'function') {
                 RagWorkspace.syncAuthState(State.userId).catch(err => console.warn('[RagWorkspace] Hydration auth sync failed:', err));
             }
-            loadScenarioRegistry();
-                loadRecentLedgers().catch(err => console.warn('[Ledgers] Background refresh failed:', err));
+            loadRecentLedgers().catch(err => console.warn('[Ledgers] Background refresh failed:', err));
             hydrated = true;
         }
     } catch (err) {
@@ -4345,9 +4469,44 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const promptInput = document.getElementById('prompt-input');
     if (promptInput) {
-        promptInput.addEventListener('input', validatePromptLength);
+        promptInput.addEventListener('input', (e) => {
+            // Preserve pending paste auto-run across the browser's immediate post-paste input event,
+            // then clear pasteEventPending so any subsequent manual typing cancels pending auto-run.
+            const isPasteInput = e?.inputType === 'insertFromPaste' || pasteEventPending;
+            if (pasteEventPending) {
+                pasteEventPending = false;
+            }
+            if (!isPasteInput) {
+                clearPasteAutoRunTimers();
+            }
+            validatePromptLength();
+        });
         promptInput.addEventListener('change', validatePromptLength);
-        promptInput.addEventListener('paste', () => setTimeout(validatePromptLength, 20));
+        promptInput.addEventListener('paste', () => {
+            clearPasteAutoRunTimers();
+            pasteEventPending = true;
+            pasteCheckTimer = setTimeout(() => {
+                pasteCheckTimer = null;
+                pasteEventPending = false;
+                validatePromptLength();
+                const words = promptInput.value.trim()
+                    ? promptInput.value.trim().split(/\s+/).filter(Boolean).length
+                    : 0;
+                if (!State.parentId && words >= 18 && (State.token || getGuestUses() < GUEST_MAX_USES)) {
+                    pasteAutoRunTimer = setTimeout(() => {
+                        pasteAutoRunTimer = null;
+                        if (!State.parentId) {
+                            const curWords = promptInput.value.trim()
+                                ? promptInput.value.trim().split(/\s+/).filter(Boolean).length
+                                : 0;
+                            if (curWords >= 18 && (State.token || getGuestUses() < GUEST_MAX_USES)) {
+                                compress(true);
+                            }
+                        }
+                    }, 120);
+                }
+            }, 20);
+        });
         promptInput.addEventListener('keyup', validatePromptLength);
         promptInput.addEventListener('keydown', (e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -5005,6 +5164,10 @@ async function copyScenarioOutput() {
             showToast('No scenario output to copy.', 'error');
             return;
         }
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            showToast('Clipboard unavailable in this browser context', 'error');
+            return;
+        }
         await navigator.clipboard.writeText(text);
         activateAskVerifyNudge('clipboard');
         showToast('Scenario prompt copied to clipboard!', 'success');
@@ -5098,6 +5261,18 @@ function applyScenarioPreset(domainKey) {
             qInput.disabled = false;
             qInput.value = presets[domainKey] || '';
             qInput.focus();
+        }
+        // ARCH: ARCHITECTURE.md §2.1 — 1-click Ask preset auto-run when docs are already connected/selected.
+        if (State.token && typeof RagWorkspace !== 'undefined') {
+            const source = RagWorkspace.getDataSource();
+            const cloudReady = source === 'cloud' && RagWorkspace.getSelectedDocIds().length > 0;
+            const ownReady = source === 'own' && (
+                RagWorkspace.localConnected ||
+                (typeof OryxLocalVault !== 'undefined' && OryxLocalVault.isConnected() && OryxLocalVault.listFiles().length > 0)
+            );
+            if (cloudReady || ownReady) {
+                executeScenarioAsk();
+            }
         }
     } catch (err) {
         showToast('Failed to apply preset: ' + (err?.message || 'Unknown error'), 'error');
@@ -5201,6 +5376,7 @@ if (typeof window !== 'undefined') {
     window.processIngestedFile = processIngestedFile;
     window.extractVanillaPdfText = extractVanillaPdfText;
     window.toggleDiffView = toggleDiffView;
+    window.toggleAutoCopy = toggleAutoCopy;
     window.clearInput = clearInput;
     window.resetParentSession = resetParentSession;
     window.resetContinuationChain = resetContinuationChain;
@@ -5287,6 +5463,7 @@ if (typeof globalThis !== 'undefined') {
     globalThis.processIngestedFile = processIngestedFile;
     globalThis.extractVanillaPdfText = extractVanillaPdfText;
     globalThis.toggleDiffView = toggleDiffView;
+    globalThis.toggleAutoCopy = toggleAutoCopy;
     globalThis.clearInput = clearInput;
     globalThis.resetParentSession = resetParentSession;
     globalThis.resetContinuationChain = resetContinuationChain;
