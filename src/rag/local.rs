@@ -200,7 +200,7 @@ impl Default for LocalIndexStore {
 }
 
 impl LocalIndexStore {
-    /// Loads an existing local index JSON file if present, or returns an empty store.
+    /// Loads an existing local index JSON file if present, validating against `DEFAULT_EMBEDDING_MODEL`.
     ///
     /// If the existing index uses a mismatched embedding model or dimension, it is
     /// reset so all documents are cleanly re-embedded under the active contract.
@@ -208,20 +208,45 @@ impl LocalIndexStore {
     /// # Errors
     /// Returns `LocalRagError::Io` or `LocalRagError::Json` if reading or parsing fails.
     pub fn load_or_empty(index_path: &Path) -> Result<Self, LocalRagError> {
+        Self::load_or_empty_for_model(index_path, DEFAULT_EMBEDDING_MODEL)
+    }
+
+    /// Loads an existing local index JSON file if present, validating against the active model
+    /// reported by `embeddings` (`DEFAULT_EMBEDDING_MODEL` or `HASH_FALLBACK_EMBEDDING_MODEL`).
+    ///
+    /// // FIX: C2 — avoids loading neural vectors when running on hash fallback (or vice versa).
+    ///
+    /// # Errors
+    /// Returns `LocalRagError::Io` or `LocalRagError::Json` if reading or parsing fails.
+    pub fn load_or_empty_for_engine(
+        index_path: &Path,
+        embeddings: &EmbeddingEngine,
+    ) -> Result<Self, LocalRagError> {
+        Self::load_or_empty_for_model(index_path, embeddings.active_model_name())
+    }
+
+    fn load_or_empty_for_model(
+        index_path: &Path,
+        expected_model: &str,
+    ) -> Result<Self, LocalRagError> {
+        let mut empty = Self {
+            embedding_model: expected_model.to_string(),
+            ..Self::default()
+        };
         if !index_path.exists() {
-            return Ok(Self::default());
+            return Ok(empty);
         }
         let raw = fs::read_to_string(index_path)?;
         let parsed: Self = serde_json::from_str(&raw)?;
-        if parsed.embedding_model != DEFAULT_EMBEDDING_MODEL
-            || parsed.embedding_dim != EMBEDDING_DIM
-        {
+        if parsed.embedding_model != expected_model || parsed.embedding_dim != EMBEDDING_DIM {
             tracing::warn!(
                 found_model = %parsed.embedding_model,
+                expected_model = %expected_model,
                 found_dim = parsed.embedding_dim,
                 "Local index embedding contract changed; resetting index for clean re-embedding"
             );
-            return Ok(Self::default());
+            empty.embedding_model = expected_model.to_string();
+            return Ok(empty);
         }
         Ok(parsed)
     }
@@ -273,6 +298,22 @@ impl LocalIndexStore {
 
         let mut summary = SyncSummary::default();
         let mut dirty = false;
+
+        // FIX: C2 — Stamp active embedding model and purge stale vectors if engine mode changed.
+        let active_model = embeddings.active_model_name();
+        if self.embedding_model != active_model || self.embedding_dim != EMBEDDING_DIM {
+            tracing::warn!(
+                previous_model = %self.embedding_model,
+                active_model = %active_model,
+                "Local index embedding model mismatch during sync; clearing stale vectors"
+            );
+            self.files.clear();
+            self.embedding_model = active_model.to_string();
+            self.embedding_dim = EMBEDDING_DIM;
+            dirty = true;
+        } else {
+            self.embedding_model = active_model.to_string();
+        }
 
         // Prune files deleted from disk.
         let stale_keys: Vec<String> = self
@@ -351,8 +392,17 @@ impl LocalIndexStore {
                 continue;
             }
 
-            let texts: Vec<String> = raw_chunks.iter().map(|c| c.content.clone()).collect();
-            let vectors = embeddings.embed_batch(&texts);
+            let text_refs: Vec<&str> = raw_chunks.iter().map(|c| c.content.as_str()).collect();
+            let (vectors, batch_model, _) = embeddings.embed_batch_with_model(&text_refs);
+            if batch_model != self.embedding_model {
+                tracing::warn!(
+                    previous_model = %self.embedding_model,
+                    actual_model = %batch_model,
+                    "Embedding model changed during local sync; purging prior vectors to prevent mixing"
+                );
+                self.files.clear();
+                self.embedding_model = batch_model.to_string();
+            }
             let mut indexed_chunks = Vec::with_capacity(raw_chunks.len());
             for (draft, embedding) in raw_chunks.into_iter().zip(vectors) {
                 if embedding.len() != EMBEDDING_DIM {
@@ -439,6 +489,16 @@ impl LocalIndexStore {
             .map(|(_, chunk)| tokenize_terms(&chunk.content))
             .collect();
 
+        // FIX: C2 — never compare cosine similarity across incompatible vector spaces.
+        let dense_enabled = self.embedding_model == embeddings.active_model_name();
+        if !dense_enabled {
+            tracing::warn!(
+                stored_model = %self.embedding_model,
+                active_model = %embeddings.active_model_name(),
+                "Local index embedding model differs from active engine; skipping dense vector scoring"
+            );
+        }
+
         // Support comparison subquery fusion when query asks to compare two subjects.
         let scored_pool: Vec<(usize, f32)> = if let Some(subqueries) =
             OryxTextChunker::extract_comparison_subqueries(query_trimmed)
@@ -446,10 +506,15 @@ impl LocalIndexStore {
             let per_sub_limit = top_k.saturating_mul(2).max(4);
             let mut best_by_cand: HashMap<usize, f32> = HashMap::new();
             for subq in &subqueries {
-                for (cand_idx, score) in
-                    score_local_candidates(subq, &candidates, &doc_tokens, *embeddings)
-                        .into_iter()
-                        .take(per_sub_limit)
+                for (cand_idx, score) in score_local_candidates(
+                    subq,
+                    &candidates,
+                    &doc_tokens,
+                    *embeddings,
+                    dense_enabled,
+                )
+                .into_iter()
+                .take(per_sub_limit)
                 {
                     best_by_cand
                         .entry(cand_idx)
@@ -463,10 +528,16 @@ impl LocalIndexStore {
             }
             best_by_cand.into_iter().collect()
         } else {
-            score_local_candidates(query_trimmed, &candidates, &doc_tokens, *embeddings)
-                .into_iter()
-                .take(top_k.saturating_mul(2))
-                .collect()
+            score_local_candidates(
+                query_trimmed,
+                &candidates,
+                &doc_tokens,
+                *embeddings,
+                dense_enabled,
+            )
+            .into_iter()
+            .take(top_k.saturating_mul(2))
+            .collect()
         };
 
         let max_per_doc = Some(top_k.div_ceil(2).max(2));
@@ -553,37 +624,42 @@ fn score_local_candidates(
     candidates: &[(&IndexedLocalFile, &IndexedLocalChunk)],
     doc_tokens: &[Vec<String>],
     embeddings: EmbeddingEngine,
+    dense_enabled: bool,
 ) -> Vec<(usize, f32)> {
-    let query_vec = embeddings.embed(query);
     let query_terms = tokenize_terms(query);
-
-    let vec_scores: Vec<f32> = candidates
-        .iter()
-        .map(|(_, chunk)| cosine_similarity(&query_vec, &chunk.embedding))
-        .collect();
     let bm25_scores = score_bm25(&query_terms, doc_tokens);
 
-    let mut vec_indices: Vec<usize> = (0..candidates.len()).collect();
-    vec_indices.sort_by(|&a, &b| {
-        vec_scores[b]
-            .total_cmp(&vec_scores[a])
-            .then_with(|| {
-                candidates[a]
-                    .0
-                    .source_file
-                    .cmp(&candidates[b].0.source_file)
-            })
-            .then_with(|| {
-                candidates[a]
-                    .1
-                    .chunk_index
-                    .cmp(&candidates[b].1.chunk_index)
-            })
-    });
-    let mut vec_ranks = vec![usize::MAX; candidates.len()];
-    for (rank_idx, &cand_idx) in vec_indices.iter().enumerate() {
-        vec_ranks[cand_idx] = rank_idx + 1;
-    }
+    let (vec_scores, vec_ranks): (Vec<f32>, Vec<Option<usize>>) = if dense_enabled {
+        let query_vec = embeddings.embed(query);
+        let scores: Vec<f32> = candidates
+            .iter()
+            .map(|(_, chunk)| cosine_similarity(&query_vec, &chunk.embedding))
+            .collect();
+        let mut vec_indices: Vec<usize> = (0..candidates.len()).collect();
+        vec_indices.sort_by(|&a, &b| {
+            scores[b]
+                .total_cmp(&scores[a])
+                .then_with(|| {
+                    candidates[a]
+                        .0
+                        .source_file
+                        .cmp(&candidates[b].0.source_file)
+                })
+                .then_with(|| {
+                    candidates[a]
+                        .1
+                        .chunk_index
+                        .cmp(&candidates[b].1.chunk_index)
+                })
+        });
+        let mut ranks = vec![None; candidates.len()];
+        for (rank_idx, &cand_idx) in vec_indices.iter().enumerate() {
+            ranks[cand_idx] = Some(rank_idx + 1);
+        }
+        (scores, ranks)
+    } else {
+        (vec![0.0; candidates.len()], vec![None; candidates.len()])
+    };
 
     let mut lex_indices: Vec<usize> = (0..candidates.len())
         .filter(|&i| bm25_scores[i] > 0.0)
@@ -611,11 +687,11 @@ fn score_local_candidates(
 
     let mut scored: Vec<(usize, f32)> = Vec::new();
     for idx in 0..candidates.len() {
-        if bm25_scores[idx] <= 0.0 && vec_scores[idx] < 0.12 {
+        if bm25_scores[idx] <= 0.0 && (!dense_enabled || vec_scores[idx] < 0.12) {
             continue;
         }
         let combined = OryxVectorMath::compute_normalized_rrf_score(
-            Some(vec_ranks[idx]),
+            vec_ranks[idx],
             lex_ranks[idx],
             OryxVectorMath::RRF_SMOOTHING_K,
         );

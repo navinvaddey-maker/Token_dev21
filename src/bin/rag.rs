@@ -13,8 +13,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -128,14 +129,88 @@ fn parse_args() -> Result<CompanionConfig> {
     })
 }
 
+/// Checks whether an authority (`host` or `host:port`) is strictly a loopback target
+/// (`localhost`, `127.0.0.1`, or `[::1]`) optionally followed by `:<valid_u16_port>`.
+///
+/// // FIX: C1 — enforces strict host boundary matching to prevent `localhost.evil.com`,
+/// // `127.0.0.1.nip.io`, userinfo `@`, path suffixes, or DNS rebinding bypasses.
+///
+/// # Panics
+/// Never.
+fn is_valid_loopback_authority(authority: &str) -> bool {
+    let lower = authority.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+
+    let is_valid_port = |port_str: &str| -> bool {
+        !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    };
+
+    if let Some(rest) = lower.strip_prefix("[::1]") {
+        return match rest {
+            "" => true,
+            _ => rest.strip_prefix(':').is_some_and(is_valid_port),
+        };
+    }
+
+    match lower.split_once(':') {
+        None => lower == "localhost" || lower == "127.0.0.1",
+        Some((host, port_str)) => {
+            (host == "localhost" || host == "127.0.0.1") && is_valid_port(port_str)
+        }
+    }
+}
+
+/// Validates that an HTTP `Origin` header strictly matches a local loopback origin
+/// (`http://` or `https://` + `localhost` | `127.0.0.1` | `[::1]` + optional `:port`)
+/// with no trailing paths, queries, fragments, or subdomain spoofing.
+///
+/// # Panics
+/// Never.
 fn is_local_origin(origin: &HeaderValue) -> bool {
-    let Ok(s) = origin.to_str() else {
+    let Ok(raw) = origin.to_str() else {
         return false;
     };
-    s.starts_with("http://127.0.0.1")
-        || s.starts_with("http://localhost")
-        || s.starts_with("https://127.0.0.1")
-        || s.starts_with("https://localhost")
+    let lower = raw.to_ascii_lowercase();
+    let Some(authority) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    // Reject any trailing whitespace or non-authority characters via strict host/port check.
+    if authority != authority.trim() {
+        return false;
+    }
+    is_valid_loopback_authority(authority)
+}
+
+/// Axum middleware rejecting any request whose `Host` header is missing or not a loopback
+/// host (`localhost`, `127.0.0.1`, `[::1]`, with optional `:port`) with `403 Forbidden`.
+///
+/// // FIX: C1 — DNS rebinding defense for the loopback RAG companion HTTP server.
+async fn validate_loopback_host_header(req: Request, next: Next) -> Response {
+    let mut host_headers = req.headers().get_all(header::HOST).iter();
+    let host_ok = match (host_headers.next(), host_headers.next()) {
+        (Some(single), None) => single
+            .to_str()
+            .ok()
+            .is_some_and(is_valid_loopback_authority),
+        _ => false,
+    };
+
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "status": "error", "error": "Forbidden: non-loopback Host header" })),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
 }
 
 fn sync_blocking(
@@ -280,7 +355,7 @@ async fn main() -> Result<()> {
 
     let cfg = parse_args()?;
     let embeddings = EmbeddingEngine::new();
-    let initial_store = LocalIndexStore::load_or_empty(&cfg.index_path)
+    let initial_store = LocalIndexStore::load_or_empty_for_engine(&cfg.index_path, &embeddings)
         .with_context(|| format!("failed to load local index at {}", cfg.index_path.display()))?;
     let store_lock = Arc::new(RwLock::new(initial_store));
 
@@ -357,7 +432,8 @@ async fn main() -> Result<()> {
         .route("/retrieve", post(retrieve_handler))
         .route("/reindex", post(reindex_handler))
         .with_state(state)
-        .layer(cors);
+        .layer(cors)
+        .layer(axum::middleware::from_fn(validate_loopback_host_header));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], cfg.port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -381,4 +457,171 @@ async fn main() -> Result<()> {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("Shutting down local offline RAG companion");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[test]
+    fn test_is_local_origin_strict_loopback_boundaries() {
+        let valid_origins = [
+            "http://localhost",
+            "https://localhost",
+            "http://localhost:3000",
+            "https://localhost:8443",
+            "http://127.0.0.1",
+            "https://127.0.0.1",
+            "http://127.0.0.1:49152",
+            "https://127.0.0.1:8080",
+            "http://[::1]",
+            "https://[::1]",
+            "http://[::1]:5173",
+            "https://[::1]:49152",
+            "HTTP://LOCALHOST:3000",
+        ];
+        for raw in valid_origins {
+            let val = HeaderValue::from_str(raw).expect("valid header");
+            assert!(
+                is_local_origin(&val),
+                "Expected local origin to pass: {raw}"
+            );
+        }
+
+        let invalid_origins = [
+            "https://localhost.evil.com",
+            "http://localhost.evil.com:3000",
+            "http://127.0.0.1.nip.io",
+            "https://127.0.0.1.nip.io:8080",
+            "http://evil.com",
+            "http://localhost:3000/path",
+            "http://localhost/path",
+            "http://[::1]:3000/path",
+            "http://[::1].evil.com",
+            "http://user@localhost:3000",
+            "http://localhost:",
+            "http://localhost:99999",
+            "http://localhost:-1",
+            "http://localhost:+80",
+            "ftp://localhost:3000",
+            "null",
+            "",
+        ];
+        for raw in invalid_origins {
+            let val = HeaderValue::from_str(raw).expect("valid header");
+            assert!(
+                !is_local_origin(&val),
+                "Expected spoofed/invalid origin to be rejected: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_valid_loopback_authority_rejects_dns_rebinding_hosts() {
+        for host in [
+            "localhost",
+            "localhost:49152",
+            "127.0.0.1",
+            "127.0.0.1:49152",
+            "[::1]",
+            "[::1]:49152",
+        ] {
+            assert!(
+                is_valid_loopback_authority(host),
+                "Expected loopback host to pass: {host}"
+            );
+        }
+
+        for host in [
+            "localhost.evil.com",
+            "127.0.0.1.nip.io",
+            "evil.com",
+            "evil.com:49152",
+            "[::1].evil.com",
+            "127.0.0.1:70000",
+            "127.0.0.1:0",
+            "localhost:0",
+            "[::1]:0",
+            "",
+        ] {
+            assert!(
+                !is_valid_loopback_authority(host),
+                "Expected spoofed host to fail: {host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_host_header_middleware_blocks_dns_rebinding() {
+        let app = Router::new()
+            .route("/health", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn(validate_loopback_host_header));
+
+        // Valid loopback hosts pass
+        for valid_host in ["127.0.0.1:49152", "localhost:49152", "[::1]:49152"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/health")
+                        .header(header::HOST, valid_host)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("execute request");
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "Expected 200 for valid host {valid_host}"
+            );
+        }
+
+        // Spoofed or missing hosts fail with 403 Forbidden
+        for bad_host in ["localhost.evil.com:49152", "127.0.0.1.nip.io", "evil.com"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/health")
+                        .header(header::HOST, bad_host)
+                        .body(Body::empty())
+                        .expect("build request"),
+                )
+                .await
+                .expect("execute request");
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "Expected 403 for spoofed host {bad_host}"
+            );
+        }
+
+        let missing_host_resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("execute request");
+        assert_eq!(missing_host_resp.status(), StatusCode::FORBIDDEN);
+
+        let dup_host_resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, "127.0.0.1:49152")
+                    .header(header::HOST, "evil.com")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("execute request");
+        assert_eq!(dup_host_resp.status(), StatusCode::FORBIDDEN);
+    }
 }

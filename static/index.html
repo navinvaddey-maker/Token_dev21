@@ -816,9 +816,30 @@
                                             general</span>
                                     </div>
 
-                                    <div class="section-label" id="scenario-result-header">Response Output</div>
+                                    <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
+                                        <div class="section-label" id="scenario-result-header" style="margin: 0;">Response Output</div>
+                                        <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">
+                                            <button type="button" class="copy-btn oryx-icon-start" id="copy-scenario-output-btn"
+                                                data-action="copyScenarioOutput" data-icon="clipboard">
+                                                Copy Prompt
+                                            </button>
+                                            <button type="button" class="copy-btn" id="export-scenario-md-btn"
+                                                data-action="exportScenarioMarkdown">
+                                                Export .md
+                                            </button>
+                                            <button type="button" class="copy-btn" id="verify-scenario-reply-btn"
+                                                data-action="openScenarioVerifyModal">
+                                                Verify LLM Reply
+                                            </button>
+                                        </div>
+                                    </div>
                                     <div class="output-box" id="scenario-result-output"
                                         style="font-family: 'Inter', sans-serif;"></div>
+
+                                    <div id="scenario-conflicts-box" style="margin-top: 1rem; display: none; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--danger, #e11d48); background: rgba(225, 29, 72, 0.08);">
+                                        <div class="section-label" style="color: var(--danger, #e11d48); margin-bottom: 0.25rem;">Detected Cross-Document Conflicts</div>
+                                        <ul id="scenario-conflicts-list" style="margin: 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--body-text);"></ul>
+                                    </div>
 
                                     <div id="scenario-citations-box" style="margin-top: 1rem; display: none;">
                                         <div class="section-label">Retrieved Internal Citations</div>
@@ -855,8 +876,7 @@
                                             <div
                                                 style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
                                                 <span class="badge badge-accent" id="scenario-aggr-badge">Deep Blueprint: Grounded Prompt</span>
-                                                <span class="badge badge-success" id="scenario-aggr-tes">TES: 0.98
-                                                    (Hallucination-Free)</span>
+                                                <span class="badge badge-success" id="scenario-aggr-tes">Deterministic Grounding Ready</span>
                                             </div>
                                             <button type="button" class="copy-btn oryx-icon-start" id="copy-aggr-prompt-btn"
                                                 data-action="copyAggressivePrompt" data-icon="clipboard">

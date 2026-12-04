@@ -814,10 +814,12 @@ impl EvidenceBundle {
         let mut omitted_count: usize = 0;
 
         for (_, item) in indexed {
+            // FIX: C4 — retain currency symbols in deduplication key so `€10M` and `£10M`
+            // (or `$10M` and `₹10M`) are not collapsed as duplicates before conflict detection.
             let norm_key: String = item
                 .text
                 .chars()
-                .filter(|c| c.is_alphanumeric())
+                .filter(|c| c.is_alphanumeric() || is_currency_symbol(*c))
                 .flat_map(char::to_lowercase)
                 .collect();
             if norm_key.is_empty() || !seen_keys.insert(norm_key) {
@@ -876,12 +878,40 @@ impl EvidenceBundle {
     }
 }
 
-/// Extracts normalized numeric tokens (containing at least one ASCII digit, preserving `$`, `%`, `.`)
-/// from an evidence string for contradiction detection.
+fn is_currency_symbol(c: char) -> bool {
+    matches!(c, '$' | '₹' | '€' | '£' | '¥')
+}
+
+/// Removes grouping commas between ASCII digits (`10,000` -> `10000`, `1,00,000` -> `100000`)
+/// while leaving non-numeric punctuation commas untouched.
+fn strip_digit_grouping_commas(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ','
+            && out.chars().last().is_some_and(|p| p.is_ascii_digit())
+            && chars.peek().is_some_and(char::is_ascii_digit)
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Extracts normalized numeric tokens (containing at least one ASCII digit, preserving `$`, `₹`,
+/// `€`, `£`, `¥`, `%`, `.`) from an evidence string for contradiction detection.
+///
+/// // FIX: C4 / M2 — preserves multi-currency symbols and normalizes digit grouping commas
+/// // (`₹10,000` -> `₹10000`) so `₹10 crore` vs `₹10,000 crore` never collapses via subset matching.
 fn extract_numeric_tokens(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '$' && c != '%' && c != '-')
+    let normalized = strip_digit_grouping_commas(text);
+    normalized
+        .split(|c: char| {
+            !c.is_alphanumeric() && c != '.' && !is_currency_symbol(c) && c != '%' && c != '-'
+        })
         .map(|t| {
-            t.trim_matches(|c: char| !c.is_alphanumeric() && c != '$' && c != '%')
+            t.trim_matches(|c: char| !c.is_alphanumeric() && !is_currency_symbol(c) && c != '%')
                 .to_lowercase()
         })
         .filter(|t| t.chars().any(|c| c.is_ascii_digit()))

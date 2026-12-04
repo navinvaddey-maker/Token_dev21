@@ -35,6 +35,9 @@ pub struct ScenarioAskRequest {
     /// Optional detail level hint (`"auto"`, `"concise"`, or `"structured"`).
     #[serde(default)]
     pub detail_level: Option<String>,
+    /// Optional document ID allowlist scoping Cloud RAG retrieval (max 50 IDs).
+    #[serde(default)]
+    pub document_ids: Option<Vec<String>>,
 }
 
 /// Returns the available scenario domains and styles via `GET /api/scenario/registry`.
@@ -166,6 +169,39 @@ fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppErro
         }
     }
 
+    if let Some(ref doc_ids) = req.document_ids {
+        if req
+            .data_source
+            .as_deref()
+            .unwrap_or("cloud")
+            .trim()
+            .eq_ignore_ascii_case("own")
+            && !doc_ids.is_empty()
+        {
+            return Err(AppError::Validation(
+                "document_ids cannot be provided when data_source is 'own'".into(),
+            ));
+        }
+        if doc_ids.len() > 50 {
+            return Err(AppError::Validation(
+                "document_ids exceeds maximum of 50 IDs".into(),
+            ));
+        }
+        for raw_id in doc_ids {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(AppError::Validation(
+                    "Invalid document_ids entry: must be non-empty, <= 128 chars, and contain only ASCII alphanumeric, '-', or '_'".into(),
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -205,25 +241,30 @@ pub(crate) async fn scenario_ask(
         .map_err(AppError::Database)?;
     let business_type = user.map_or_else(|| "general".to_string(), |u| u.business_type);
 
+    let validated_doc_ids = normalize_document_ids(req.document_ids.as_deref());
+
     let retriever = crate::rag::retriever::DocumentRetriever::new((*state.rag_store).clone());
 
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
-        state.scenario_router.route_and_execute_with_detail_level(
-            &auth.tenant_id,
-            &req.app_mode,
-            req.domain.as_deref(),
-            req.style.as_deref(),
-            req.geography.as_deref().map(str::trim),
-            &req.question,
-            &auth.user_id,
-            &business_type,
-            req.mode.as_deref(),
-            &retriever,
-            Some(&state.pipeline),
-            scenario_source,
-            req.detail_level.as_deref(),
-        ),
+        state
+            .scenario_router
+            .handle_ask(crate::scenario::ScenarioAskInput {
+                tenant_id: &auth.tenant_id,
+                app_mode: &req.app_mode,
+                domain_key: req.domain.as_deref(),
+                style_key: req.style.as_deref(),
+                geography: req.geography.as_deref().map(str::trim),
+                question: &req.question,
+                user_id: &auth.user_id,
+                user_business_type: &business_type,
+                compression_mode: req.mode.as_deref(),
+                retriever: &retriever,
+                orchestrator: Some(&state.pipeline),
+                data_source: scenario_source,
+                detail_level: req.detail_level.as_deref(),
+                document_ids: validated_doc_ids.as_deref(),
+            }),
     )
     .await
     .map_err(|_| AppError::Timeout("Scenario query timed out".into()))?
@@ -270,4 +311,76 @@ pub(crate) async fn scenario_ask(
     })?;
 
     Ok((StatusCode::OK, Json(resp)).into_response())
+}
+
+/// Normalizes optional `document_ids`, trimming entries and collapsing an empty list to `None`.
+fn normalize_document_ids(raw: Option<&[String]>) -> Option<Vec<String>> {
+    raw.map(|ids| {
+        ids.iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect::<Vec<_>>()
+    })
+    .filter(|ids| !ids.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_req(document_ids: Option<Vec<String>>) -> ScenarioAskRequest {
+        ScenarioAskRequest {
+            app_mode: "scenario".to_string(),
+            domain: Some("legal".to_string()),
+            style: None,
+            geography: None,
+            question: "What is the termination notice period?".to_string(),
+            mode: None,
+            data_source: Some("cloud".to_string()),
+            local_chunks: None,
+            detail_level: None,
+            document_ids,
+        }
+    }
+
+    #[test]
+    fn test_validate_scenario_ask_document_ids() {
+        assert!(validate_scenario_ask_request(&base_req(None)).is_ok());
+        assert!(validate_scenario_ask_request(&base_req(Some(vec![
+            " doc-123_abc ".to_string(),
+            "doc_456".to_string(),
+        ])))
+        .is_ok());
+
+        // Reject empty entry
+        assert!(validate_scenario_ask_request(&base_req(Some(vec!["   ".to_string()]))).is_err());
+
+        // Reject > 128 chars
+        assert!(validate_scenario_ask_request(&base_req(Some(vec!["a".repeat(129)]))).is_err());
+
+        // Reject unsafe characters
+        assert!(
+            validate_scenario_ask_request(&base_req(Some(vec!["../etc/passwd".to_string(),])))
+                .is_err()
+        );
+        assert!(
+            validate_scenario_ask_request(&base_req(Some(vec!["id;drop".to_string()]))).is_err()
+        );
+
+        // Reject > 50 IDs
+        let too_many: Vec<String> = (0..51).map(|i| format!("doc_{i}")).collect();
+        assert!(validate_scenario_ask_request(&base_req(Some(too_many))).is_err());
+
+        // Reject non-empty document_ids when data_source is "own"
+        let mut own_req = base_req(Some(vec!["doc_1".to_string()]));
+        own_req.data_source = Some("own".to_string());
+        assert!(validate_scenario_ask_request(&own_req).is_err());
+
+        // Empty vec collapses to None
+        assert_eq!(normalize_document_ids(Some(&[])), None);
+        assert_eq!(
+            normalize_document_ids(Some(&[" doc_1 ".to_string()])),
+            Some(vec!["doc_1".to_string()])
+        );
+    }
 }

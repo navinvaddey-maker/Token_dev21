@@ -1,3 +1,5 @@
+use once_cell::sync::Lazy;
+use regex::Regex;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -279,7 +281,8 @@ impl RagStore {
             .await
     }
 
-    /// Check if a document with this content hash already exists for the tenant and user.
+    /// Check if a document with this content hash already exists for the tenant and user,
+    /// preferring active (`status != 'failed'`) records deterministically before failed ones.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on query failure.
@@ -291,7 +294,37 @@ impl RagStore {
     ) -> Result<Option<RagDocument>, sqlx::Error> {
         let row = sqlx::query_as::<_, RagDocumentRow>(
             "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
-             FROM rag_documents WHERE user_id = $1 AND content_hash = $2 AND tenant_id = $3",
+             FROM rag_documents
+             WHERE user_id = $1 AND content_hash = $2 AND tenant_id = $3
+             ORDER BY CASE WHEN status != 'failed' THEN 0 ELSE 1 END, created_at DESC
+             LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(content_hash)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.into()))
+    }
+
+    /// Returns the newest active (`status != 'failed'`) document matching `(tenant_id, user_id, content_hash)`.
+    ///
+    /// // FIX: H2 — dedicated lookup for concurrent unique-index (`0018`) race resolution.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on query failure.
+    pub async fn find_active_by_content_hash_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        content_hash: &str,
+    ) -> Result<Option<RagDocument>, sqlx::Error> {
+        let row = sqlx::query_as::<_, RagDocumentRow>(
+            "SELECT id, user_id, filename, domain, content_hash, page_count, chunk_count, status, created_at, updated_at
+             FROM rag_documents
+             WHERE user_id = $1 AND content_hash = $2 AND tenant_id = $3 AND status != 'failed'
+             ORDER BY created_at DESC
+             LIMIT 1",
         )
         .bind(user_id)
         .bind(content_hash)
@@ -495,7 +528,8 @@ impl RagStore {
         .await
     }
 
-    /// Dense top-K search scoped to a specific tenant ID.
+    /// Dense top-K search scoped to a specific tenant ID using `DEFAULT_EMBEDDING_MODEL`
+    /// and `DEFAULT_MODEL_VERSION`.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on database failure.
@@ -512,25 +546,67 @@ impl RagStore {
     where
         F: Fn(&SearchResult) -> bool + Sync,
     {
-        // Load candidate chunks with their embeddings + document metadata
+        self.search_filtered_scoped_for_model(
+            tenant_id,
+            query_embedding,
+            user_id,
+            document_ids,
+            top_k,
+            min_similarity,
+            DEFAULT_EMBEDDING_MODEL,
+            DEFAULT_MODEL_VERSION,
+            filter,
+        )
+        .await
+    }
+
+    /// Dense top-K search scoped to `(tenant_id, user_id)` and strictly filtered by
+    /// `(embedding_model, model_version)` so neural ONNX and FNV-1a hash vectors never mix.
+    ///
+    /// // FIX: C2 — served by `idx_rag_chunks_model (embedding_model, model_version)` and
+    /// // `idx_rag_documents_tenant_user (tenant_id, user_id)`.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_filtered_scoped_for_model<F>(
+        &self,
+        tenant_id: &str,
+        query_embedding: &[f32],
+        user_id: &str,
+        document_ids: Option<&[String]>,
+        top_k: usize,
+        min_similarity: f32,
+        embedding_model: &str,
+        model_version: &str,
+        filter: &F,
+    ) -> Result<Vec<SearchResult>, sqlx::Error>
+    where
+        F: Fn(&SearchResult) -> bool + Sync,
+    {
+        // Load candidate chunks with their embeddings + document metadata matching active model
         let rows = if let Some(doc_ids) = document_ids {
             if doc_ids.is_empty() {
                 return Ok(vec![]);
             }
             let placeholders: Vec<String> =
-                (0..doc_ids.len()).map(|i| format!("${}", i + 3)).collect();
+                (0..doc_ids.len()).map(|i| format!("${}", i + 5)).collect();
             let in_clause = placeholders.join(", ");
             let query_str = format!(
                 "SELECT c.id, c.document_id, c.chunk_index, c.content, c.embedding, c.metadata, c.token_count, c.created_at,
                         d.filename, d.domain, c.embedding_model, c.model_version
                  FROM rag_chunks c
                  JOIN rag_documents d ON c.document_id = d.id
-                 WHERE d.user_id = $1 AND d.tenant_id = $2 AND d.id IN ({}) AND d.status = 'ready' AND c.embedding IS NOT NULL",
+                 WHERE d.user_id = $1 AND d.tenant_id = $2
+                   AND c.embedding_model = $3 AND c.model_version = $4
+                   AND d.id IN ({}) AND d.status = 'ready' AND c.embedding IS NOT NULL",
                 in_clause
             );
             let mut q = sqlx::query_as::<_, ChunkSearchRow>(&query_str)
                 .bind(user_id)
-                .bind(tenant_id);
+                .bind(tenant_id)
+                .bind(embedding_model)
+                .bind(model_version);
             for id in doc_ids {
                 q = q.bind(id);
             }
@@ -541,10 +617,14 @@ impl RagStore {
                         d.filename, d.domain, c.embedding_model, c.model_version
                  FROM rag_chunks c
                  JOIN rag_documents d ON c.document_id = d.id
-                 WHERE d.user_id = $1 AND d.tenant_id = $2 AND d.status = 'ready' AND c.embedding IS NOT NULL",
+                 WHERE d.user_id = $1 AND d.tenant_id = $2
+                   AND c.embedding_model = $3 AND c.model_version = $4
+                   AND d.status = 'ready' AND c.embedding IS NOT NULL",
             )
             .bind(user_id)
             .bind(tenant_id)
+            .bind(embedding_model)
+            .bind(model_version)
             .fetch_all(&self.pool)
             .await?
         };
@@ -796,7 +876,8 @@ impl RagStore {
         .await
     }
 
-    /// Hybrid search scoped to a specific tenant ID.
+    /// Hybrid search scoped to a specific tenant ID using `DEFAULT_EMBEDDING_MODEL`
+    /// and `DEFAULT_MODEL_VERSION`.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on database failure.
@@ -815,6 +896,43 @@ impl RagStore {
     where
         F: Fn(&SearchResult) -> bool + Sync,
     {
+        self.search_hybrid_filtered_scoped_for_model(
+            tenant_id,
+            query_text,
+            query_embedding,
+            user_id,
+            document_ids,
+            top_k,
+            min_similarity,
+            DEFAULT_EMBEDDING_MODEL,
+            DEFAULT_MODEL_VERSION,
+            filter,
+        )
+        .await
+    }
+
+    /// Hybrid (dense + BM25, RRF) search scoped to `(tenant_id, user_id)` and filtered on the
+    /// dense side by `(embedding_model, model_version)`.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_hybrid_filtered_scoped_for_model<F>(
+        &self,
+        tenant_id: &str,
+        query_text: &str,
+        query_embedding: &[f32],
+        user_id: &str,
+        document_ids: Option<&[String]>,
+        top_k: usize,
+        min_similarity: f32,
+        embedding_model: &str,
+        model_version: &str,
+        filter: &F,
+    ) -> Result<Vec<SearchResult>, sqlx::Error>
+    where
+        F: Fn(&SearchResult) -> bool + Sync,
+    {
         /// Sparse over-fetch multiplier when a filter is active. UNVERIFIED: not tuned;
         /// chosen as a bounded cost (50 rows at top_k = 5) pending P4 golden-set evaluation.
         const SPARSE_FILTER_OVERFETCH: usize = 10;
@@ -827,6 +945,8 @@ impl RagStore {
             top_k,
             min_similarity,
             top_k.saturating_mul(SPARSE_FILTER_OVERFETCH),
+            embedding_model,
+            model_version,
             filter,
         )
         .await
@@ -857,6 +977,8 @@ impl RagStore {
             top_k,
             min_similarity,
             sparse_fetch_limit,
+            DEFAULT_EMBEDDING_MODEL,
+            DEFAULT_MODEL_VERSION,
             filter,
         )
         .await
@@ -874,19 +996,23 @@ impl RagStore {
         top_k: usize,
         min_similarity: f32,
         sparse_fetch_limit: usize,
+        embedding_model: &str,
+        model_version: &str,
         filter: &F,
     ) -> Result<Vec<SearchResult>, sqlx::Error>
     where
         F: Fn(&SearchResult) -> bool + Sync,
     {
         let dense_results = self
-            .search_filtered_scoped(
+            .search_filtered_scoped_for_model(
                 tenant_id,
                 query_embedding,
                 user_id,
                 document_ids,
                 top_k.saturating_mul(2),
                 min_similarity,
+                embedding_model,
+                model_version,
                 filter,
             )
             .await?;
@@ -1058,16 +1184,52 @@ impl RagStore {
     }
 }
 
-/// Redacts and bounds query text for analytics logging to at most 256 characters.
+static BEARER_JWT_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(
+        r"(?i)(?:\bbearer\s+[a-z0-9\-._~+/]+=*|\beyj[a-z0-9_-]{4,}\.[a-z0-9_-]{4,}\.[a-z0-9_-]{4,}\b)",
+    )
+    .ok()
+});
+static SECRET_PREFIX_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|AKIA[0-9A-Z]{8,})\b").ok()
+});
+static EMAIL_RE: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b").ok());
+static SSN_RE: Lazy<Option<Regex>> = Lazy::new(|| Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").ok());
+static PHONE_RE: Lazy<Option<Regex>> = Lazy::new(|| {
+    Regex::new(r"(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-])\d{3}[\s.-]\d{4}\b|\+\d{1,3}[\s.-]?\d{4,5}[\s.-]?\d{4,6}\b").ok()
+});
+
+/// Redacts PII and secrets (Bearer/JWT tokens, `sk-`/`ghp_`/`AKIA` keys, emails, SSNs,
+/// and phone numbers) and bounds query text for analytics logging to at most 256 characters.
 ///
-/// Prevents full raw prompts, API keys, or secret tokens from leaking into retrieval logs.
+/// // FIX: C2 — ensures PII and credentials never persist into `rag_retrieval_logs.query_text`.
+///
+/// # Panics
+/// Never.
 pub fn redact_query_text(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= 256 {
-        trimmed.to_string()
+    let mut sanitized = raw.trim().to_string();
+    if let Some(re) = BEARER_JWT_RE.as_ref() {
+        sanitized = re.replace_all(&sanitized, "[REDACTED_TOKEN]").into_owned();
+    }
+    if let Some(re) = SECRET_PREFIX_RE.as_ref() {
+        sanitized = re.replace_all(&sanitized, "[REDACTED_SECRET]").into_owned();
+    }
+    if let Some(re) = EMAIL_RE.as_ref() {
+        sanitized = re.replace_all(&sanitized, "[REDACTED_EMAIL]").into_owned();
+    }
+    if let Some(re) = SSN_RE.as_ref() {
+        sanitized = re.replace_all(&sanitized, "[REDACTED_SSN]").into_owned();
+    }
+    if let Some(re) = PHONE_RE.as_ref() {
+        sanitized = re.replace_all(&sanitized, "[REDACTED_PHONE]").into_owned();
+    }
+
+    if sanitized.chars().count() <= 256 {
+        sanitized
     } else {
-        let truncated: String = trimmed.chars().take(253).collect();
-        format!("{}...", truncated)
+        let truncated: String = sanitized.chars().take(253).collect();
+        format!("{truncated}...")
     }
 }
 
@@ -1190,4 +1352,173 @@ fn passes_sparse_only_quality_guard(content: &str, meaningful_terms: &[String]) 
         .filter(|t| content_words.contains(t.as_str()))
         .count();
     matches >= required
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[test]
+    fn test_redact_query_text_scrubs_pii_and_secrets() {
+        let raw = "Contact alice.smith@example.com or +1-555-234-5678, SSN 123-45-6789, \
+                   Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig12345, \
+                   keys sk-live_abc123456 ghp_token987654 AKIAIOSFODNN7EXAMPLE";
+        let redacted = redact_query_text(raw);
+        assert!(!redacted.contains("alice.smith@example.com"));
+        assert!(!redacted.contains("555-234-5678"));
+        assert!(!redacted.contains("123-45-6789"));
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("sk-live_abc123456"));
+        assert!(!redacted.contains("ghp_token987654"));
+        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(redacted.contains("[REDACTED_EMAIL]"));
+        assert!(redacted.contains("[REDACTED_PHONE]"));
+        assert!(redacted.contains("[REDACTED_SSN]"));
+        assert!(redacted.contains("[REDACTED_TOKEN]"));
+        assert!(redacted.contains("[REDACTED_SECRET]"));
+        assert!(redacted.chars().count() <= 256);
+
+        // Standalone JWT without Bearer prefix and long input truncation
+        let jwt_and_long = format!(
+            "Check token eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYSJ9.abcd1234 {}",
+            "word ".repeat(80)
+        );
+        let truncated = redact_query_text(&jwt_and_long);
+        assert!(!truncated.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(truncated.contains("[REDACTED_TOKEN]"));
+        assert_eq!(truncated.chars().count(), 256);
+        assert!(truncated.ends_with("..."));
+
+        // Preserves benign dates and normal financial queries
+        let benign = "Compare 2026-10-15 Q3 revenue $4.2M";
+        assert_eq!(redact_query_text(benign), benign);
+    }
+
+    #[tokio::test]
+    async fn test_model_filtered_search_and_unique_hash_index() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email) VALUES ('u1', 'u1', 'x', 'u1@test.local')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+
+        let store = RagStore::new(pool);
+        let now = chrono::Utc::now();
+
+        let doc_ready = RagDocument {
+            id: "doc_ready".to_string(),
+            user_id: "u1".to_string(),
+            filename: "a.pdf".to_string(),
+            domain: Some("finance".to_string()),
+            content_hash: "same_hash".to_string(),
+            page_count: Some(1),
+            chunk_count: Some(2),
+            status: DocumentStatus::Ready,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .insert_document_with_tenant(&doc_ready, "default")
+            .await
+            .expect("first active doc succeeds");
+
+        // Second non-failed document with same (tenant_id, user_id, content_hash) must fail due to 0018 unique index
+        let doc_dup = RagDocument {
+            id: "doc_dup".to_string(),
+            ..doc_ready.clone()
+        };
+        assert!(
+            store
+                .insert_document_with_tenant(&doc_dup, "default")
+                .await
+                .is_err(),
+            "Unique index 0018 must reject concurrent duplicate active hash"
+        );
+
+        // Failed document with same hash is still permitted by partial index `WHERE status != 'failed'`
+        let doc_failed = RagDocument {
+            id: "doc_failed".to_string(),
+            status: DocumentStatus::Failed,
+            ..doc_ready.clone()
+        };
+        store
+            .insert_document_with_tenant(&doc_failed, "default")
+            .await
+            .expect("failed record allowed alongside active doc");
+
+        // Insert one neural-tagged chunk and one hash-tagged chunk with identical unit vector
+        let unit_vec = vec![1.0_f32 / (EMBEDDING_DIM as f32).sqrt(); EMBEDDING_DIM];
+        let chunks = vec![
+            RagChunk {
+                id: "c_neural".to_string(),
+                document_id: "doc_ready".to_string(),
+                chunk_index: 0,
+                content: "Neural chunk".to_string(),
+                embedding: Some(unit_vec.clone()),
+                metadata: None,
+                token_count: Some(2),
+                created_at: now,
+                embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
+                model_version: DEFAULT_MODEL_VERSION.to_string(),
+            },
+            RagChunk {
+                id: "c_hash".to_string(),
+                document_id: "doc_ready".to_string(),
+                chunk_index: 1,
+                content: "Hash chunk".to_string(),
+                embedding: Some(unit_vec.clone()),
+                metadata: None,
+                token_count: Some(2),
+                created_at: now,
+                embedding_model: HASH_FALLBACK_EMBEDDING_MODEL.to_string(),
+                model_version: "1.0".to_string(),
+            },
+        ];
+        store.insert_chunks(&chunks).await.expect("insert chunks");
+
+        let neural_hits = store
+            .search_filtered_scoped_for_model(
+                "default",
+                &unit_vec,
+                "u1",
+                None,
+                10,
+                0.1,
+                DEFAULT_EMBEDDING_MODEL,
+                DEFAULT_MODEL_VERSION,
+                &|_| true,
+            )
+            .await
+            .expect("neural search");
+        assert_eq!(neural_hits.len(), 1);
+        assert_eq!(neural_hits[0].chunk.id, "c_neural");
+
+        let hash_hits = store
+            .search_filtered_scoped_for_model(
+                "default",
+                &unit_vec,
+                "u1",
+                None,
+                10,
+                0.1,
+                HASH_FALLBACK_EMBEDDING_MODEL,
+                "1.0",
+                &|_| true,
+            )
+            .await
+            .expect("hash search");
+        assert_eq!(hash_hits.len(), 1);
+        assert_eq!(hash_hits[0].chunk.id, "c_hash");
+    }
 }

@@ -83,6 +83,54 @@ pub enum ScenarioDataSource {
     },
 }
 
+/// Structured input bundle for [`ScenarioModeRouter::handle_ask`].
+pub struct ScenarioAskInput<'a> {
+    /// Authenticated tenant identifier for strict multi-tenant isolation.
+    pub tenant_id: &'a str,
+    /// Execution mode (`"scenario"` or `"regular"`).
+    pub app_mode: &'a str,
+    /// Optional domain identifier (required when `app_mode == "scenario"`).
+    pub domain_key: Option<&'a str>,
+    /// Optional style identifier (required when `app_mode == "regular"`).
+    pub style_key: Option<&'a str>,
+    /// Optional geography/jurisdiction code (`<= 32` alphanumeric/`_`/`-` chars).
+    pub geography: Option<&'a str>,
+    /// User question or prompt text.
+    pub question: &'a str,
+    /// Authenticated user identifier.
+    pub user_id: &'a str,
+    /// User's business type for namespace resolution.
+    pub user_business_type: &'a str,
+    /// Optional compression mode (`gentle`, `balanced`, `aggressive`, etc.).
+    pub compression_mode: Option<&'a str>,
+    /// Server-side Cloud RAG retriever.
+    pub retriever: &'a DocumentRetriever,
+    /// Optional canonical compression pipeline orchestrator.
+    pub orchestrator: Option<&'a crate::pipeline::orchestrator::PipelineOrchestrator>,
+    /// Exclusive data source (`Cloud` or `Own`).
+    pub data_source: ScenarioDataSource,
+    /// Optional prompt detail override (`"auto"`, `"concise"`, `"structured"`).
+    pub detail_level: Option<&'a str>,
+    /// Optional document ID allowlist scoping Cloud RAG retrieval.
+    pub document_ids: Option<&'a [String]>,
+}
+
+impl std::fmt::Debug for ScenarioAskInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScenarioAskInput")
+            .field("tenant_id", &self.tenant_id)
+            .field("app_mode", &self.app_mode)
+            .field("domain_key", &self.domain_key)
+            .field("style_key", &self.style_key)
+            .field("geography", &self.geography)
+            .field("user_id", &self.user_id)
+            .field("compression_mode", &self.compression_mode)
+            .field("detail_level", &self.detail_level)
+            .field("document_ids", &self.document_ids)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct ScenarioModeRouter {
     pub domain_registry: Arc<ScenarioDomainRegistry>,
@@ -233,6 +281,53 @@ impl ScenarioModeRouter {
         data_source: ScenarioDataSource,
         detail_level: Option<&str>,
     ) -> Result<ScenarioResponse, String> {
+        self.handle_ask(ScenarioAskInput {
+            tenant_id,
+            app_mode,
+            domain_key,
+            style_key,
+            geography,
+            question,
+            user_id,
+            user_business_type,
+            compression_mode,
+            retriever,
+            orchestrator,
+            data_source,
+            detail_level,
+            document_ids: None,
+        })
+        .await
+    }
+
+    /// Canonical Ask RAG entrypoint supporting optional `document_ids` scoping for Cloud mode.
+    ///
+    /// // FIX: C4 — threads caller-supplied `document_ids` through both `"scenario"` and
+    /// // `"regular"` Cloud RAG retrieval branches.
+    ///
+    /// # Errors
+    /// Returns `Err` on validation, egress guard, or cloud retrieval failure.
+    pub async fn handle_ask(
+        &self,
+        input: ScenarioAskInput<'_>,
+    ) -> Result<ScenarioResponse, String> {
+        let ScenarioAskInput {
+            tenant_id,
+            app_mode,
+            domain_key,
+            style_key,
+            geography,
+            question,
+            user_id,
+            user_business_type,
+            compression_mode,
+            retriever,
+            orchestrator,
+            data_source,
+            detail_level,
+            document_ids,
+        } = input;
+
         info!("ScenarioModeRouter processing request: mode='{}', domain={:?}, style={:?}, geography={:?}", app_mode, domain_key, style_key, geography);
 
         if question.trim().is_empty() {
@@ -307,7 +402,7 @@ impl ScenarioModeRouter {
                         let query = RetrievalQuery {
                             query_text: question.to_string(),
                             user_id: user_id.to_string(),
-                            document_ids: None,
+                            document_ids: document_ids.map(<[String]>::to_vec),
                             top_k: 5,
                             min_similarity: min_sim,
                         };
@@ -522,7 +617,7 @@ impl ScenarioModeRouter {
                         let query = RetrievalQuery {
                             query_text: question.to_string(),
                             user_id: user_id.to_string(),
-                            document_ids: None,
+                            document_ids: document_ids.map(<[String]>::to_vec),
                             top_k: 5,
                             min_similarity: 0.20,
                         };
@@ -936,5 +1031,158 @@ mod tests {
         let stripped = strip_untrusted_context_blocks(prompt_with_retrieved_context);
         assert!(!stripped.contains("INJECTED_VIA_RETRIEVED_CONTEXT"));
         assert!(!stripped.contains("# CONSTRAINTS:"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_ask_wires_document_ids_in_scenario_and_regular_modes() {
+        use crate::rag::embeddings::EmbeddingEngine;
+        use crate::rag::types::{ChunkMetadata, DocumentStatus, RagChunk, RagDocument};
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email) VALUES ('u_doc_filter', 'u_doc_filter', 'x', 'df@test.local')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+
+        let store = RagStore::new(pool);
+        let engine = EmbeddingEngine::new();
+        let now = chrono::Utc::now();
+
+        for (doc_id, filename, domain) in [
+            ("doc_a", "alpha_legal.pdf", "legal_docs"),
+            ("doc_b", "beta_legal.pdf", "legal_docs"),
+        ] {
+            store
+                .insert_document_with_tenant(
+                    &RagDocument {
+                        id: doc_id.to_string(),
+                        user_id: "u_doc_filter".to_string(),
+                        filename: filename.to_string(),
+                        domain: Some(domain.to_string()),
+                        content_hash: format!("hash_{doc_id}"),
+                        page_count: Some(1),
+                        chunk_count: Some(1),
+                        status: DocumentStatus::Ready,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    "default",
+                )
+                .await
+                .expect("insert doc");
+        }
+
+        let chunks = vec![
+            RagChunk {
+                id: "ca".to_string(),
+                document_id: "doc_a".to_string(),
+                chunk_index: 0,
+                content: "Alpha agreement notice period is 30 days for termination.".to_string(),
+                embedding: Some(
+                    engine.embed("Alpha agreement notice period is 30 days for termination."),
+                ),
+                metadata: Some(ChunkMetadata {
+                    page_number: Some(1),
+                    ..Default::default()
+                }),
+                token_count: Some(10),
+                created_at: now,
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
+            },
+            RagChunk {
+                id: "cb".to_string(),
+                document_id: "doc_b".to_string(),
+                chunk_index: 0,
+                content: "Beta agreement notice period is 90 days for termination.".to_string(),
+                embedding: Some(
+                    engine.embed("Beta agreement notice period is 90 days for termination."),
+                ),
+                metadata: Some(ChunkMetadata {
+                    page_number: Some(1),
+                    ..Default::default()
+                }),
+                token_count: Some(10),
+                created_at: now,
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
+            },
+        ];
+        store.insert_chunks(&chunks).await.expect("insert chunks");
+
+        let retriever = DocumentRetriever::new(store);
+        let domain_registry = Arc::new(
+            ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")
+                .expect("domains.json"),
+        );
+        let style_registry = Arc::new(
+            ScenarioStyleRegistry::load_from_file("config/scenario/styles.json", "prompts/styles")
+                .expect("styles.json"),
+        );
+        let egress_guard = Arc::new(
+            ScenarioEgressGuard::load_from_file("config/scenario/egress.json")
+                .expect("egress.json"),
+        );
+        let router = ScenarioModeRouter::new(
+            domain_registry,
+            style_registry,
+            egress_guard,
+            "prompts/styles".to_string(),
+        );
+        let filter_ids = vec!["doc_a".to_string()];
+
+        let scenario_resp = router
+            .handle_ask(ScenarioAskInput {
+                tenant_id: "default",
+                app_mode: "scenario",
+                domain_key: Some("legal"),
+                style_key: None,
+                geography: None,
+                question: "What is the agreement notice period for termination?",
+                user_id: "u_doc_filter",
+                user_business_type: "legal",
+                compression_mode: None,
+                retriever: &retriever,
+                orchestrator: None,
+                data_source: ScenarioDataSource::Cloud,
+                detail_level: None,
+                document_ids: Some(&filter_ids),
+            })
+            .await
+            .expect("scenario ask with document_ids");
+        assert!(scenario_resp.output_text.contains("30 days"));
+        assert!(!scenario_resp.output_text.contains("90 days"));
+
+        let regular_resp = router
+            .handle_ask(ScenarioAskInput {
+                tenant_id: "default",
+                app_mode: "regular",
+                domain_key: None,
+                style_key: Some("concise"),
+                geography: None,
+                question: "What is the agreement notice period for termination?",
+                user_id: "u_doc_filter",
+                user_business_type: "legal",
+                compression_mode: None,
+                retriever: &retriever,
+                orchestrator: None,
+                data_source: ScenarioDataSource::Cloud,
+                detail_level: None,
+                document_ids: Some(&filter_ids),
+            })
+            .await
+            .expect("regular ask with document_ids");
+        assert!(regular_resp.output_text.contains("30 days"));
+        assert!(!regular_resp.output_text.contains("90 days"));
     }
 }

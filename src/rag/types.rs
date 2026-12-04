@@ -158,6 +158,9 @@ pub struct ChunkMetadata {
 /// Canonical model name in use for neural vector embeddings.
 pub const DEFAULT_EMBEDDING_MODEL: &str = "all-MiniLM-L6-v2";
 
+/// Canonical model name stamped when `EmbeddingEngine` falls back to FNV-1a feature hashing.
+pub const HASH_FALLBACK_EMBEDDING_MODEL: &str = "fnv1a-hash-384";
+
 /// Canonical version string for the active embedding model.
 pub const DEFAULT_MODEL_VERSION: &str = "1.0";
 

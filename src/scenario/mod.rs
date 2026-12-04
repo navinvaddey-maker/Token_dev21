@@ -16,4 +16,4 @@ pub use registry::{
     GapRuleApplicability, GapRuleSpec, GapSeverity, ScenarioDomainConfig, ScenarioDomainRegistry,
     ScenarioStyleRegistry,
 };
-pub use router::{ScenarioDataSource, ScenarioModeRouter};
+pub use router::{ScenarioAskInput, ScenarioDataSource, ScenarioModeRouter};

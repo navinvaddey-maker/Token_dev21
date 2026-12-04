@@ -4206,6 +4206,9 @@ function initStudioDeclarativeEvents() {
         executeScenarioAsk: () => executeScenarioAsk(),
         executeScenarioAggressiveCompress: () => executeScenarioAggressiveCompress(),
         copyAggressivePrompt: () => copyAggressivePrompt(),
+        copyScenarioOutput: () => copyScenarioOutput(),
+        exportScenarioMarkdown: () => exportScenarioMarkdown(),
+        openScenarioVerifyModal: () => openScenarioVerifyModal(),
         setHistoryModeFilter: (arg) => setHistoryModeFilter(arg),
         resetHistoryFilters: () => resetHistoryFilters(),
         openAuthModal: () => openAuthModal(),
@@ -4335,6 +4338,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
     }
     validatePromptLength();
+
+    const scenarioInput = document.getElementById('scenario-query-input');
+    if (scenarioInput) {
+        scenarioInput.addEventListener('keydown', (e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                const btn = document.getElementById('ask-btn');
+                if (btn && !btn.disabled) {
+                    e.preventDefault();
+                    executeScenarioAsk();
+                }
+            }
+        });
+    }
 });
 
 // ── Scenario RAG Tab logic ──────────────────────────────────────────────────
@@ -4385,7 +4401,7 @@ function handleScenarioModeChange(mode) {
     const qInput = document.getElementById('scenario-query-input');
     const resultSec = document.getElementById('scenario-result-section');
 
-    if (qInput) qInput.value = '';
+    // Preserve user query text across Regular <-> Scenario mode switches.
     if (resultSec) resultSec.style.display = 'none';
 
     const domainRow = document.getElementById('domain-selector-row');
@@ -4399,8 +4415,11 @@ function handleScenarioModeChange(mode) {
         if (styleRow) styleRow.style.display = 'none';
         if (modeHelper) modeHelper.textContent = 'Scenario mode enforces structured domain pipeline & schema completeness check.';
         if (qInput) {
-            qInput.disabled = true;
-            qInput.placeholder = 'Please select a mandatory domain first...';
+            const existingDomain = document.getElementById('scenario-domain-select')?.value;
+            qInput.disabled = !existingDomain;
+            qInput.placeholder = existingDomain
+                ? 'Ask a question against internal knowledge base...'
+                : 'Please select a mandatory domain first...';
         }
     } else {
         if (domainRow) domainRow.style.display = 'none';
@@ -4436,6 +4455,13 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         mode: mode || null,
         data_source: dataSource,
     };
+
+    if (dataSource === 'cloud' && typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getSelectedDocIds === 'function') {
+        const selectedDocIds = RagWorkspace.getSelectedDocIds();
+        if (Array.isArray(selectedDocIds) && selectedDocIds.length > 0) {
+            payload.document_ids = selectedDocIds;
+        }
+    }
 
     if (typeof window !== 'undefined') {
         window._lastOwnDataSourceLabel = null;
@@ -4537,11 +4563,16 @@ async function executeScenarioAsk() {
 }
 
 function renderScenarioResult(resp) {
+    if (typeof window !== 'undefined') {
+        window._lastScenarioResult = resp;
+    }
     const sec = document.getElementById('scenario-result-section');
     const badgeSource = document.getElementById('scenario-badge-source');
     const badgeNs     = document.getElementById('scenario-badge-ns');
     const header      = document.getElementById('scenario-result-header');
     const output      = document.getElementById('scenario-result-output');
+    const confBox     = document.getElementById('scenario-conflicts-box');
+    const confList    = document.getElementById('scenario-conflicts-list');
     const citBox      = document.getElementById('scenario-citations-box');
     const citList     = document.getElementById('scenario-citations-list');
 
@@ -4557,9 +4588,23 @@ function renderScenarioResult(resp) {
             ? customOwnLabel
             : (resp.source_badge || 'Source: internal knowledge base only');
     }
-    if (badgeNs) badgeNs.textContent = 'Namespaces: ' + (resp.searched_namespaces ? resp.searched_namespaces.join(', ') : 'general');
+    if (badgeNs) {
+        const nsText = resp.searched_namespaces ? resp.searched_namespaces.join(', ') : 'general';
+        const tierSuffix = resp.complexity_tier ? ` · Tier: ${resp.complexity_tier}` : '';
+        badgeNs.textContent = `Namespaces: ${nsText}${tierSuffix}`;
+    }
     if (header) header.textContent = `Response Output [${resp.mode} Mode - ${resp.selection}]`;
     if (output) output.textContent = resp.output_text;
+
+    if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+        if (confBox) confBox.style.display = 'block';
+        if (confList) {
+            confList.innerHTML = resp.conflicts.map(c => `<li>${escapeHtml(c)}</li>`).join('');
+        }
+    } else {
+        if (confBox) confBox.style.display = 'none';
+        if (confList) confList.innerHTML = '';
+    }
 
     if (resp.citations && resp.citations.length > 0) {
         if (citBox) citBox.style.display = 'block';
@@ -4581,6 +4626,78 @@ function renderScenarioResult(resp) {
     const aggrCta = document.getElementById('scenario-aggressive-cta');
     if (aggrCta) {
         aggrCta.style.display = resp.is_empty_knowledge ? 'none' : 'block';
+    }
+}
+
+async function copyScenarioOutput() {
+    try {
+        const text = (typeof window !== 'undefined' && window._lastScenarioResult?.output_text)
+            || document.getElementById('scenario-result-output')?.textContent
+            || '';
+        if (!text.trim()) {
+            showToast('No scenario output to copy.', 'error');
+            return;
+        }
+        await navigator.clipboard.writeText(text);
+        showToast('Scenario prompt copied to clipboard!', 'success');
+    } catch (err) {
+        showToast('Failed to copy output: ' + (err?.message || 'Clipboard unavailable'), 'error');
+    }
+}
+
+function exportScenarioMarkdown() {
+    try {
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        if (!resp || !resp.output_text) {
+            showToast('Run a query first before exporting.', 'error');
+            return;
+        }
+        const parts = [
+            `# Oryx Scenario Brief (${resp.mode || 'Scenario'} — ${resp.selection || 'general'})`,
+            '',
+            resp.output_text,
+        ];
+        if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+            parts.push('', '## Detected Cross-Document Conflicts', ...resp.conflicts.map(c => `- ${c}`));
+        }
+        if (Array.isArray(resp.citations) && resp.citations.length > 0) {
+            parts.push('', '## Retrieved Citations', ...resp.citations.map(c => `- ${c}`));
+        }
+        const blob = new Blob([parts.join('\n')], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'oryx-scenario-brief.md';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast('Exported oryx-scenario-brief.md', 'success');
+    } catch (err) {
+        showToast('Failed to export Markdown: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function openScenarioVerifyModal() {
+    try {
+        if (typeof RagWorkspace === 'undefined' || typeof RagWorkspace.openVerifyModal !== 'function') {
+            showToast('Verification modal is unavailable.', 'error');
+            return;
+        }
+        RagWorkspace.openVerifyModal();
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        const factsEl = document.getElementById('verify-facts-input');
+        if (factsEl) {
+            if (resp && Array.isArray(resp.grounding_facts) && resp.grounding_facts.length > 0) {
+                factsEl.value = resp.grounding_facts
+                    .map(f => `[${f.id}] ${f.text}`)
+                    .join('\n');
+            } else {
+                factsEl.value = '';
+            }
+        }
+    } catch (err) {
+        showToast('Failed to open verification modal: ' + (err?.message || 'Unknown error'), 'error');
     }
 }
 

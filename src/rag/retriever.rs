@@ -90,6 +90,9 @@ impl DocumentRetriever {
         let start = Instant::now();
         let embeddings_engine = self.embeddings;
 
+        let active_model = self.embeddings.active_model_name();
+        let active_version = self.embeddings.active_model_version();
+
         let mut results = if let Some(subqueries) =
             OryxTextChunker::extract_comparison_subqueries(&query.query_text)
         {
@@ -107,7 +110,7 @@ impl DocumentRetriever {
             for (subq, vec) in subqueries.iter().zip(vectors) {
                 let sub_hits = match self
                     .store
-                    .search_hybrid_filtered_scoped(
+                    .search_hybrid_filtered_scoped_for_model(
                         tenant_id,
                         subq,
                         &vec,
@@ -115,6 +118,8 @@ impl DocumentRetriever {
                         query.document_ids.as_deref(),
                         per_sub_top_k,
                         query.min_similarity,
+                        active_model,
+                        active_version,
                         filter,
                     )
                     .await
@@ -170,7 +175,7 @@ impl DocumentRetriever {
             // Perform hybrid cosine similarity + BM25 search in database with pre-truncation filtering
             match self
                 .store
-                .search_hybrid_filtered_scoped(
+                .search_hybrid_filtered_scoped_for_model(
                     tenant_id,
                     &query.query_text,
                     &query_vector,
@@ -178,6 +183,8 @@ impl DocumentRetriever {
                     query.document_ids.as_deref(),
                     query.top_k,
                     query.min_similarity,
+                    active_model,
+                    active_version,
                     filter,
                 )
                 .await
@@ -299,7 +306,6 @@ mod tests {
     use super::*;
     use crate::rag::types::{
         embedding_to_bytes, ChunkMetadata, DocumentStatus, RagChunk, RagDocument,
-        DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION,
     };
     use sqlx::sqlite::SqlitePoolOptions;
     use std::collections::HashSet;
@@ -363,8 +369,8 @@ mod tests {
                 }),
                 token_count: Some(10),
                 created_at: now,
-                embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
-                model_version: DEFAULT_MODEL_VERSION.to_string(),
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
             },
             RagChunk {
                 id: "g1".to_string(),
@@ -379,8 +385,8 @@ mod tests {
                 }),
                 token_count: Some(8),
                 created_at: now,
-                embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
-                model_version: DEFAULT_MODEL_VERSION.to_string(),
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
             },
             RagChunk {
                 id: "s0".to_string(),
@@ -397,8 +403,8 @@ mod tests {
                 }),
                 token_count: Some(10),
                 created_at: now,
-                embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
-                model_version: DEFAULT_MODEL_VERSION.to_string(),
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
             },
         ];
         // Verify embedding_to_bytes compiles and store.insert_chunks succeeds

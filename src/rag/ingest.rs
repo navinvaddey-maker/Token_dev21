@@ -15,7 +15,6 @@ use super::embeddings::EmbeddingEngine;
 use super::store::RagStore;
 use super::types::{
     ChunkMetadata, ChunkingConfig, DocumentStatus, IngestionResult, RagChunk, RagDocument,
-    DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION,
 };
 use crate::npae::aggressive::config::{ConfigHandle, UnifiedConfig};
 use crate::utils::chunker::{ChunkingOptions, OryxTextChunker};
@@ -233,10 +232,19 @@ impl DocumentIngester {
                 "Document with hash {} was previously failed; cleaning up failed record to allow re-ingestion",
                 content_hash
             );
-            let _ = self
+            if let Err(err) = self
                 .store
                 .delete_document_scoped(tenant_id, user_id, &existing_doc.id)
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    tenant_id = %tenant_id,
+                    user_id = %user_id,
+                    doc_id = %existing_doc.id,
+                    error = %err,
+                    "Failed to delete previous failed document before re-ingestion"
+                );
+            }
         }
 
         // Insert initial document record in processing state
@@ -254,11 +262,41 @@ impl DocumentIngester {
             updated_at: chrono::Utc::now(),
         };
 
+        // FIX: C2 / H2 — handle unique-index dedup race cleanly via active-hash lookup.
         if let Err(e) = self
             .store
             .insert_document_with_tenant(&initial_doc, tenant_id)
             .await
         {
+            match self
+                .store
+                .find_active_by_content_hash_scoped(tenant_id, user_id, &content_hash)
+                .await
+            {
+                Ok(Some(existing_doc)) => {
+                    info!(
+                        "Concurrent upload resolved via unique content hash {} (doc_id={})",
+                        content_hash, existing_doc.id
+                    );
+                    return Ok(IngestionResult {
+                        document_id: existing_doc.id,
+                        chunks_created: existing_doc.chunk_count.unwrap_or(0) as usize,
+                        detected_domain: existing_doc.domain,
+                        page_count: existing_doc.page_count.unwrap_or(0) as usize,
+                        status: existing_doc.status,
+                        error: None,
+                    });
+                }
+                Ok(None) => {}
+                Err(lookup_err) => {
+                    tracing::warn!(
+                        tenant_id = %tenant_id,
+                        user_id = %user_id,
+                        error = %lookup_err,
+                        "Active content-hash lookup failed during concurrent insert recovery"
+                    );
+                }
+            }
             return Err(format!("Failed to insert document metadata: {}", e));
         }
 
@@ -331,18 +369,31 @@ impl DocumentIngester {
                 let detected_domain =
                     detect_domain(&first_two_pages_text, unified_cfg_opt.as_deref());
 
-                // Chunk the text and embed in bounded batches with cooperative cancellation
-                let mut chunks = chunk_text(&pages, &filename_for_chunking, &config_clone);
+                // Chunk the text and embed in bounded batches with cooperative cancellation.
+                // FIX: C2 / M3 — stamp the actual embedding model & version used for each batch
+                // so runtime ONNX fallback never labels hash vectors as neural ONNX embeddings.
+                let active_model = embeddings_engine.active_model_name();
+                let active_version = embeddings_engine.active_model_version();
+                let mut chunks = chunk_text(
+                    &pages,
+                    &filename_for_chunking,
+                    &config_clone,
+                    active_model,
+                    active_version,
+                );
                 const EMBED_BATCH_SIZE: usize = 32;
                 for batch in chunks.chunks_mut(EMBED_BATCH_SIZE) {
                     if cancelled_worker.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err("PDF ingestion cancelled due to timeout".to_string());
                     }
-                    let texts: Vec<String> = batch.iter().map(|c| c.content.clone()).collect();
-                    let vectors = embeddings_engine.embed_batch(&texts);
+                    let text_refs: Vec<&str> = batch.iter().map(|c| c.content.as_str()).collect();
+                    let (vectors, batch_model, batch_version) =
+                        embeddings_engine.embed_batch_with_model(&text_refs);
                     for (chunk, vector) in batch.iter_mut().zip(vectors.into_iter()) {
                         chunk.document_id = doc_id_clone.clone();
                         chunk.embedding = Some(vector);
+                        chunk.embedding_model = batch_model.to_string();
+                        chunk.model_version = batch_version.to_string();
                     }
                 }
 
@@ -355,10 +406,13 @@ impl DocumentIngester {
             Ok(join_res) => join_res,
             Err(_) => {
                 cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                let _ = self
+                if let Err(status_err) = self
                     .store
                     .update_document_status(&doc_id, DocumentStatus::Failed, 0, 0, None)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(doc_id = %doc_id, error = %status_err, "Failed to update timed-out document status");
+                }
                 return Err("PDF extraction timed out".to_string());
             }
         };
@@ -370,10 +424,13 @@ impl DocumentIngester {
                 // Save all chunks to the database
                 if let Err(e) = self.store.insert_chunks(&chunks).await {
                     error!("Failed to store chunks for document {}: {}", doc_id, e);
-                    let _ = self
+                    if let Err(status_err) = self
                         .store
                         .update_document_status(&doc_id, DocumentStatus::Failed, 0, 0, None)
-                        .await;
+                        .await
+                    {
+                        tracing::warn!(doc_id = %doc_id, error = %status_err, "Failed to update failed document status after chunk insert error");
+                    }
                     return Err(format!("Database error writing chunks: {}", e));
                 }
 
@@ -404,10 +461,13 @@ impl DocumentIngester {
             }
             Ok(Err(err_msg)) => {
                 error!("Ingestion process failed for {}: {}", doc_id, err_msg);
-                let _ = self
+                if let Err(status_err) = self
                     .store
                     .update_document_status(&doc_id, DocumentStatus::Failed, 0, 0, None)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(doc_id = %doc_id, error = %status_err, "Failed to update failed document status");
+                }
                 Ok(IngestionResult {
                     document_id: doc_id,
                     chunks_created: 0,
@@ -419,10 +479,13 @@ impl DocumentIngester {
             }
             Err(join_err) => {
                 error!("Ingestion task panicked for {}: {:?}", doc_id, join_err);
-                let _ = self
+                if let Err(status_err) = self
                     .store
                     .update_document_status(&doc_id, DocumentStatus::Failed, 0, 0, None)
-                    .await;
+                    .await
+                {
+                    tracing::warn!(doc_id = %doc_id, error = %status_err, "Failed to update panicked document status");
+                }
                 Ok(IngestionResult {
                     document_id: doc_id,
                     chunks_created: 0,
@@ -510,7 +573,13 @@ pub fn detect_domain(text: &str, config: Option<&UnifiedConfig>) -> Option<Strin
 ///
 /// # Panics
 /// Never.
-fn chunk_text(pages: &[String], source_file: &str, config: &ChunkingConfig) -> Vec<RagChunk> {
+fn chunk_text(
+    pages: &[String],
+    source_file: &str,
+    config: &ChunkingConfig,
+    embedding_model: &str,
+    model_version: &str,
+) -> Vec<RagChunk> {
     let target_words = config.chunk_size_tokens.max(1);
     let max_words = target_words
         .saturating_add((target_words * 3) / 10)
@@ -542,8 +611,8 @@ fn chunk_text(pages: &[String], source_file: &str, config: &ChunkingConfig) -> V
                 metadata: Some(metadata),
                 token_count: Some(i64::try_from(draft.word_count).unwrap_or(i64::MAX)),
                 created_at: chrono::Utc::now(),
-                embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
-                model_version: DEFAULT_MODEL_VERSION.to_string(),
+                embedding_model: embedding_model.to_string(),
+                model_version: model_version.to_string(),
             }
         })
         .collect()

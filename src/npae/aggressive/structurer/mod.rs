@@ -1223,4 +1223,87 @@ mod tests {
         );
         assert!(reason_detailed.contains("(Source: sla_handbook.pdf, p.7)"));
     }
+
+    #[test]
+    fn test_evidence_multi_currency_conflict_detection() {
+        let mut bundle = EvidenceBundle::new();
+        assert!(bundle.push_fact(
+            "Vendor indemnity liability cap is ₹10 crore under Master Agreement.",
+            Provenance::RagDocument {
+                source_file: "msa.pdf".to_string(),
+                page_number: Some(2),
+                score: 0.92,
+            },
+            0.92,
+        ));
+        assert!(bundle.push_fact(
+            "Vendor indemnity liability cap is ₹25 crore under Addendum.",
+            Provenance::RagDocument {
+                source_file: "addendum.pdf".to_string(),
+                page_number: Some(1),
+                score: 0.90,
+            },
+            0.90,
+        ));
+        let packed = bundle.pack(&PromptBudget {
+            max_evidence_tokens: 400,
+            max_items: 5,
+        });
+        assert_eq!(
+            packed.conflicts.len(),
+            1,
+            "₹10 crore vs ₹25 crore must trigger conflict: {:?}",
+            packed.conflicts
+        );
+        assert!(packed.conflicts[0].reason.contains("₹10"));
+        assert!(packed.conflicts[0].reason.contains("₹25"));
+
+        // Also verify € and £ currency symbol preservation distinguishes cross-currency values
+        let mut euro_gbp = EvidenceBundle::new();
+        assert!(euro_gbp.push_fact(
+            "Quarterly reserve allocation target is €10M for Europe.",
+            Provenance::UserVerbatim,
+            0.95,
+        ));
+        assert!(euro_gbp.push_fact(
+            "Quarterly reserve allocation target is £10M for Europe.",
+            Provenance::UserVerbatim,
+            0.94,
+        ));
+        let packed_fx = euro_gbp.pack(&PromptBudget {
+            max_evidence_tokens: 400,
+            max_items: 5,
+        });
+        assert_eq!(
+            packed_fx.conflicts.len(),
+            1,
+            "€10M vs £10M must trigger currency conflict: {:?}",
+            packed_fx.conflicts
+        );
+
+        // Comma-grouped large currency values (₹10 crore vs ₹10,000 crore) must trigger a conflict
+        let mut comma_bundle = EvidenceBundle::new();
+        assert!(comma_bundle.push_fact(
+            "Statutory penalty exposure is ₹10 crore under clause 4.",
+            Provenance::UserVerbatim,
+            0.95,
+        ));
+        assert!(comma_bundle.push_fact(
+            "Statutory penalty exposure is ₹10,000 crore under clause 4.",
+            Provenance::UserVerbatim,
+            0.94,
+        ));
+        let packed_comma = comma_bundle.pack(&PromptBudget {
+            max_evidence_tokens: 400,
+            max_items: 5,
+        });
+        assert_eq!(
+            packed_comma.conflicts.len(),
+            1,
+            "₹10 crore vs ₹10,000 crore must trigger conflict: {:?}",
+            packed_comma.conflicts
+        );
+        assert!(packed_comma.conflicts[0].reason.contains("₹10"));
+        assert!(packed_comma.conflicts[0].reason.contains("₹10000"));
+    }
 }

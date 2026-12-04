@@ -653,4 +653,10 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
     - OryxTextChunker (`src/utils/chunker.rs`) + OryxSecuritySanitizer normalize/escape helpers (`src/utils/security.rs`) + SourceReliability/VerificationStatus provenance metadata across Cloud, Local Companion (`local.rs`), and Browser Vault (`static/local_vault.js`).
     - Schema-driven, applicability-aware GapRuleSpec (`config/scenario/domains.json`, `registry.rs`, `pipeline.rs`), `academic` & `general` domain packs, and executed-only ScenarioToolExecutor hooks (`CitationIndexerTool`, `MetricExtractorTool`).
     - Single-source-of-truth ScenarioPromptBuilder (`src/scenario/prompt_builder.rs`) with adaptive `QueryComplexity` contracts, zero prompt/chunk/gap duplication across modes, `EvidenceBundle` conflict detection, and unified `[F#]` `grounding_facts` for `/api/npae/verify`.
+
+[2026-12-04] [Antigravity] ARCHITECTURE.md
+  Phase 1 RAG, Local Companion & Scenario Grounding Hardening (v3.11.1):
+    - Local Companion (`src/bin/rag.rs`): Strict loopback Origin authority parsing (`localhost`/`127.0.0.1`/`[::1]` + non-zero port) and single-header `Host` validation middleware to block CORS prefix spoofing and DNS rebinding.
+    - Embedding Isolation & Dedup (`src/rag/`, `migrations/0018_add_rag_doc_unique_hash.sql`): Actual batch model stamping (`all-MiniLM-L6-v2` vs `fnv1a-hash-384`), model-filtered dense search (`search_filtered_scoped_for_model`), deterministic active-doc hash lookup + partial unique index preventing concurrent upload duplicates, and regex PII/secret scrubbing in `redact_query_text`.
+    - Unified Scenario `[F#]` Verification & Scoping (`src/npae/grounding/verifier.rs`, `src/api/scenario.rs`, `src/scenario/router.rs`, `src/npae/aggressive/structurer/evidence.rs`, `static/{index.html,app.js}`): `<context trust="untrusted">` XML chunk parsing + Scenario `[F#]` prose/table verification, end-to-end `document_ids` wiring, comma-normalized multi-currency (`$`/`₹`/`€`/`£`/`¥`) conflict detection, Ask UI conflict banner + Copy/Export/Verify actions, and removal of hardcoded `TES: 0.98` badge.
 ```

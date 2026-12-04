@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use super::types::EMBEDDING_DIM;
+use super::types::{
+    DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION, EMBEDDING_DIM, HASH_FALLBACK_EMBEDDING_MODEL,
+};
 
 /// Resolves the FastEmbed cache directory deterministically, checking:
 /// 1. `FASTEMBED_CACHE_DIR` environment variable
@@ -105,6 +107,37 @@ impl EmbeddingEngine {
         FASTEMBED_MODEL.is_some()
     }
 
+    /// Returns the active embedding model identifier (`DEFAULT_EMBEDDING_MODEL` when the
+    /// ONNX neural model is loaded, or `HASH_FALLBACK_EMBEDDING_MODEL` when falling back
+    /// to deterministic FNV-1a feature hashing).
+    ///
+    /// // ARCH: ARCHITECTURE.md §8 Vector DB Rules — prevents silent mixing of neural and
+    /// // hash-projection vectors under the same model identifier.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn active_model_name(&self) -> &'static str {
+        if self.is_neural() {
+            DEFAULT_EMBEDDING_MODEL
+        } else {
+            HASH_FALLBACK_EMBEDDING_MODEL
+        }
+    }
+
+    /// Returns the version string for the active embedding model.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn active_model_version(&self) -> &'static str {
+        if self.is_neural() {
+            DEFAULT_MODEL_VERSION
+        } else {
+            "1.0"
+        }
+    }
+
     /// Embed a single text string into a fixed-dimension f32 vector.
     pub fn embed(&self, text: &str) -> Vec<f32> {
         let trimmed = text.trim();
@@ -132,28 +165,54 @@ impl EmbeddingEngine {
 
     /// Embed multiple texts — convenience batch method.
     pub fn embed_batch(&self, texts: &[String]) -> Vec<Vec<f32>> {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        self.embed_batch_with_model(&refs).0
+    }
+
+    /// Embeds a batch of text slices and returns `(vectors, actual_model_name, actual_model_version)`.
+    ///
+    /// // FIX: M3 — returns the actual model used for the batch so a runtime ONNX failure that
+    /// // falls back to FNV-1a hashing stamps `HASH_FALLBACK_EMBEDDING_MODEL` rather than neural.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn embed_batch_with_model(
+        &self,
+        texts: &[&str],
+    ) -> (Vec<Vec<f32>>, &'static str, &'static str) {
         if texts.is_empty() {
-            return Vec::new();
+            return (
+                Vec::new(),
+                self.active_model_name(),
+                self.active_model_version(),
+            );
         }
 
         if let Some(ref mutex) = *FASTEMBED_MODEL {
             if let Ok(mut model) = mutex.lock() {
-                let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-                if let Ok(embeddings) = model.embed(refs, None) {
-                    if embeddings.len() == texts.len() {
-                        return embeddings
+                if let Ok(embeddings) = model.embed(texts.to_vec(), None) {
+                    if embeddings.len() == texts.len()
+                        && embeddings.iter().all(|v| v.len() == self.dim)
+                    {
+                        let normalized = embeddings
                             .into_iter()
                             .map(|mut v| {
                                 l2_normalize(&mut v);
                                 v
                             })
                             .collect();
+                        return (normalized, DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION);
                     }
                 }
             }
+            tracing::warn!(
+                "FastEmbed neural batch embedding failed at runtime; falling back to FNV-1a hash vectors"
+            );
         }
 
-        texts.iter().map(|t| self.embed_hash_fallback(t)).collect()
+        let fallback = texts.iter().map(|t| self.embed_hash_fallback(t)).collect();
+        (fallback, HASH_FALLBACK_EMBEDDING_MODEL, "1.0")
     }
 
     /// Deterministic FNV-1a hash projection fallback.
