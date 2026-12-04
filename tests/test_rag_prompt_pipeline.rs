@@ -618,7 +618,14 @@ async fn test_7_adaptive_contracts_across_all_five_domains() {
         .expect("direct academic lookup");
 
     assert_eq!(direct_resp.complexity_tier, "direct_lookup");
-    assert!(direct_resp.output_text.contains("Tier 1"));
+    assert!(direct_resp
+        .recommended_model_tier
+        .as_deref()
+        .is_some_and(|t| t.contains("Tier 1")));
+    assert!(!direct_resp
+        .output_text
+        .contains("RECOMMENDED EXECUTION MODEL"));
+    assert!(!direct_resp.output_text.contains("EXECUTED TOOL FINDINGS"));
     assert!(!direct_resp
         .output_text
         .contains("Executable Verification Table"));
@@ -646,7 +653,14 @@ async fn test_7_adaptive_contracts_across_all_five_domains() {
         .expect("complex academic analysis");
 
     assert_eq!(complex_resp.complexity_tier, "complex_analysis");
-    assert!(complex_resp.output_text.contains("Tier 3"));
+    assert!(complex_resp
+        .recommended_model_tier
+        .as_deref()
+        .is_some_and(|t| t.contains("Tier 3")));
+    assert!(!complex_resp
+        .output_text
+        .contains("RECOMMENDED EXECUTION MODEL"));
+    assert!(!complex_resp.output_text.contains("EXECUTED TOOL FINDINGS"));
     assert!(complex_resp
         .output_text
         .contains("Theoretical Framework & Core Principles"));
@@ -801,4 +815,437 @@ async fn test_8_wave2_conflict_detection_and_verify_grounding_trust_loop() {
         !bad_report.passed,
         "Fabricated $9.9M must fail verify_grounding: {bad_report:?}"
     );
+}
+
+// 9. Lean LLM-ready prompt metadata separation
+#[tokio::test]
+async fn test_9_lean_output_text_separates_orchestrator_metadata() {
+    let pool = setup_migrated_pool().await;
+    let retriever = DocumentRetriever::new(RagStore::new(pool));
+    let router = build_router();
+
+    let chunk = RagChunk {
+        domain_tag: "finance".into(),
+        content: "Q4 revenue reached $4.2M with 18% EBITDA margin and 30 days receivable cycle."
+            .into(),
+        metadata: Some(ChunkMetadata {
+            source_file: "annual_report.pdf".into(),
+            page_number: Some(1),
+            section_title: Some("Financial Highlights".into()),
+            source_reliability: Some(SourceReliability::Primary),
+            verification_status: Some(VerificationStatus::Verified),
+            ..Default::default()
+        }),
+    };
+
+    let resp = router
+        .route_and_execute_with_detail_level(
+            "default",
+            "Scenario",
+            Some("finance"),
+            None,
+            None,
+            "What is the Q4 revenue?",
+            "u_pipe",
+            "finance",
+            None,
+            &retriever,
+            None,
+            ScenarioDataSource::Own {
+                local_chunks: vec![chunk],
+            },
+            None,
+        )
+        .await
+        .expect("lean scenario execution");
+
+    assert!(!resp.output_text.contains("EXECUTED TOOL FINDINGS"));
+    assert!(!resp.output_text.contains("RECOMMENDED EXECUTION MODEL"));
+    assert!(!resp.output_text.contains("Model Tier:"));
+    assert!(!resp.output_text.contains("Complexity:"));
+    assert!(!resp.output_text.contains("DISCLAIMER:"));
+    assert!(!resp
+        .output_text
+        .contains("OPERATIONAL CONSTRAINTS & GAP WARNINGS"));
+    assert!(resp
+        .output_text
+        .contains("You are an expert Finance analyst."));
+    assert!(resp
+        .output_text
+        .contains("# 2. TARGET RESPONSE SCHEMA CONTRACT"));
+    assert!(resp
+        .recommended_model_tier
+        .as_deref()
+        .is_some_and(|t| t.contains("Tier 1")));
+    assert!(resp.model_tier_rationale.is_some());
+    assert!(!resp.executed_tools.is_empty());
+    assert!(resp
+        .disclaimer
+        .as_deref()
+        .is_some_and(|d| d.contains("DISCLAIMER:")));
+}
+
+// 10. Multi-turn continuation: near-duplicate suppression in Scenario & Regular modes
+#[tokio::test]
+async fn test_10_near_duplicate_prior_objective_suppressed_in_scenario_and_regular() {
+    let pool = setup_migrated_pool().await;
+    let retriever = DocumentRetriever::new(RagStore::new(pool));
+    let router = build_router();
+
+    let chunk = RagChunk {
+        domain_tag: "finance".into(),
+        content: "Annual revenue is $12.4M with $8.1M Enterprise and $4.3M SMB.".into(),
+        metadata: Some(ChunkMetadata {
+            source_file: "fy25_report.pdf".into(),
+            page_number: Some(1),
+            section_title: Some("Revenue".into()),
+            ..Default::default()
+        }),
+    };
+
+    let dup_cont = token_compress_engine::scenario::ScenarioContinuationContext {
+        turn_number: 2,
+        prior_objective: "What is the company's annual revenue breakdown?".into(),
+        active_constraints: vec![],
+    };
+
+    let scenario_dup = router
+        .handle_ask(token_compress_engine::scenario::ScenarioAskInput {
+            tenant_id: "default",
+            app_mode: "scenario",
+            domain_key: Some("finance"),
+            style_key: None,
+            geography: None,
+            question: "What is the company's annual revenue breakdown?",
+            user_id: "u_pipe",
+            user_business_type: "finance",
+            compression_mode: None,
+            retriever: &retriever,
+            orchestrator: None,
+            data_source: ScenarioDataSource::Own {
+                local_chunks: vec![chunk.clone()],
+            },
+            detail_level: None,
+            document_ids: None,
+            continuation: Some(&dup_cont),
+        })
+        .await
+        .expect("scenario duplicate cont");
+    assert!(!scenario_dup
+        .output_text
+        .contains("PRIOR CONVERSATION CONTEXT"));
+
+    let regular_dup = router
+        .handle_ask(token_compress_engine::scenario::ScenarioAskInput {
+            tenant_id: "default",
+            app_mode: "regular",
+            domain_key: None,
+            style_key: Some("concise"),
+            geography: None,
+            question: "What is the company's annual revenue breakdown?",
+            user_id: "u_pipe",
+            user_business_type: "finance",
+            compression_mode: None,
+            retriever: &retriever,
+            orchestrator: None,
+            data_source: ScenarioDataSource::Own {
+                local_chunks: vec![chunk.clone()],
+            },
+            detail_level: None,
+            document_ids: None,
+            continuation: Some(&dup_cont),
+        })
+        .await
+        .expect("regular duplicate cont");
+    assert!(!regular_dup.output_text.contains("[Prior Turn"));
+
+    let distinct_cont = token_compress_engine::scenario::ScenarioContinuationContext {
+        turn_number: 2,
+        prior_objective: "Summarize FY25 cash burn and runway".into(),
+        active_constraints: vec![],
+    };
+    let regular_distinct = router
+        .handle_ask(token_compress_engine::scenario::ScenarioAskInput {
+            tenant_id: "default",
+            app_mode: "regular",
+            domain_key: None,
+            style_key: Some("concise"),
+            geography: None,
+            question: "What is the company's annual revenue breakdown?",
+            user_id: "u_pipe",
+            user_business_type: "finance",
+            compression_mode: None,
+            retriever: &retriever,
+            orchestrator: None,
+            data_source: ScenarioDataSource::Own {
+                local_chunks: vec![chunk],
+            },
+            detail_level: None,
+            document_ids: None,
+            continuation: Some(&distinct_cont),
+        })
+        .await
+        .expect("regular distinct cont");
+    assert!(regular_distinct
+        .output_text
+        .contains("[Prior Turn 1 Context: Summarize FY25 cash burn and runway]"));
+}
+
+// 11. Multi-section single-PDF retrieval across Cloud RAG and LocalIndexStore
+#[tokio::test]
+async fn test_11_multi_section_single_pdf_retrieval_cloud_and_local() {
+    let pool = setup_migrated_pool().await;
+    let engine = EmbeddingEngine::new();
+    let store = RagStore::new(pool);
+    let now = chrono::Utc::now();
+
+    store
+        .insert_document(&RagDocument {
+            id: "doc_annual".into(),
+            user_id: "u_pipe".into(),
+            filename: "acme_annual_2025.pdf".into(),
+            domain: Some("finance".into()),
+            content_hash: "h_annual_2025".into(),
+            page_count: Some(10),
+            chunk_count: Some(3),
+            status: DocumentStatus::Ready,
+            created_at: now,
+            updated_at: now,
+            collection_id: None,
+            effective_date: None,
+            version_label: None,
+            supersedes_document_id: None,
+        })
+        .await
+        .expect("insert annual pdf");
+
+    let p1_prose = "Executive Summary: Acme Corp delivered strong annual revenue growth in FY2025 driven by enterprise expansion.";
+    let p4_hr =
+        "Employee Wellness & Benefits: Staff receive 20 days paid vacation and gym reimbursement.";
+    let p8_table =
+        "| Segment | FY2024 | FY2025 |\n| Enterprise | $6.2M | $8.9M |\n| SMB | $2.8M | $3.5M |\n| Total | $9.0M | $12.4M |";
+
+    store
+        .insert_chunks(&[
+            StorageRagChunk {
+                id: "c_p1".into(),
+                document_id: "doc_annual".into(),
+                chunk_index: 0,
+                content: p1_prose.into(),
+                embedding: Some(engine.embed(p1_prose)),
+                metadata: Some(StorageChunkMetadata {
+                    page_number: Some(1),
+                    section_title: Some("Executive Summary".into()),
+                    ..Default::default()
+                }),
+                token_count: Some(16),
+                created_at: now,
+                embedding_model: DEFAULT_EMBEDDING_MODEL.into(),
+                model_version: DEFAULT_MODEL_VERSION.into(),
+            },
+            StorageRagChunk {
+                id: "c_p4".into(),
+                document_id: "doc_annual".into(),
+                chunk_index: 1,
+                content: p4_hr.into(),
+                embedding: Some(engine.embed(p4_hr)),
+                metadata: Some(StorageChunkMetadata {
+                    page_number: Some(4),
+                    section_title: Some("Employee Benefits".into()),
+                    ..Default::default()
+                }),
+                token_count: Some(15),
+                created_at: now,
+                embedding_model: DEFAULT_EMBEDDING_MODEL.into(),
+                model_version: DEFAULT_MODEL_VERSION.into(),
+            },
+            StorageRagChunk {
+                id: "c_p8".into(),
+                document_id: "doc_annual".into(),
+                chunk_index: 2,
+                content: p8_table.into(),
+                embedding: Some(engine.embed(p8_table)),
+                metadata: Some(StorageChunkMetadata {
+                    page_number: Some(8),
+                    section_title: Some("Revenue Breakdown".into()),
+                    ..Default::default()
+                }),
+                token_count: Some(28),
+                created_at: now,
+                embedding_model: DEFAULT_EMBEDDING_MODEL.into(),
+                model_version: DEFAULT_MODEL_VERSION.into(),
+            },
+        ])
+        .await
+        .expect("insert multi-section chunks");
+
+    let retriever = DocumentRetriever::new(store);
+    let router = build_router();
+    let cloud_resp = router
+        .handle_ask(token_compress_engine::scenario::ScenarioAskInput {
+            tenant_id: "default",
+            app_mode: "scenario",
+            domain_key: Some("finance"),
+            style_key: None,
+            geography: None,
+            question: "What is the company's annual revenue breakdown?",
+            user_id: "u_pipe",
+            user_business_type: "finance",
+            compression_mode: None,
+            retriever: &retriever,
+            orchestrator: None,
+            data_source: ScenarioDataSource::Cloud,
+            detail_level: None,
+            document_ids: None,
+            continuation: None,
+        })
+        .await
+        .expect("cloud multi-section retrieval");
+
+    assert!(
+        cloud_resp.output_text.contains("Executive Summary")
+            || cloud_resp.output_text.contains("enterprise expansion"),
+        "Expected p.1 prose summary in Cloud RAG output: {}",
+        cloud_resp.output_text
+    );
+    assert!(
+        cloud_resp.output_text.contains("Revenue Breakdown")
+            && cloud_resp.output_text.contains("$8.9M"),
+        "Expected p.8 tabular Revenue Breakdown section in Cloud RAG output: {}",
+        cloud_resp.output_text
+    );
+    assert!(
+        !cloud_resp.output_text.contains("Employee Wellness"),
+        "Off-topic p.4 HR section must not leak into revenue query"
+    );
+
+    // LocalIndexStore must also surface p.8 Revenue Breakdown via section_title BM25 scoring.
+    let mut local_store = LocalIndexStore::default();
+    local_store.files.insert(
+        "acme_annual_2025.pdf".into(),
+        token_compress_engine::rag::local::IndexedLocalFile {
+            source_file: "acme_annual_2025.pdf".into(),
+            file_extension: ".pdf".into(),
+            sha256: "h_local_annual".into(),
+            mtime_secs: None,
+            file_size: None,
+            chunks: vec![
+                token_compress_engine::rag::local::IndexedLocalChunk {
+                    chunk_index: 0,
+                    page_number: 1,
+                    content: p1_prose.into(),
+                    embedding: engine.embed(p1_prose),
+                    section_title: Some("Executive Summary".into()),
+                    source_reliability: Some(SourceReliability::Primary),
+                    verification_status: Some(VerificationStatus::Verified),
+                },
+                token_compress_engine::rag::local::IndexedLocalChunk {
+                    chunk_index: 1,
+                    page_number: 4,
+                    content: p4_hr.into(),
+                    embedding: engine.embed(p4_hr),
+                    section_title: Some("Employee Benefits".into()),
+                    source_reliability: Some(SourceReliability::Primary),
+                    verification_status: Some(VerificationStatus::Verified),
+                },
+                token_compress_engine::rag::local::IndexedLocalChunk {
+                    chunk_index: 2,
+                    page_number: 8,
+                    content: p8_table.into(),
+                    embedding: engine.embed(p8_table),
+                    section_title: Some("Revenue Breakdown".into()),
+                    source_reliability: Some(SourceReliability::Primary),
+                    verification_status: Some(VerificationStatus::Verified),
+                },
+            ],
+        },
+    );
+
+    let local_resp = local_store
+        .retrieve(
+            &LocalRetrieveRequest {
+                query: "What is the company's annual revenue breakdown?".into(),
+                top_k: 5,
+                file_extensions: vec![".pdf".into()],
+            },
+            &engine,
+        )
+        .expect("local multi-section retrieve");
+    let pages: HashSet<u32> = local_resp.chunks.iter().map(|c| c.page_number).collect();
+    assert!(
+        pages.contains(&1) && pages.contains(&8),
+        "LocalIndexStore must return both p.1 prose and p.8 Revenue Breakdown table: {:?}",
+        local_resp.chunks
+    );
+}
+
+// 12. Out-of-corpus negative query against Own Data chunks must return is_empty_knowledge == true
+#[tokio::test]
+async fn test_12_own_data_negative_out_of_corpus_query_returns_empty_knowledge() {
+    let pool = setup_migrated_pool().await;
+    let retriever = DocumentRetriever::new(RagStore::new(pool));
+    let router = build_router();
+
+    let unrelated_chunk = RagChunk {
+        domain_tag: "finance".into(),
+        content: "Q4 enterprise revenue reached $8.9M with 18% EBITDA margin under the MSA.".into(),
+        metadata: Some(ChunkMetadata {
+            source_file: "annual_report.pdf".into(),
+            page_number: Some(1),
+            section_title: Some("Financial Highlights".into()),
+            ..Default::default()
+        }),
+    };
+
+    let scenario_resp = router
+        .route_and_execute_with_source(
+            "Scenario",
+            Some("finance"),
+            None,
+            None,
+            "What is the recipe for chicken biryani?",
+            "u_pipe",
+            "finance",
+            None,
+            &retriever,
+            None,
+            ScenarioDataSource::Own {
+                local_chunks: vec![unrelated_chunk.clone()],
+            },
+        )
+        .await
+        .expect("own data negative scenario query must succeed cleanly");
+
+    assert!(
+        scenario_resp.is_empty_knowledge,
+        "Out-of-corpus negative query must return is_empty_knowledge == true, got: {}",
+        scenario_resp.output_text
+    );
+    assert!(scenario_resp.citations.is_empty());
+
+    let regular_resp = router
+        .route_and_execute_with_source(
+            "Regular",
+            None,
+            Some("concise"),
+            None,
+            "What is the recipe for chicken biryani?",
+            "u_pipe",
+            "legal",
+            None,
+            &retriever,
+            None,
+            ScenarioDataSource::Own {
+                local_chunks: vec![unrelated_chunk],
+            },
+        )
+        .await
+        .expect("own data negative regular query must succeed cleanly");
+
+    assert!(
+        regular_resp.is_empty_knowledge,
+        "Out-of-corpus negative regular query must return is_empty_knowledge == true, got: {}",
+        regular_resp.output_text
+    );
+    assert!(regular_resp.citations.is_empty());
 }

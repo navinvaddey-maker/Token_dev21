@@ -4473,6 +4473,10 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         ? RagWorkspace.getDataSource()
         : 'cloud';
 
+    const queryWords = String(question || '').split(/\s+/).filter(Boolean);
+    const hasAnalyticalKeywords = /\b(compare|analyze|analyse|evaluate|breakdown|revenue|summary|audit)\b/i.test(String(question || ''));
+    const localTopK = (queryWords.length >= 18 || hasAnalyticalKeywords) ? 8 : 6;
+
     const payload = {
         app_mode: appMode,
         domain: appMode === 'Scenario' ? domainVal : null,
@@ -4507,7 +4511,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
             try {
                 localResp = await API.localRagRetrieve({
                     query: question,
-                    top_k: 5,
+                    top_k: localTopK,
                     file_extensions: ['.pdf', '.docx', '.txt', '.md'],
                 });
                 if (typeof window !== 'undefined') {
@@ -4518,7 +4522,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
                 if (vaultAvailable && OryxLocalVault.isConnected()) {
                     localResp = await OryxLocalVault.retrieve({
                         query: question,
-                        top_k: 5,
+                        top_k: localTopK,
                         file_extensions: ['.pdf', '.docx', '.txt', '.md'],
                     });
                     if (typeof window !== 'undefined') {
@@ -4531,7 +4535,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         } else if (vaultAvailable && OryxLocalVault.isConnected()) {
             localResp = await OryxLocalVault.retrieve({
                 query: question,
-                top_k: 5,
+                top_k: localTopK,
                 file_extensions: ['.pdf', '.docx', '.txt', '.md'],
             });
             if (typeof window !== 'undefined') {
@@ -4641,8 +4645,34 @@ function renderScenarioResult(resp) {
         const tierSuffix = resp.complexity_tier ? ` · Tier: ${resp.complexity_tier}` : '';
         badgeNs.textContent = `Namespaces: ${nsText}${tierSuffix}`;
     }
+    const modelTierBadge = document.getElementById('scenario-badge-model-tier');
+    if (modelTierBadge) {
+        if (resp.recommended_model_tier) {
+            let tierLabel = String(resp.recommended_model_tier);
+            if (/tier\s*1/i.test(tierLabel) || /slm/i.test(tierLabel)) tierLabel = 'Tier 1 (SLM)';
+            else if (/tier\s*2/i.test(tierLabel) || /balanced/i.test(tierLabel)) tierLabel = 'Tier 2 (Balanced)';
+            else if (/tier\s*3/i.test(tierLabel) || /frontier/i.test(tierLabel)) tierLabel = 'Tier 3 (Frontier)';
+            modelTierBadge.textContent = `Model: ${tierLabel}`;
+            modelTierBadge.title = resp.model_tier_rationale || resp.recommended_model_tier;
+            modelTierBadge.style.display = 'inline-block';
+        } else {
+            modelTierBadge.textContent = '';
+            modelTierBadge.title = '';
+            modelTierBadge.style.display = 'none';
+        }
+    }
     if (header) header.textContent = `Response Output [${resp.mode} Mode - ${resp.selection}]`;
     if (output) output.textContent = resp.output_text;
+    const disclaimerNote = document.getElementById('scenario-disclaimer-note');
+    if (disclaimerNote) {
+        if (resp.disclaimer) {
+            disclaimerNote.textContent = resp.disclaimer;
+            disclaimerNote.style.display = 'block';
+        } else {
+            disclaimerNote.textContent = '';
+            disclaimerNote.style.display = 'none';
+        }
+    }
 
     if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
         if (confBox) confBox.style.display = 'block';
@@ -4681,11 +4711,24 @@ function renderScenarioResult(resp) {
     }
 }
 
+/**
+ * Sanitizes prompt text for LLM copy by stripping orchestrator-only sections and complexity lines.
+ */
+function sanitizePromptForLlmCopy(text) {
+    if (!text) return '';
+    let cleaned = String(text);
+    cleaned = cleaned.replace(/#\s*(?:\d+\.\s*)?(?:EXECUTED TOOL FINDINGS|RECOMMENDED EXECUTION MODEL|DISCLAIMER)\b[\s\S]*?(?=\n(?:#\s*(?:\d+\.|[A-Z])|=== USER PROMPT ===)|$)/gi, '');
+    cleaned = cleaned.replace(/^Complexity:\s*(?:direct_lookup|standard_analysis|complex_analysis)\b.*$/gmi, '');
+    cleaned = cleaned.replace(/\n{3,}/g, '\n\n').trim();
+    return cleaned;
+}
+
 async function copyScenarioOutput() {
     try {
-        const text = (typeof window !== 'undefined' && window._lastScenarioResult?.output_text)
+        const rawText = (typeof window !== 'undefined' && window._lastScenarioResult?.output_text)
             || document.getElementById('scenario-result-output')?.textContent
             || '';
+        const text = sanitizePromptForLlmCopy(rawText);
         if (!text.trim()) {
             showToast('No scenario output to copy.', 'error');
             return;
@@ -4704,10 +4747,11 @@ function exportScenarioMarkdown() {
             showToast('Run a query first before exporting.', 'error');
             return;
         }
+        const cleanOutputText = sanitizePromptForLlmCopy(resp.output_text);
         const parts = [
             `# Oryx Scenario Brief (${resp.mode || 'Scenario'} — ${resp.selection || 'general'})`,
             '',
-            resp.output_text,
+            cleanOutputText,
         ];
         if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
             parts.push('', '## Detected Cross-Document Conflicts', ...resp.conflicts.map(c => `- ${c}`));
@@ -4882,8 +4926,9 @@ function copyAggressivePrompt() {
     if (!lastAggressivePromptText) {
         return showToast('No compressed prompt to copy', 'error');
     }
+    const cleanText = sanitizePromptForLlmCopy(lastAggressivePromptText);
     copyToClipboardSafe(
-        lastAggressivePromptText,
+        cleanText,
         () => showToast('Clean LLM Prompt copied to clipboard!', 'success'),
         'Failed to copy'
     );
@@ -4960,6 +5005,7 @@ if (typeof window !== 'undefined') {
     window.formatPromptSyntaxHtml = formatPromptSyntaxHtml;
     window.openDialogSafe = openDialogSafe;
     window.closeDialogSafe = closeDialogSafe;
+    window.sanitizePromptForLlmCopy = sanitizePromptForLlmCopy;
 }
 if (typeof globalThis !== 'undefined') {
     globalThis.State = State;
@@ -5025,5 +5071,6 @@ if (typeof globalThis !== 'undefined') {
     globalThis.formatClarifyChipLabel = formatClarifyChipLabel;
     globalThis.formatPromptSyntaxHtml = formatPromptSyntaxHtml;
     globalThis.closeStudioCommandPalette = closeStudioCommandPalette;
+    globalThis.sanitizePromptForLlmCopy = sanitizePromptForLlmCopy;
 }
 

@@ -462,20 +462,21 @@ async fn eval_scenario_compression_benchmark() {
         total_comp_tokens += u64::from(comp_tokens);
 
         // Verify Contract Integrity: unified ScenarioPromptBuilder sections must exist in both
+        // while orchestrator metadata lives in structured ScenarioResponse fields.
         let contract_valid = comp_resp.output_text.contains("=== SYSTEM PROMPT ===")
             && comp_resp
                 .output_text
                 .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE")
             && comp_resp
                 .output_text
-                .contains("# 2. OPERATIONAL CONSTRAINTS & GAP WARNINGS")
-            && comp_resp
-                .output_text
                 .contains("TARGET RESPONSE SCHEMA CONTRACT")
-            && comp_resp
+            && !comp_resp
                 .output_text
                 .contains("RECOMMENDED EXECUTION MODEL")
-            && comp_resp.output_text.contains("DISCLAIMER")
+            && !comp_resp.output_text.contains("EXECUTED TOOL FINDINGS")
+            && !comp_resp.output_text.contains("DISCLAIMER")
+            && comp_resp.recommended_model_tier.is_some()
+            && comp_resp.disclaimer.is_some()
             && comp_resp.output_text.contains("=== USER PROMPT ===")
             && comp_resp.output_text.contains("# USER SCENARIO OBJECTIVE");
 

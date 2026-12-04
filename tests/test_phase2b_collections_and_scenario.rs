@@ -437,9 +437,52 @@ async fn test_http_collections_metadata_and_scenario_ledger_end_to_end() -> Resu
     let parsed_ledger: token_compress_engine::npae::continuation::PromptStateLedger =
         serde_json::from_str(&persisted_after_empty.0).map_err(|e| e.to_string())?;
     assert_eq!(parsed_ledger.turn_count, 2);
+    assert_eq!(
+        parsed_ledger.objective,
+        "What is the monthly burn and runway sensitivity?"
+    );
+    assert!(!parsed_ledger.objective.contains(" | "));
     assert!(!parsed_ledger
         .objective
         .contains("Check empty collection follow-up"));
+
+    // 5b-ii. Turn 3 follow-up stores only Turn 3 objective (zero Turn 1 | Turn 2 | Turn 3 snowballing)
+    let (status, turn3_resp) = json_request(
+        &router,
+        "POST",
+        "/api/scenario/ask",
+        &jwt_a,
+        Some(serde_json::json!({
+            "app_mode": "scenario",
+            "domain": "founder_dataroom",
+            "question": "Check NRR retention and ARR growth drivers.",
+            "data_source": "cloud",
+            "collection_id": room_col_id,
+            "parent_id": ledger_id
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(turn3_resp["continuation_turn"].as_u64(), Some(3));
+    let out3 = turn3_resp["output_text"]
+        .as_str()
+        .ok_or_else(|| "missing out3".to_string())?;
+    assert!(out3.contains("PRIOR CONVERSATION CONTEXT (TURN 2 -> TURN 3)"));
+    assert!(!out3.contains(" | What is the monthly burn"));
+    let persisted_turn3 = token_compress_engine::data::ledgers::fetch_prompt_ledger_scoped(
+        &pool, "tenant_a", &user_a, &ledger_id,
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "missing ledger after turn 3".to_string())?;
+    let parsed_turn3: token_compress_engine::npae::continuation::PromptStateLedger =
+        serde_json::from_str(&persisted_turn3.0).map_err(|e| e.to_string())?;
+    assert_eq!(parsed_turn3.turn_count, 3);
+    assert_eq!(
+        parsed_turn3.objective,
+        "Check NRR retention and ARR growth drivers."
+    );
+    assert!(!parsed_turn3.objective.contains(" | "));
 
     // 5c. Domain mismatch with parent_id starts a fresh Turn 1 ledger without cross-domain bleed
     let (status, domain_mismatch_resp) = json_request(

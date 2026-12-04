@@ -1308,7 +1308,14 @@ impl RagStore {
                 // Quality guard: when dense hits exist, prevent noisy single-word FTS5 OR matches
                 // from bypassing semantic relevance unless they satisfy multi-term lexical overlap.
                 if has_dense_hits
-                    && !passes_sparse_only_quality_guard(&item.chunk.content, &meaningful_terms)
+                    && !passes_sparse_only_quality_guard(
+                        &item.chunk.content,
+                        item.chunk
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.section_title.as_deref()),
+                        &meaningful_terms,
+                    )
                 {
                     continue;
                 }
@@ -1565,10 +1572,11 @@ struct AdjacentChunkRow {
     model_version: String,
 }
 
-/// Extracts meaningful alphanumeric query terms (`len >= 3`, excluding common glue words)
-/// for gating sparse-only FTS5 candidates when dense matches are already present.
+/// Extracts meaningful alphanumeric query terms (`len >= 3`, excluding common glue words
+/// and generic query meta-words when specific domain terms exist) for gating sparse-only
+/// FTS5 candidates when dense matches are already present.
 fn extract_meaningful_sparse_guard_terms(query_text: &str) -> Vec<String> {
-    let mut terms: Vec<String> =
+    let base_terms: Vec<String> =
         crate::utils::text::OryxTextMatcher::tokenize_alphanumeric_words(query_text)
             .into_iter()
             .filter(|w| {
@@ -1601,25 +1609,78 @@ fn extract_meaningful_sparse_guard_terms(query_text: &str) -> Vec<String> {
                     )
             })
             .collect();
+
+    let specific_terms: Vec<String> = base_terms
+        .iter()
+        .filter(|w| !crate::scenario::guards::GENERIC_QUERY_META_WORDS.contains(&w.as_str()))
+        .cloned()
+        .collect();
+
+    let mut terms = if specific_terms.is_empty() {
+        base_terms
+    } else {
+        specific_terms
+    };
     terms.sort();
     terms.dedup();
     terms
 }
 
-/// Returns `true` when `content` matches enough meaningful query terms (`>= min(2, terms.len())`)
-/// to justify admitting a sparse-only hit alongside existing dense hits.
-fn passes_sparse_only_quality_guard(content: &str, meaningful_terms: &[String]) -> bool {
+/// Checks whether a sparse query term matches `content_words` directly, via simple plural/singular,
+/// or via concise financial synonym equivalence.
+fn sparse_term_matches_words(
+    term: &str,
+    content_words: &std::collections::HashSet<String>,
+) -> bool {
+    if content_words.contains(term) {
+        return true;
+    }
+    if term.ends_with('s') && term.len() > 4 && content_words.contains(&term[..term.len() - 1]) {
+        return true;
+    }
+    if !term.ends_with('s') && content_words.contains(&format!("{term}s")) {
+        return true;
+    }
+    let synonyms: &[&str] = match term {
+        "revenue" | "revenues" => &[
+            "revenue", "revenues", "sales", "turnover", "arr", "mrr", "income",
+        ],
+        "profit" | "profits" | "earnings" => &[
+            "profit", "profits", "ebitda", "margin", "margins", "earnings",
+        ],
+        "margin" | "margins" => &["margin", "margins", "ebitda", "profit", "gross"],
+        "cost" | "costs" | "expense" | "expenses" => &[
+            "cost", "costs", "expense", "expenses", "opex", "cogs", "burn",
+        ],
+        _ => &[],
+    };
+    synonyms.iter().any(|&syn| content_words.contains(syn))
+}
+
+/// Returns `true` when `content` (plus optional `section_title`) matches enough meaningful query
+/// terms (`>= min(2, terms.len())`) to justify admitting a sparse-only hit alongside existing
+/// dense hits.
+fn passes_sparse_only_quality_guard(
+    content: &str,
+    section_title: Option<&str>,
+    meaningful_terms: &[String],
+) -> bool {
     if meaningful_terms.is_empty() {
         return false;
     }
-    let content_words: std::collections::HashSet<String> =
+    // ARCH: ARCHITECTURE.md §3.2 — Include `section_title` tokens so distant tabular sections
+    // (e.g. "Revenue Breakdown" on p.8) pass the sparse guard alongside p.1 prose hits.
+    let mut content_words: std::collections::HashSet<String> =
         crate::utils::text::OryxTextMatcher::tokenize_alphanumeric_words(content)
             .into_iter()
             .collect();
+    if let Some(sec) = section_title.map(str::trim).filter(|s| !s.is_empty()) {
+        content_words.extend(crate::utils::text::OryxTextMatcher::tokenize_alphanumeric_words(sec));
+    }
     let required = meaningful_terms.len().min(2);
     let matches = meaningful_terms
         .iter()
-        .filter(|t| content_words.contains(t.as_str()))
+        .filter(|t| sparse_term_matches_words(t.as_str(), &content_words))
         .count();
     matches >= required
 }

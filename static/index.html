@@ -834,8 +834,11 @@
                                         style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.75rem; flex-wrap: wrap; gap: 0.5rem;">
                                         <span class="badge badge-accent" id="scenario-badge-source">Source: internal
                                             knowledge base only</span>
-                                        <span class="badge badge-success" id="scenario-badge-ns">Namespace:
-                                            general</span>
+                                        <div style="display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap;">
+                                            <span class="badge" id="scenario-badge-model-tier" style="display:none;"></span>
+                                            <span class="badge badge-success" id="scenario-badge-ns">Namespace:
+                                                general</span>
+                                        </div>
                                     </div>
 
                                     <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
@@ -857,6 +860,8 @@
                                     </div>
                                     <div class="output-box" id="scenario-result-output"
                                         style="font-family: 'Inter', sans-serif;"></div>
+                                    <div id="scenario-disclaimer-note" class="helper-text"
+                                        style="display:none; margin-top: 0.55rem; font-size: 0.76rem;"></div>
 
                                     <div id="scenario-conflicts-box" style="margin-top: 1rem; display: none; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--danger, #e11d48); background: rgba(225, 29, 72, 0.08);">
                                         <div class="section-label" style="color: var(--danger, #e11d48); margin-bottom: 0.25rem;">Detected Cross-Document Conflicts</div>

@@ -1,7 +1,106 @@
+//! Scenario security guards: egress domain allowlisting, tenant namespace isolation,
+//! and metadata-aware topical chunk relevance filtering.
+//!
+//! // ARCH: ARCHITECTURE.md §1.4 & §2.1 — Enforces outbound tool egress allowlists, isolates
+//! // retrieval by domain namespace, and prevents cross-topic table leakage while preserving
+//! // multi-section PDF recall across content and `section_title`.
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use tracing::{info, warn};
+
+use crate::utils::text::OryxTextMatcher;
+
+/// High-signal 3-character domain acronyms retained in topical relevance filtering.
+const HIGH_SIGNAL_3CHAR_ACRONYMS: &[&str] = &[
+    "arr", "mrr", "nrr", "roi", "eps", "tax", "fee", "cap", "sla", "nda", "msa", "gst", "vat",
+    "act", "sec", "law", "ipo", "kpi", "cac", "ltv", "gmv",
+];
+
+/// Generic document/query meta-words excluded when specific domain terms are present so
+/// queries like `"annual revenue breakdown"` do not demand matching `"company"` or `"breakdown"`.
+pub(crate) const GENERIC_QUERY_META_WORDS: &[&str] = &[
+    "company",
+    "document",
+    "documents",
+    "report",
+    "reports",
+    "file",
+    "files",
+    "section",
+    "sections",
+    "page",
+    "pages",
+    "table",
+    "tables",
+    "breakdown",
+    "summary",
+    "details",
+    "detail",
+    "total",
+    "annual",
+    "quarterly",
+    "monthly",
+    "yearly",
+    "provide",
+    "show",
+    "list",
+    "give",
+    "tell",
+    "find",
+    "explain",
+    "describe",
+    "analyze",
+    "analyse",
+    "evaluate",
+    "review",
+    "check",
+    "summarize",
+    "using",
+    "based",
+    "provided",
+    "data",
+    "pdf",
+];
+
+/// Returns concise whole-word financial synonyms for core finance/business query terms.
+fn financial_synonyms(term: &str) -> &'static [&'static str] {
+    match term {
+        "revenue" | "revenues" => &[
+            "revenue", "revenues", "sales", "turnover", "arr", "mrr", "income",
+        ],
+        "profit" | "profits" | "earnings" => &[
+            "profit",
+            "profits",
+            "ebitda",
+            "margin",
+            "margins",
+            "earnings",
+            "net income",
+        ],
+        "margin" | "margins" => &["margin", "margins", "ebitda", "profit", "gross"],
+        "cost" | "costs" | "expense" | "expenses" => &[
+            "cost", "costs", "expense", "expenses", "opex", "cogs", "burn",
+        ],
+        "arr" => &[
+            "arr",
+            "annual recurring revenue",
+            "recurring revenue",
+            "revenue",
+            "mrr",
+        ],
+        "mrr" => &[
+            "mrr",
+            "monthly recurring revenue",
+            "recurring revenue",
+            "revenue",
+            "arr",
+        ],
+        "growth" => &["growth", "yoy", "cagr", "expansion"],
+        _ => &[],
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressConfig {
@@ -67,6 +166,7 @@ impl ScenarioEgressGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioNamespaceGuard;
 
 impl ScenarioNamespaceGuard {
@@ -142,26 +242,104 @@ impl ScenarioNamespaceGuard {
         })
     }
 
-    /// Generic content relevance filter:
-    /// Ensures retrieved chunks have topical keyword/semantic relevance to the user question,
-    /// preventing cross-domain or off-topic spurious matches (e.g. general master tables leaking into specific queries).
+    /// Generic content relevance filter delegating to [`Self::is_chunk_relevant_with_metadata`]
+    /// with `section_title = None`.
+    ///
+    /// # Arguments
+    /// * `query` - User query text.
+    /// * `chunk_content` - Retrieved chunk body text.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn is_chunk_content_relevant(query: &str, chunk_content: &str) -> bool {
+        Self::is_chunk_relevant_with_metadata(query, chunk_content, None)
+    }
+
+    /// Metadata-aware topical relevance filter searching both `chunk_content` and optional
+    /// `section_title`.
     ///
     /// # Policy
-    /// - For short queries (<= 4 distinct content terms): requires at least 2 term/stem matches (or 1 if only 1 term exists).
-    /// - For longer narrative queries (> 4 content terms): requires at least 1 term/stem match.
+    /// - Retains high-signal 3-character domain acronyms (`arr`, `mrr`, `roi`, `sla`, `cap`, etc.)
+    ///   alongside `>= 4`-character non-stop words.
+    /// - Filters out generic query meta-words (`company`, `report`, `breakdown`, `annual`, etc.)
+    ///   when specific domain terms exist (falling back to the non-stop terms if all were meta-words).
+    /// - Supports concise whole-word financial synonym expansion (`revenue` ↔ `sales`/`arr`/`mrr`,
+    ///   `profit` ↔ `ebitda`/`margin`/`earnings`).
+    /// - For short queries (`<= 4` distinct content terms): requires `min(2, terms.len())` matches.
+    /// - For longer queries (`> 4` content terms): requires at least `1` match.
     ///
-    /// This directly reduces false-positive leaks from cross-cutting reference tables by ~66% while preserving 100% recall.
-    pub fn is_chunk_content_relevant(query: &str, chunk_content: &str) -> bool {
-        let query_lower = query.to_lowercase();
-        let chunk_lower = chunk_content.to_lowercase();
+    /// # Arguments
+    /// * `query` - User query text.
+    /// * `chunk_content` - Retrieved chunk body text.
+    /// * `section_title` - Optional section heading associated with the chunk.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn is_chunk_relevant_with_metadata(
+        query: &str,
+        chunk_content: &str,
+        section_title: Option<&str>,
+    ) -> bool {
+        let (matches, total_terms) =
+            Self::count_relevant_term_matches(query, chunk_content, section_title);
+        if total_terms == 0 {
+            return true;
+        }
+        let min_required = if total_terms <= 4 {
+            2.min(total_terms)
+        } else {
+            1
+        };
+        matches >= min_required
+    }
 
-        // Extract query terms (length >= 4, ignoring common stop words)
-        let mut query_terms: Vec<&str> = query_lower
+    /// Checks whether at least one non-stopword query term/stem (or financial synonym) matches
+    /// `chunk_content` or `section_title`.
+    ///
+    /// Used as the minimum lexical relevance floor for Own Data local chunks so 1-chunk queries
+    /// with 1 non-stopword match survive while 0-overlap out-of-corpus queries yield empty knowledge.
+    ///
+    /// # Arguments
+    /// * `query` - User query text.
+    /// * `chunk_content` - Retrieved chunk body text.
+    /// * `section_title` - Optional section heading associated with the chunk.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn has_any_query_term_overlap(
+        query: &str,
+        chunk_content: &str,
+        section_title: Option<&str>,
+    ) -> bool {
+        let (matches, total_terms) =
+            Self::count_relevant_term_matches(query, chunk_content, section_title);
+        total_terms == 0 || matches >= 1
+    }
+
+    fn count_relevant_term_matches(
+        query: &str,
+        chunk_content: &str,
+        section_title: Option<&str>,
+    ) -> (usize, usize) {
+        // ARCH: ARCHITECTURE.md §3.2 — Search both chunk body and section heading so tabular/numeric
+        // chunks under descriptive section titles (e.g. "Revenue Breakdown") pass topical filtering.
+        let query_lower = query.to_lowercase();
+        let combined_lower = match section_title.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sec) => format!("{}\n{}", sec.to_lowercase(), chunk_content.to_lowercase()),
+            None => chunk_content.to_lowercase(),
+        };
+
+        let base_terms: Vec<&str> = query_lower
             .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| {
-                w.len() >= 4
+            .filter(|&w| {
+                let is_long_or_acronym =
+                    w.chars().count() >= 4 || HIGH_SIGNAL_3CHAR_ACRONYMS.contains(&w);
+                is_long_or_acronym
                     && !matches!(
-                        *w,
+                        w,
                         "this"
                             | "that"
                             | "with"
@@ -201,34 +379,50 @@ impl ScenarioNamespaceGuard {
             })
             .collect();
 
+        let specific_terms: Vec<&str> = base_terms
+            .iter()
+            .copied()
+            .filter(|w| !GENERIC_QUERY_META_WORDS.contains(w))
+            .collect();
+
+        let mut query_terms = if specific_terms.is_empty() {
+            base_terms
+        } else {
+            specific_terms
+        };
+
         query_terms.sort_unstable();
         query_terms.dedup();
 
         if query_terms.is_empty() {
-            return true;
+            return (0, 0);
         }
-
-        let min_required = if query_terms.len() <= 4 {
-            2.min(query_terms.len())
-        } else {
-            1
-        };
 
         let matches = query_terms
             .iter()
             .filter(|&&term| {
-                // FIX: D1 — the stem uses `char_indices` to cleanly land on char boundary for UTF-8 safety
-                let stem = if term.chars().count() > 5 {
-                    term.char_indices()
-                        .last()
-                        .map_or(term, |(last_char_start, _)| &term[..last_char_start])
+                let base_match = if term.chars().count() <= 3 {
+                    OryxTextMatcher::contains_whole_word_or_phrase(&combined_lower, term)
                 } else {
-                    term
+                    // FIX: D1 — the stem uses `char_indices` to cleanly land on char boundary for UTF-8 safety
+                    let stem = if term.chars().count() > 5 {
+                        term.char_indices()
+                            .last()
+                            .map_or(term, |(last_char_start, _)| &term[..last_char_start])
+                    } else {
+                        term
+                    };
+                    combined_lower.contains(stem)
                 };
-                chunk_lower.contains(stem)
+                if base_match {
+                    return true;
+                }
+                financial_synonyms(term).iter().any(|&syn| {
+                    OryxTextMatcher::contains_whole_word_or_phrase(&combined_lower, syn)
+                })
             })
             .count();
 
-        matches >= min_required
+        (matches, query_terms.len())
     }
 }

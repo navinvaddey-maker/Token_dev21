@@ -60,6 +60,18 @@ pub struct ScenarioResponse {
     /// 1-based turn counter within the active scenario continuation ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation_turn: Option<u32>,
+    /// Recommended execution model tier for orchestrator routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_model_tier: Option<String>,
+    /// Selection rationale explaining the recommended model tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tier_rationale: Option<String>,
+    /// Deterministically executed local tool outputs separated from `output_text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executed_tools: Vec<ExecutedToolResult>,
+    /// Domain-specific compliance disclaimer separated from `output_text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclaimer: Option<String>,
 }
 
 /// Deterministic query token analyzer for Scenario intake.
@@ -803,6 +815,10 @@ impl ScenarioOutputComposer {
                 conflicts: vec![],
                 ledger_id: None,
                 continuation_turn: None,
+                recommended_model_tier: None,
+                model_tier_rationale: None,
+                executed_tools: vec![],
+                disclaimer: None,
             };
         }
 
@@ -821,6 +837,10 @@ impl ScenarioOutputComposer {
             conflicts: built.conflict_strings,
             ledger_id: None,
             continuation_turn: None,
+            recommended_model_tier: Some(built.recommended_model_tier),
+            model_tier_rationale: Some(built.model_tier_rationale),
+            executed_tools: built.executed_tools,
+            disclaimer: (!built.disclaimer.is_empty()).then_some(built.disclaimer),
         }
     }
 
@@ -1016,6 +1036,10 @@ impl ScenarioRegularPipeline {
                 conflicts: vec![],
                 ledger_id: None,
                 continuation_turn: None,
+                recommended_model_tier: None,
+                model_tier_rationale: None,
+                executed_tools: vec![],
+                disclaimer: None,
             };
         }
 
@@ -1091,6 +1115,10 @@ impl ScenarioRegularPipeline {
             conflicts: conflict_strings,
             ledger_id: None,
             continuation_turn: None,
+            recommended_model_tier: None,
+            model_tier_rationale: None,
+            executed_tools: vec![],
+            disclaimer: None,
         }
     }
 }

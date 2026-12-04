@@ -5,8 +5,8 @@ Project      : token_compress_engine
 Stack        : Rust | Axum | SQLite → PostgreSQL (GAP-15 migration path)
 Scale        : Monolithic service, designed for millions of records
 Owner        : navinvaddey
-Version      : 3.11.0 (Boundary-Aware Generic RAG, Applicability-Aware Gap Engine, Modular ScenarioPromptBuilder & Unified [F#] Grounding Trust Loop)
-Last updated : 2026-12-03 by Antigravity
+Version      : 3.13.1 (Lean LLM-Ready Scenario RAG Prompt Contract & Multi-Section PDF Retrieval)
+Last updated : 2026-12-04 by Antigravity
 Status       : Single Canonical Source of Truth (consolidated from v1, v2, v3, and recent implementations)
 ```
 
@@ -669,4 +669,9 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
   Phase 3 Contextual Retrieval, Cross-Encoder Reranker, Adaptive Depth & Local Context Firewall (v3.13.0):
     - Phase 3A (`src/utils/chunker.rs`, `src/rag/{embeddings,ingest,local,retriever}.rs`, `src/scenario/router.rs`): Zero-LLM contextual embedding headers (`format_contextual_embedding_text`), opt-in offline-safe `OryxReranker` (`fastembed::TextRerank` `BGERerankerBase` with `top_k*3` over-fetch & sigmoid normalization), and `QueryComplexity`-adaptive `top_k` (`5`/`7`/`10`).
     - Phase 3B (`src/rag/firewall.rs`, `src/rag/mcp.rs`, `src/bin/rag.rs`): `OryxContextFirewall` with reversible local PII redaction (`[EMAIL_#]`, `[PHONE_#]`, `[SSN_#]`, non-restored `[SECRET_#]`), placeholder-preserving compression, deterministic Tier 1/2/3 model routing, and `verify_and_restore` with SHA-256 `VerificationCertificate`, exposed via `oryx-mcp` (`firewall_prepare`, `firewall_verify_restore`) and loopback HTTP (`POST /v1/firewall/prepare`, `POST /v1/firewall/verify-restore`).
+
+[2026-12-04] [Antigravity] ARCHITECTURE.md
+  Lean LLM-Ready Scenario RAG Prompt Contract & Multi-Section PDF Retrieval (v3.13.1):
+    - Prompt & Copy Hygiene (`src/scenario/{prompt_builder,pipeline,router}.rs`, `src/api/scenario.rs`, `static/{index.html,app.js}`): Removed orchestrator metadata (`# EXECUTED TOOL FINDINGS`, `# RECOMMENDED EXECUTION MODEL`, `# DISCLAIMER`, classifier telemetry) from `output_text` into structured `ScenarioResponse` fields (`recommended_model_tier`, `model_tier_rationale`, `executed_tools`, `disclaimer`) surfaced in UI badges/footer; added `sanitizePromptForLlmCopy` on Copy actions; replaced snowballing/mid-word prior context with word-boundary truncation (`<= 240` chars) and near-duplicate (`>= 0.80`) suppression.
+    - Multi-Section PDF Retrieval (`src/scenario/{guards,router}.rs`, `src/rag/{store,local}.rs`, `config/scenario/domains.json`, `static/local_vault.js`): Added `is_chunk_relevant_with_metadata` (content + `section_title`, 3-char domain acronyms, generic meta-word exclusion, financial synonyms), section-title BM25 indexing in `LocalIndexStore` and `OryxLocalVault`, single-PDF `diversityCap` fix + `±1` sibling stitching in `OryxLocalVault`, adaptive Own Data `top_k` (`6`/`8`), and calibrated `finance`/`business` `min_similarity` (`0.38`).
 ```

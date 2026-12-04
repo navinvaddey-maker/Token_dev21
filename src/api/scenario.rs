@@ -547,8 +547,10 @@ async fn prepare_scenario_ledger_turn(
             } else {
                 existing_snapshot.objective.trim()
             };
-            // ARCH: Bound prior_objective independently (<= 250 chars) without truncating current turn input.
-            let prior_objective: String = raw_prior.chars().take(250).collect();
+            // ARCH: Bound prior_objective on a word boundary (<= 240 chars) and store only the
+            // clean latest turn objective to prevent Turn 1 | Turn 2 | Turn 3 snowballing.
+            let prior_objective =
+                crate::scenario::prompt_builder::truncate_word_boundary(raw_prior, 240);
             let prior_constraints = collect_active_ledger_constraints(&existing_snapshot);
             let next_turn = next_ledger.advance_turn();
 
@@ -556,11 +558,8 @@ async fn prepare_scenario_ledger_turn(
 
             let q_trimmed = req.question.trim();
             if !q_trimmed.is_empty() {
-                next_ledger.objective = if prior_objective.is_empty() {
-                    q_trimmed.to_string()
-                } else {
-                    format!("{prior_objective} | {q_trimmed}")
-                };
+                next_ledger.objective =
+                    crate::scenario::prompt_builder::truncate_word_boundary(q_trimmed, 240);
             }
 
             let cont = crate::scenario::ScenarioContinuationContext {
@@ -580,7 +579,8 @@ async fn prepare_scenario_ledger_turn(
     let mut fresh =
         crate::npae::continuation::PromptStateLedger::new(uuid::Uuid::new_v4().to_string());
     fresh.advance_turn();
-    fresh.objective = req.question.trim().to_string();
+    fresh.objective =
+        crate::scenario::prompt_builder::truncate_word_boundary(req.question.trim(), 240);
     fresh.locked_axis = Some(crate::npae::continuation::LockedAxis {
         domain: current_domain_label,
         perspective: "practitioner".to_string(),

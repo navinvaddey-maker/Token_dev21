@@ -19,8 +19,8 @@ use super::pipeline::{
     ScenarioParser, ScenarioRegularPipeline, ScenarioResponse, ScenarioToolRouter,
 };
 use super::prompt_builder::{
-    classify_query_complexity, DetailLevelOverride, QueryComplexity, ScenarioContinuationContext,
-    ScenarioPromptInput,
+    classify_query_complexity, is_near_duplicate_objective, DetailLevelOverride, QueryComplexity,
+    ScenarioContinuationContext, ScenarioPromptInput,
 };
 use super::registry::{ScenarioDomainRegistry, ScenarioStyleRegistry};
 
@@ -425,9 +425,13 @@ impl ScenarioModeRouter {
                                 res.document_domain.as_deref(),
                                 Some(&res.document_filename),
                                 &permitted_ns,
-                            ) && ScenarioNamespaceGuard::is_chunk_content_relevant(
+                            ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
                                 question,
                                 &res.chunk.content,
+                                res.chunk
+                                    .metadata
+                                    .as_ref()
+                                    .and_then(|m| m.section_title.as_deref()),
                             )
                         };
 
@@ -640,9 +644,13 @@ impl ScenarioModeRouter {
                                 res.document_domain.as_deref(),
                                 Some(&res.document_filename),
                                 &permitted_ns,
-                            ) && ScenarioNamespaceGuard::is_chunk_content_relevant(
+                            ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
                                 question,
                                 &res.chunk.content,
+                                res.chunk
+                                    .metadata
+                                    .as_ref()
+                                    .and_then(|m| m.section_title.as_deref()),
                             )
                         };
 
@@ -691,7 +699,10 @@ impl ScenarioModeRouter {
 
                 let effective_regular_objective =
                     match (compressed_objective.as_deref(), continuation) {
-                        (Some(obj), Some(cont)) if !cont.prior_objective.trim().is_empty() => {
+                        (Some(obj), Some(cont))
+                            if !cont.prior_objective.trim().is_empty()
+                                && !is_near_duplicate_objective(&cont.prior_objective, obj) =>
+                        {
                             let mut parts = vec![format!(
                                 "[Prior Turn {} Context: {}]",
                                 cont.turn_number.saturating_sub(1).max(1),
@@ -706,7 +717,13 @@ impl ScenarioModeRouter {
                             parts.push(obj.to_string());
                             Some(parts.join(" "))
                         }
-                        (None, Some(cont)) if !cont.prior_objective.trim().is_empty() => {
+                        (None, Some(cont))
+                            if !cont.prior_objective.trim().is_empty()
+                                && !is_near_duplicate_objective(
+                                    &cont.prior_objective,
+                                    question.trim(),
+                                ) =>
+                        {
                             let mut parts = vec![format!(
                                 "[Prior Turn {} Context: {}]",
                                 cont.turn_number.saturating_sub(1).max(1),
@@ -721,6 +738,17 @@ impl ScenarioModeRouter {
                             parts.push(question.trim().to_string());
                             Some(parts.join(" "))
                         }
+                        (Some(obj), Some(cont)) if !cont.active_constraints.is_empty() => {
+                            Some(format!(
+                                "[Prior Constraints: {}] {obj}",
+                                cont.active_constraints.join("; ")
+                            ))
+                        }
+                        (None, Some(cont)) if !cont.active_constraints.is_empty() => Some(format!(
+                            "[Prior Constraints: {}] {}",
+                            cont.active_constraints.join("; "),
+                            question.trim()
+                        )),
                         (Some(obj), _) => Some(obj.to_string()),
                         (None, _) => None,
                     };
@@ -771,7 +799,7 @@ const fn adaptive_top_k_for_complexity(complexity: QueryComplexity) -> usize {
 }
 
 /// Applies deduplication, multi-document diversity, and topical relevance parity to Own Data
-/// local chunks while preserving the top candidate if relevance filtering would drop every chunk.
+/// local chunks while rejecting zero-overlap out-of-corpus chunks.
 fn prepare_own_local_chunks(
     question: &str,
     local_chunks: Vec<crate::types::RagChunk>,
@@ -779,7 +807,6 @@ fn prepare_own_local_chunks(
     if local_chunks.is_empty() {
         return local_chunks;
     }
-    let total = local_chunks.len();
     let indexed: Vec<(usize, crate::types::RagChunk)> =
         local_chunks.into_iter().enumerate().collect();
     let deduped: Vec<crate::types::RagChunk> = OryxTextChunker::deduplicate_and_diversify(
@@ -801,20 +828,34 @@ fn prepare_own_local_chunks(
     .map(|(_, c)| c)
     .collect();
 
-    if deduped.len() <= 1 || total <= 1 {
-        return deduped;
-    }
-
     let relevant: Vec<crate::types::RagChunk> = deduped
         .iter()
-        .filter(|c| ScenarioNamespaceGuard::is_chunk_content_relevant(question, &c.content))
+        .filter(|c| {
+            ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
+                question,
+                &c.content,
+                c.metadata.as_ref().and_then(|m| m.section_title.as_deref()),
+            )
+        })
         .cloned()
         .collect();
-    if relevant.is_empty() {
-        deduped.into_iter().take(1).collect()
-    } else {
-        relevant
+    if !relevant.is_empty() {
+        return relevant;
     }
+
+    // FIX: High #1 — When full topical threshold rejects all chunks, fall back strictly to
+    // chunks sharing >= 1 non-stopword query stem against content + section_title so 0-overlap
+    // negative queries yield `is_empty_knowledge: true` instead of returning unrelated chunks.
+    deduped
+        .into_iter()
+        .filter(|c| {
+            ScenarioNamespaceGuard::has_any_query_term_overlap(
+                question,
+                &c.content,
+                c.metadata.as_ref().and_then(|m| m.section_title.as_deref()),
+            )
+        })
+        .collect()
 }
 
 /// Extracts `# CONSTRAINTS:` lines produced by `orch.process()` after stripping untrusted XML blocks.

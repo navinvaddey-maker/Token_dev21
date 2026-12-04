@@ -1542,6 +1542,11 @@ class OryxLocalVaultEngine {
                         (lineTrim === lineTrim.toUpperCase() && lineTrim.length >= 4) ||
                         /^[A-Z][a-zA-Z0-9\s,\-_]{3,80}$/.test(lineTrim)) {
                         activeSectionTitle = lineTrim.replace(/^#+\s*/, '');
+                        currentSentences.push(lineTrim);
+                        currentWordCount += lineTrim.split(/\s+/).filter(Boolean).length;
+                        if (currentWordCount >= this.CHUNK_WORDS) {
+                            flushChunk();
+                        }
                         continue;
                     }
                 }
@@ -1585,6 +1590,43 @@ class OryxLocalVaultEngine {
     }
 
     /**
+     * Normalizes a token by stripping trailing 's' on words >= 5 chars except 'ss'/'us'/'is'.
+     */
+    _normalizeToken(tok) {
+        const s = String(tok || '').toLowerCase();
+        if (s.length >= 5 && s.endsWith('s') && !s.endsWith('ss') && !s.endsWith('us') && !s.endsWith('is')) {
+            return s.slice(0, -1);
+        }
+        return s;
+    }
+
+    /**
+     * Expands query tokens with lightweight financial synonyms.
+     */
+    _expandQueryTokens(tokens) {
+        const expanded = new Set();
+        for (const t of tokens) {
+            const norm = this._normalizeToken(t);
+            expanded.add(norm);
+            if (norm === 'revenue' || norm === 'revenues' || norm === 'sale' || norm === 'sales') {
+                expanded.add('revenue');
+                expanded.add('revenues');
+                expanded.add('sales');
+                expanded.add('income');
+                expanded.add('arr');
+                expanded.add('mrr');
+            } else if (norm === 'profit' || norm === 'profits' || norm === 'earnings' || norm === 'margin') {
+                expanded.add('profit');
+                expanded.add('profits');
+                expanded.add('margin');
+                expanded.add('ebitda');
+                expanded.add('earnings');
+            }
+        }
+        return Array.from(expanded);
+    }
+
+    /**
      * Runs BM25 (k1=1.5, b=0.75) + phrase & filename boost across indexed chunks.
      *
      * # Arguments
@@ -1614,14 +1656,24 @@ class OryxLocalVaultEngine {
         for (const rec of this.files.values()) {
             if (!allowedExts.has(String(rec.file_extension || '').toLowerCase())) continue;
             for (const c of (rec.chunks || [])) {
-                const tokens = this._tokenize(c.content);
+                const rawText = `${c.section_title ? c.section_title + ' ' : ''}${c.content}`;
+                const tokens = this._tokenize(rawText).map(t => this._normalizeToken(t));
                 if (tokens.length === 0) continue;
                 allChunks.push({ chunk: c, tokens });
             }
         }
 
-        const queryTokens = this._tokenize(queryStr);
-        const uniqueQueryTokens = Array.from(new Set(queryTokens));
+        const queryTokensRaw = this._tokenize(queryStr);
+        const expandedRaw = this._expandQueryTokens(queryTokensRaw);
+        const stopwords = new Set([
+            'the', 'and', 'for', 'with', 'that', 'this', 'from', 'what', 'which', 'when', 'where',
+            'how', 'who', 'is', 'are', 'was', 'were', 'be', 'been', 'to', 'of', 'in', 'on', 'at',
+            'by', 'as', 'or', 'an', 'it', 'its', 'can', 'will', 'has', 'have', 'do', 'does', 'did',
+            'about', 'into', 'over', 'after', 'also', 'would', 'could', 'should'
+        ]);
+        const nonStopTokens = expandedRaw.filter(t => !stopwords.has(this._normalizeToken(t)));
+        const uniqueQueryTokens = nonStopTokens.length > 0 ? nonStopTokens : expandedRaw;
+        const queryTokens = queryTokensRaw.map(t => this._normalizeToken(t));
         const queryLower = queryStr.toLowerCase();
 
         if (allChunks.length === 0 || uniqueQueryTokens.length === 0) {
@@ -1780,7 +1832,7 @@ class OryxLocalVaultEngine {
                 if (!addedAny) break;
                 round++;
             }
-        } else {
+        } else if (fileChunksMap.size >= 2) {
             for (const [file, fChunks] of fileChunksMap.entries()) {
                 fChunks.sort((a, b) => b.score - a.score);
                 const allowed = fChunks.slice(0, diversityCap);
@@ -1788,6 +1840,82 @@ class OryxLocalVaultEngine {
             }
             finalChunks.sort((a, b) => b.score - a.score);
             finalChunks = finalChunks.slice(0, clampedK);
+        } else {
+            for (const [file, fChunks] of fileChunksMap.entries()) {
+                fChunks.sort((a, b) => b.score - a.score);
+                finalChunks.push(...fChunks.slice(0, clampedK));
+            }
+            finalChunks.sort((a, b) => b.score - a.score);
+            finalChunks = finalChunks.slice(0, clampedK);
+        }
+
+        // Stitch boundary text for top 2 hits using clean sentence-level boundary deduplication (up to 380 words)
+        if (finalChunks.length > 0) {
+            const topHitsToStitch = finalChunks.slice(0, 2);
+            for (const hit of topHitsToStitch) {
+                const fileRec = this.files.get(hit.source_file);
+                if (!fileRec || !Array.isArray(fileRec.chunks)) continue;
+                const fileChunks = fileRec.chunks;
+                const targetIdx = Number(hit.chunk_index);
+                const targetSec = hit.section_title || null;
+
+                const prevSib = fileChunks.find(c => c && Number(c.chunk_index) === targetIdx - 1 && (c.section_title || null) === targetSec);
+                const nextSib = fileChunks.find(c => c && Number(c.chunk_index) === targetIdx + 1 && (c.section_title || null) === targetSec);
+
+                let currentContent = hit.content || '';
+                let wordCount = currentContent.split(/\s+/).filter(Boolean).length;
+
+                const getSentences = (text) => this._splitSentencesSafe(text).map(s => String(s || '').trim()).filter(Boolean);
+                const normSentence = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ');
+                const countWords = (text) => String(text || '').split(/\s+/).filter(Boolean).length;
+
+                let hitSentences = getSentences(currentContent);
+                let hitSentenceSet = new Set(hitSentences.map(normSentence));
+
+                if (prevSib && prevSib.content) {
+                    const prevSents = getSentences(prevSib.content);
+                    const nonDupPrev = [];
+                    for (const s of prevSents) {
+                        const ns = normSentence(s);
+                        if (!hitSentenceSet.has(ns) && !currentContent.toLowerCase().includes(ns)) {
+                            nonDupPrev.push(s);
+                        }
+                    }
+                    if (nonDupPrev.length > 0) {
+                        const snippet = nonDupPrev.join(' ');
+                        const extraWords = countWords(snippet);
+                        if (wordCount + extraWords <= 380) {
+                            currentContent = snippet + '\n\n' + currentContent;
+                            wordCount += extraWords;
+                            hitSentences = [...getSentences(snippet), ...hitSentences];
+                            hitSentenceSet = new Set(hitSentences.map(normSentence));
+                        }
+                    }
+                }
+
+                if (nextSib && nextSib.content) {
+                    const nextSents = getSentences(nextSib.content);
+                    const nonDupNext = [];
+                    for (const s of nextSents) {
+                        const ns = normSentence(s);
+                        if (!hitSentenceSet.has(ns) && !currentContent.toLowerCase().includes(ns)) {
+                            nonDupNext.push(s);
+                        }
+                    }
+                    if (nonDupNext.length > 0) {
+                        const snippet = nonDupNext.join(' ');
+                        const extraWords = countWords(snippet);
+                        if (wordCount + extraWords <= 380) {
+                            currentContent = currentContent + '\n\n' + snippet;
+                            wordCount += extraWords;
+                            hitSentences = [...hitSentences, ...getSentences(snippet)];
+                            hitSentenceSet = new Set(hitSentences.map(normSentence));
+                        }
+                    }
+                }
+
+                hit.content = currentContent;
+            }
         }
 
         const elapsed = Math.max(0, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));

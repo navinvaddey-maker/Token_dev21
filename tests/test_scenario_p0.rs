@@ -450,24 +450,48 @@ async fn d7_scenario_prompt_contract_has_actionable_prompt_structure() {
         "Missing constraints & gap section"
     );
     assert!(
-        out.contains("# 3. EXECUTED TOOL FINDINGS"),
-        "Missing executed tool findings section"
-    );
-    assert!(
-        out.contains("# 4. TARGET RESPONSE SCHEMA CONTRACT"),
+        out.contains("# 3. TARGET RESPONSE SCHEMA CONTRACT"),
         "Missing target schema section"
     );
     assert!(
-        out.contains("# 5. RECOMMENDED EXECUTION MODEL"),
-        "Missing recommended execution model section"
+        !out.contains("EXECUTED TOOL FINDINGS"),
+        "Executed tool findings must be separated out of output_text"
     );
     assert!(
-        out.contains("Model Tier:"),
-        "Missing model tier classification"
+        !out.contains("RECOMMENDED EXECUTION MODEL"),
+        "Recommended execution model must be separated out of output_text"
     );
     assert!(
-        out.contains("# 6. DISCLAIMER"),
-        "Missing compliance disclaimer section"
+        !out.contains("Model Tier:"),
+        "Model Tier telemetry must be separated out of output_text"
+    );
+    assert!(
+        !out.contains("Complexity:"),
+        "Complexity telemetry line must be removed from output_text"
+    );
+    assert!(
+        !out.contains("DISCLAIMER:"),
+        "Compliance disclaimer must be separated out of output_text"
+    );
+    assert!(
+        !resp.executed_tools.is_empty(),
+        "ScenarioResponse.executed_tools must carry executed tool metadata"
+    );
+    assert!(
+        resp.recommended_model_tier
+            .as_deref()
+            .is_some_and(|t| t.contains("Tier")),
+        "ScenarioResponse.recommended_model_tier must be populated"
+    );
+    assert!(
+        resp.model_tier_rationale.is_some(),
+        "ScenarioResponse.model_tier_rationale must be populated"
+    );
+    assert!(
+        resp.disclaimer
+            .as_deref()
+            .is_some_and(|d| d.contains("DISCLAIMER:")),
+        "ScenarioResponse.disclaimer must be populated"
     );
     assert!(
         out.contains("# USER SCENARIO OBJECTIVE"),

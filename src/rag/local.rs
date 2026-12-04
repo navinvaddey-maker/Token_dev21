@@ -576,9 +576,17 @@ impl LocalIndexStore {
             });
         }
 
+        // ARCH: ARCHITECTURE.md §2.1 & §3.2 — Include section_title in BM25 lexical tokens so
+        // tabular chunks under headings like "Revenue Breakdown" score cleanly alongside prose.
         let doc_tokens: Vec<Vec<String>> = candidates
             .iter()
-            .map(|(_, chunk)| tokenize_terms(&chunk.content))
+            .map(|(_, chunk)| {
+                let mut tokens = tokenize_terms(&chunk.content);
+                if let Some(sec) = chunk.section_title.as_deref() {
+                    tokens.extend(tokenize_terms(sec));
+                }
+                tokens
+            })
             .collect();
 
         // FIX: C2 — never compare cosine similarity across incompatible vector spaces.
@@ -1168,6 +1176,58 @@ fn tokenize_terms(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Returns `true` if `term` is a common English stopword that should not drive BM25 matches.
+fn is_bm25_stopword(term: &str) -> bool {
+    matches!(
+        term,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "what"
+            | "which"
+            | "when"
+            | "where"
+            | "how"
+            | "who"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "as"
+            | "or"
+            | "an"
+            | "it"
+            | "its"
+            | "can"
+            | "will"
+            | "has"
+            | "have"
+            | "do"
+            | "does"
+            | "did"
+            | "about"
+            | "into"
+            | "over"
+            | "after"
+            | "also"
+            | "would"
+            | "could"
+            | "should"
+    )
+}
+
 /// Computes BM25 lexical relevance scores for each tokenized candidate document.
 fn score_bm25(query_terms: &[String], docs: &[Vec<String>]) -> Vec<f32> {
     let n = docs.len();
@@ -1180,8 +1240,18 @@ fn score_bm25(query_terms: &[String], docs: &[Vec<String>]) -> Vec<f32> {
     let k1: f32 = 1.5;
     let b: f32 = 0.75;
 
-    // Deduplicate query terms so repeated query words don't inflate IDF.
-    let mut unique_query: Vec<&str> = query_terms.iter().map(|s| s.as_str()).collect();
+    // FIX: High #1 — Strip common English stopwords from BM25 query terms (falling back to
+    // unfiltered terms only if all query tokens were stopwords) so negative queries score 0.0.
+    let non_stop_query: Vec<&str> = query_terms
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !is_bm25_stopword(t))
+        .collect();
+    let mut unique_query: Vec<&str> = if non_stop_query.is_empty() {
+        query_terms.iter().map(String::as_str).collect()
+    } else {
+        non_stop_query
+    };
     unique_query.sort_unstable();
     unique_query.dedup();
 
@@ -1647,5 +1717,20 @@ mod tests {
         assert!(loaded.files.contains_key("brief.md"));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn score_bm25_filters_stopwords_and_scores_zero_on_off_topic_query() {
+        let query_terms = tokenize_terms("What is the recipe for chicken biryani?");
+        let docs = vec![tokenize_terms(
+            "What is the company financial report for Q4 revenue and EBITDA margin?",
+        )];
+        let scores = score_bm25(&query_terms, &docs);
+        assert_eq!(scores.len(), 1);
+        assert!(
+            scores[0].abs() < f32::EPSILON,
+            "Off-topic query sharing only stopwords ('what', 'is', 'the', 'for') must score BM25 0.0, got {}",
+            scores[0]
+        );
     }
 }
