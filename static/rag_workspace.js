@@ -4,6 +4,7 @@
 const RagWorkspace = {
     docs: [],
     selectedDocIds: new Set(),
+    selectedLocalFiles: new Set(),
     pollTimer: null,
     dataSource: 'cloud', // 'cloud' | 'own' (mutually exclusive)
     localConnected: false,
@@ -98,6 +99,7 @@ const RagWorkspace = {
     async handleLogout() {
         this.docs = [];
         this.selectedDocIds.clear();
+        this.selectedLocalFiles.clear();
         this.localConnected = false;
         this.localHealth = null;
         if (this.pollTimer) {
@@ -219,6 +221,22 @@ const RagWorkspace = {
                 ? 'Desktop OS Folder'
                 : (vaultStatus.tier === 'opfs_folder' ? 'On-Device Private Folder' : 'Session Folder');
 
+            const files = vault ? vault.listFiles() : [];
+            const availableNames = new Set(files.map(f => f.source_file));
+            for (const selected of Array.from(this.selectedLocalFiles)) {
+                if (!availableNames.has(selected)) {
+                    this.selectedLocalFiles.delete(selected);
+                }
+            }
+            const updateLocalCounts = () => {
+                if (!countsEl) return;
+                if (this.selectedLocalFiles.size > 0) {
+                    countsEl.textContent = `${this.selectedLocalFiles.size} of ${vaultStatus.fileCount} selected · 100% On-Device`;
+                } else {
+                    countsEl.textContent = `${vaultStatus.fileCount} files · ${vaultStatus.chunkCount} chunks · 100% On-Device`;
+                }
+            };
+
             if (pill) {
                 pill.className = 'rag-status-pill status-ready';
                 pill.textContent = 'connected';
@@ -226,13 +244,10 @@ const RagWorkspace = {
             if (watchEl) {
                 watchEl.textContent = `Folder: ${vaultStatus.folderName || 'Oryx-Docs'} (${tierLabel})`;
             }
-            if (countsEl) {
-                countsEl.textContent = `${vaultStatus.fileCount} files · ${vaultStatus.chunkCount} chunks · 100% On-Device`;
-            }
+            updateLocalCounts();
 
             if (filesListEl && vault) {
                 filesListEl.innerHTML = '';
-                const files = vault.listFiles();
                 if (files.length === 0) {
                     const empty = document.createElement('div');
                     empty.className = 'rag-empty-note';
@@ -244,6 +259,21 @@ const RagWorkspace = {
                     for (const file of files) {
                         const row = document.createElement('div');
                         row.className = 'local-file-row';
+
+                        const label = document.createElement('label');
+                        label.className = 'local-file-label';
+                        label.style.cssText = 'display:flex;align-items:center;gap:0.45rem;flex:1;min-width:0;cursor:pointer;';
+
+                        const cb = document.createElement('input');
+                        cb.type = 'checkbox';
+                        cb.className = 'local-file-checkbox';
+                        cb.checked = this.selectedLocalFiles.has(file.source_file);
+                        cb.setAttribute('aria-label', `Select ${file.source_file}`);
+                        cb.addEventListener('change', () => {
+                            if (cb.checked) this.selectedLocalFiles.add(file.source_file);
+                            else this.selectedLocalFiles.delete(file.source_file);
+                            updateLocalCounts();
+                        });
 
                         const extBadge = document.createElement('span');
                         extBadge.className = 'local-file-ext';
@@ -264,8 +294,10 @@ const RagWorkspace = {
                         info.appendChild(nameEl);
                         info.appendChild(metaEl);
 
-                        row.appendChild(extBadge);
-                        row.appendChild(info);
+                        label.appendChild(cb);
+                        label.appendChild(extBadge);
+                        label.appendChild(info);
+                        row.appendChild(label);
 
                         if (vaultStatus.writable) {
                             const removeBtn = document.createElement('button');
@@ -369,6 +401,7 @@ const RagWorkspace = {
             const summary = caps.supportsOsFolder
                 ? await OryxLocalVault.createAndConnectOsFolder(cleanName)
                 : await OryxLocalVault.createAndConnectDeviceFolder(cleanName);
+            this.selectedLocalFiles.clear();
             this.renderOwnDataState();
             showToast(`Connected local folder "${summary.folderName}" (${summary.totalFiles} files indexed).`, 'success');
             return summary;
@@ -393,6 +426,7 @@ const RagWorkspace = {
         }
         try {
             const summary = await OryxLocalVault.connectExistingOsFolder();
+            this.selectedLocalFiles.clear();
             this.renderOwnDataState();
             showToast(`Connected folder "${summary.folderName}" (${summary.totalFiles} files indexed).`, 'success');
             return summary;
@@ -478,6 +512,7 @@ const RagWorkspace = {
         if (typeof OryxLocalVault === 'undefined') return null;
         try {
             await OryxLocalVault.removeFileFromFolder(sourceFile);
+            this.selectedLocalFiles.delete(sourceFile);
             this.renderOwnDataState();
             showToast(`Removed "${sourceFile}" from local index.`, 'success');
             return true;
@@ -491,6 +526,7 @@ const RagWorkspace = {
         if (typeof OryxLocalVault === 'undefined') return;
         try {
             await OryxLocalVault.disconnectFolder({ clearLocalData: false, preserveOsFiles: true });
+            this.selectedLocalFiles.clear();
             this.renderOwnDataState();
             showToast('Disconnected local folder.', 'success');
         } catch (err) {
@@ -678,6 +714,10 @@ const RagWorkspace = {
 
     getSelectedDocIds() {
         return Array.from(this.selectedDocIds);
+    },
+
+    getSelectedLocalFiles() {
+        return Array.from(this.selectedLocalFiles);
     },
 
     openVerifyModal() {

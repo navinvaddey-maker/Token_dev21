@@ -4595,7 +4595,10 @@ function buildScenarioCacheKey({ appMode, domainVal, styleVal, geoVal, question 
         const companionCount = (typeof RagWorkspace !== 'undefined' && RagWorkspace.localHealth?.indexed_files != null)
             ? String(RagWorkspace.localHealth.indexed_files)
             : '';
-        ownSig = `${folderName}|${vaultFiles.length}:${vaultFiles.join(',')}|${companionDir}:${companionCount}`;
+        const selectedLocal = (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getSelectedLocalFiles === 'function')
+            ? RagWorkspace.getSelectedLocalFiles().map(f => String(f || '')).sort().join(',')
+            : '';
+        ownSig = `${folderName}|${vaultFiles.length}:${vaultFiles.join(',')}|${companionDir}:${companionCount}|sel:${selectedLocal}`;
     }
     return JSON.stringify([
         userId,
@@ -4649,6 +4652,9 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         let localResp = null;
         const vaultAvailable = typeof OryxLocalVault !== 'undefined';
         const companionOnline = typeof RagWorkspace !== 'undefined' && Boolean(RagWorkspace.localConnected);
+        const selectedLocalFiles = (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getSelectedLocalFiles === 'function')
+            ? RagWorkspace.getSelectedLocalFiles()
+            : [];
 
         if (companionOnline) {
             try {
@@ -4657,6 +4663,10 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
                     top_k: localTopK,
                     file_extensions: ['.pdf', '.docx', '.txt', '.md'],
                 });
+                if (selectedLocalFiles.length > 0 && Array.isArray(localResp?.chunks)) {
+                    const selectedSet = new Set(selectedLocalFiles);
+                    localResp.chunks = localResp.chunks.filter(c => selectedSet.has(c.source_file));
+                }
                 if (typeof window !== 'undefined') {
                     window._lastOwnDataSourceLabel = 'Desktop ONNX Companion';
                 }
@@ -4667,6 +4677,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
                         query: question,
                         top_k: localTopK,
                         file_extensions: ['.pdf', '.docx', '.txt', '.md'],
+                        source_files: selectedLocalFiles,
                     });
                     if (typeof window !== 'undefined') {
                         window._lastOwnDataSourceLabel = `On-Device Folder (${OryxLocalVault.folderName || 'Oryx-Docs'})`;
@@ -4680,6 +4691,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
                 query: question,
                 top_k: localTopK,
                 file_extensions: ['.pdf', '.docx', '.txt', '.md'],
+                source_files: selectedLocalFiles,
             });
             if (typeof window !== 'undefined') {
                 window._lastOwnDataSourceLabel = `On-Device Folder (${OryxLocalVault.folderName || 'Oryx-Docs'})`;

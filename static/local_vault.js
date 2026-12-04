@@ -1633,11 +1633,12 @@ class OryxLocalVaultEngine {
      * * `params.query` - Search query string
      * * `params.top_k` - Maximum chunks to return (clamped to `1..=10`)
      * * `params.file_extensions` - Optional array of allowed extensions
+     * * `params.source_files` - Optional array of allowed `source_file` names
      *
      * # Returns
      * `{ status: 'ok', query, chunks, indexed_files, latency_ms, source_tier, folder_name }`
      */
-    async retrieve({ query, top_k = 5, file_extensions } = {}) {
+    async retrieve({ query, top_k = 5, file_extensions, source_files } = {}) {
         const t0 = typeof performance !== 'undefined' && typeof performance.now === 'function'
             ? performance.now()
             : Date.now();
@@ -1651,10 +1652,14 @@ class OryxLocalVaultEngine {
         const allowedExts = Array.isArray(file_extensions) && file_extensions.length > 0
             ? new Set(file_extensions.map(e => String(e || '').toLowerCase()))
             : new Set(this.SUPPORTED_EXTENSIONS);
+        const allowedFiles = Array.isArray(source_files) && source_files.length > 0
+            ? new Set(source_files.map(f => String(f || '')))
+            : null;
 
         const allChunks = [];
         for (const rec of this.files.values()) {
             if (!allowedExts.has(String(rec.file_extension || '').toLowerCase())) continue;
+            if (allowedFiles && !allowedFiles.has(rec.source_file)) continue;
             for (const c of (rec.chunks || [])) {
                 const rawText = `${c.section_title ? c.section_title + ' ' : ''}${c.content}`;
                 const tokens = this._tokenize(rawText).map(t => this._normalizeToken(t));
