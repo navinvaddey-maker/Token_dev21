@@ -865,8 +865,11 @@
 
                                     <!-- Evidence & Conflicts FIRST -->
                                     <div id="scenario-conflicts-box" style="margin-bottom: 0.85rem; display: none; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--danger, #e11d48); background: rgba(225, 29, 72, 0.08);">
-                                        <div class="section-label" style="color: var(--danger, #e11d48); margin-bottom: 0.25rem;">Detected Cross-Document Conflicts</div>
-                                        <ul id="scenario-conflicts-list" style="margin: 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--body-text);"></ul>
+                                        <div class="conflicts-header-row">
+                                            <div class="section-label" id="scenario-conflicts-title" style="color: var(--danger, #e11d48); margin: 0;">Detected Cross-Document Conflicts</div>
+                                            <button type="button" id="toggle-scenario-conflicts-btn" class="conflicts-toggle-btn" data-action="toggleScenarioConflicts" aria-expanded="false">Show</button>
+                                        </div>
+                                        <ul id="scenario-conflicts-list" style="display: none; margin: 0.45rem 0 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--body-text);"></ul>
                                     </div>
 
                                     <div id="scenario-citations-box" style="margin-bottom: 0.9rem; display: none;">

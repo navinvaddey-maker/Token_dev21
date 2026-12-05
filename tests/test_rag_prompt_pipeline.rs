@@ -780,8 +780,8 @@ async fn test_8_wave2_conflict_detection_and_verify_grounding_trust_loop() {
         "Numeric contradiction across 2 docs must be detected"
     );
     assert!(resp.conflicts[0].contains("[CONFLICT: F1 vs F2]"));
-    assert!(resp.output_text.contains("# DETECTED EVIDENCE CONFLICTS"));
-    assert!(resp.output_text.contains("[CONFLICT: F1 vs F2]"));
+    assert!(!resp.output_text.contains("# DETECTED EVIDENCE CONFLICTS"));
+    assert!(!resp.output_text.contains("[CONFLICT: F1 vs F2]"));
     assert!(resp.output_text.contains("Executable Verification Table"));
     assert_eq!(resp.grounding_facts.len(), 2);
 

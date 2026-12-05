@@ -1255,16 +1255,10 @@ fn render_regular_evidence_section(
     body.push_str(&context_xml);
     body.push_str("\n\n");
 
+    // ARCH: ARCHITECTURE.md §6.6 — Conflict metadata is surfaced in structured
+    // `ScenarioResponse.conflicts` UI controls rather than injected into the downstream LLM prompt.
     let conflict_strings = ScenarioPromptBuilder::format_evidence_conflicts(conflicts);
     ScenarioPromptBuilder::attach_conflict_ids(&mut evidence_items, &conflict_strings);
-
-    if !conflict_strings.is_empty() {
-        body.push_str("### Detected Evidence Conflicts\n");
-        for line in &conflict_strings {
-            let _ = writeln!(body, "- {line}");
-        }
-        body.push('\n');
-    }
 
     body.push_str("### Citations\n");
     if hide_sources {

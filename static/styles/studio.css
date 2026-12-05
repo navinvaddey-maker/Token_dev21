@@ -4259,3 +4259,39 @@ dialog.studio-dialog.cmd-palette-dialog {
     padding: 0.18rem 0.55rem;
     font-size: 0.72rem;
 }
+
+.conflicts-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+.conflicts-toggle-btn {
+    appearance: none;
+    cursor: pointer;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-block-size: 1.55rem;
+    padding: 0.14rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--danger, #e11d48);
+    background: rgba(225, 29, 72, 0.10);
+    border: 0.5px solid rgba(225, 29, 72, 0.32);
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.conflicts-toggle-btn:hover {
+    background: rgba(225, 29, 72, 0.18);
+    border-color: var(--danger, #e11d48);
+}
+
+.conflicts-toggle-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+}

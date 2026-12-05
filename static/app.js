@@ -4350,6 +4350,7 @@ function initStudioDeclarativeEvents() {
         selectScenarioEvidencePreset: (arg) => selectScenarioEvidencePreset(arg),
         toggleScenarioEvidenceExpand: (arg) => toggleScenarioEvidenceExpand(arg),
         toggleScenarioPromptPreview: () => toggleScenarioPromptPreview(),
+        toggleScenarioConflicts: () => toggleScenarioConflicts(),
         setHistoryModeFilter: (arg) => setHistoryModeFilter(arg),
         resetHistoryFilters: () => resetHistoryFilters(),
         openAuthModal: () => openAuthModal(),
@@ -4805,6 +4806,7 @@ const OryxPromptComposer = {
     _lastStandardRespRef: null,
     _lastDeepRespRef: null,
     previewExpanded: true,
+    conflictsExpanded: false,
     options: {
         include_evidence: true,
         hide_sources: false,
@@ -4820,6 +4822,7 @@ const OryxPromptComposer = {
         this._lastStandardRespRef = null;
         this._lastDeepRespRef = null;
         this.previewExpanded = true;
+        this.conflictsExpanded = false;
         this.options = {
             include_evidence: true,
             hide_sources: false,
@@ -4832,6 +4835,7 @@ const OryxPromptComposer = {
     initFromResponse(resp) {
         this.expandedIds.clear();
         this.selectedIds.clear();
+        this.conflictsExpanded = false;
         if (!resp) {
             this._lastStandardRespRef = null;
             this._standardSelectedIds.clear();
@@ -4859,6 +4863,7 @@ const OryxPromptComposer = {
             if (resp !== this._lastDeepRespRef) {
                 this.expandedIds.clear();
                 this.selectedIds.clear();
+                this.conflictsExpanded = false;
                 const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
                 items.forEach(it => {
                     if (it && it.id != null) {
@@ -4934,15 +4939,8 @@ const OryxPromptComposer = {
             }).join('\n')}\n</context>`
             : '';
 
-        const checkedIds = new Set(checkedItems.map(it => String(it.id)));
-        const activeConflicts = (hasEvidence && Array.isArray(resp.conflicts))
-            ? resp.conflicts.filter(line => {
-                const refs = String(line || '').match(/\[?(F\d+)\]?/g) || [];
-                if (refs.length === 0) return true;
-                return refs.every(r => checkedIds.has(r.replace(/[\[\]]/g, '')));
-            })
-            : [];
-
+        // ARCH: ARCHITECTURE.md §6.6 — Conflict metadata is surfaced in the collapsible UI banner
+        // and card badges from `resp.conflicts`, not injected into the assembled LLM prompt.
         const effectiveRules = (!hasEvidence && sec.system_rules)
             ? stripEvidenceDirectives(sec.system_rules)
             : String(sec.system_rules || '').trim();
@@ -4964,9 +4962,6 @@ const OryxPromptComposer = {
             parts.push(`### Objective\n${String(sec.objective || '').trim()}`);
             if (hasEvidence) {
                 parts.push(contextXml);
-                if (activeConflicts.length > 0) {
-                    parts.push(`### Detected Evidence Conflicts\n${activeConflicts.map(c => `- ${c}`).join('\n')}`);
-                }
                 const citLines = checkedItems.map(it => {
                     if (this.options.hide_sources) return `- [${it.id}]: [Source hidden]`;
                     const matchingCit = Array.isArray(resp.citations)
@@ -4996,9 +4991,6 @@ const OryxPromptComposer = {
         userParts.push(`${hasEvidence ? '# USER SCENARIO OBJECTIVE' : '# OBJECTIVE'}\n${String(sec.objective || '').trim()}`);
         if (hasEvidence) {
             userParts.push(`# VERIFIED GROUNDING EVIDENCE\n${contextXml}`);
-            if (activeConflicts.length > 0) {
-                userParts.push(`# DETECTED EVIDENCE CONFLICTS\n${activeConflicts.map(c => `- ${c}`).join('\n')}`);
-            }
             userParts.push('# TASK\nRespond per the Target Response Schema Contract using only cited [F#] facts.');
         } else if (this.options.include_format && effectiveFormat) {
             userParts.push('# TASK\nRespond per the Target Response Schema Contract based on the objective.');
@@ -5279,14 +5271,28 @@ function syncScenarioPreviewVisibilityUi() {
     }
 }
 
-function renderScenarioEvidenceCards(resp) {
-    const toolbar = document.getElementById('scenario-evidence-toolbar');
-    const summaryEl = document.getElementById('scenario-evidence-summary');
-    const cardsEl = document.getElementById('scenario-evidence-cards');
-    const citList = document.getElementById('scenario-citations-list');
-    const citBox = document.getElementById('scenario-citations-box');
-    const warnEl = document.getElementById('scenario-empty-selection-warn');
+function syncScenarioConflictsVisibilityUi(resp) {
+    const activeResp = resp || (typeof window !== 'undefined' ? window._lastScenarioResult : null);
+    const count = Array.isArray(activeResp?.conflicts) ? activeResp.conflicts.length : 0;
+    const titleEl = document.getElementById('scenario-conflicts-title');
+    const btn = document.getElementById('toggle-scenario-conflicts-btn');
+    const listEl = document.getElementById('scenario-conflicts-list');
+    const expanded = Boolean(OryxPromptComposer.conflictsExpanded);
+    if (titleEl) {
+        titleEl.textContent = `Detected Cross-Document Conflicts (${count})`;
+    }
+    if (btn) {
+        btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        btn.textContent = expanded ? 'Hide' : 'Show';
+    }
+    if (listEl) {
+        listEl.style.display = expanded ? '' : 'none';
+    }
+}
 
+function syncScenarioEvidenceSummaryAndWarn(resp) {
+    const summaryEl = document.getElementById('scenario-evidence-summary');
+    const warnEl = document.getElementById('scenario-empty-selection-warn');
     const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
     const totalCount = items.length;
     const selectedCount = items.filter(it => it && OryxPromptComposer.selectedIds.has(String(it.id))).length;
@@ -5304,6 +5310,44 @@ function renderScenarioEvidenceCards(resp) {
         const showWarn = totalCount > 0 && OryxPromptComposer.options.include_evidence && selectedCount === 0;
         warnEl.style.display = showWarn ? 'block' : 'none';
     }
+}
+
+function syncScenarioEvidenceCardsInPlace(resp) {
+    const cardsEl = document.getElementById('scenario-evidence-cards');
+    const includeEv = Boolean(OryxPromptComposer.options.include_evidence);
+    if (cardsEl) {
+        const cards = cardsEl.querySelectorAll('.evidence-card');
+        cards.forEach(card => {
+            const factId = card.getAttribute('data-fact-id') || '';
+            const isEffectivelyChecked = includeEv && OryxPromptComposer.selectedIds.has(factId);
+            card.classList.toggle('evidence-card--unchecked', !isEffectivelyChecked);
+            const cb = card.querySelector('input.evidence-card-checkbox');
+            if (cb) {
+                cb.checked = isEffectivelyChecked;
+            }
+        });
+    }
+    syncScenarioEvidenceSummaryAndWarn(resp);
+}
+
+function refreshScenarioPromptOutput(resp) {
+    syncScenarioSectionTogglesUi(resp);
+    const output = document.getElementById('scenario-result-output');
+    if (output) {
+        output.textContent = OryxPromptComposer.assemblePrompt(resp);
+    }
+    syncScenarioPreviewVisibilityUi();
+}
+
+function renderScenarioEvidenceCards(resp) {
+    const toolbar = document.getElementById('scenario-evidence-toolbar');
+    const cardsEl = document.getElementById('scenario-evidence-cards');
+    const citList = document.getElementById('scenario-citations-list');
+    const citBox = document.getElementById('scenario-citations-box');
+
+    const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
+    const totalCount = items.length;
+    syncScenarioEvidenceSummaryAndWarn(resp);
 
     if (totalCount > 0) {
         if (citBox) citBox.style.display = 'block';
@@ -5318,7 +5362,7 @@ function renderScenarioEvidenceCards(resp) {
             const hideSources = Boolean(OryxPromptComposer.options.hide_sources);
             cardsEl.innerHTML = items.map((item, idx) => {
                 const factId = String(item?.id || `F${idx + 1}`);
-                const isChecked = OryxPromptComposer.selectedIds.has(factId);
+                const isEffectivelyChecked = Boolean(OryxPromptComposer.options.include_evidence) && OryxPromptComposer.selectedIds.has(factId);
                 const isExpanded = OryxPromptComposer.expandedIds.has(factId);
                 const filename = String(item?.filename || `Doc-${idx + 1}`);
                 const pageNum = item?.page_number != null ? item.page_number : 1;
@@ -5333,10 +5377,10 @@ function renderScenarioEvidenceCards(resp) {
                 const highlightedSnippet = OryxPromptComposer.highlightTermsSafe(escapedSnippet, query);
                 const safeFactId = escapeHtml(factId);
 
-                return `<div class="evidence-card${isChecked ? '' : ' evidence-card--unchecked'}" data-fact-id="${safeFactId}">
+                return `<div class="evidence-card${isEffectivelyChecked ? '' : ' evidence-card--unchecked'}" data-fact-id="${safeFactId}">
                     <div class="evidence-card-header">
                         <label class="evidence-card-check">
-                            <input type="checkbox" class="evidence-card-checkbox" data-change="toggleScenarioEvidenceCard" data-arg="${safeFactId}" aria-label="Include ${safeFactId}"${isChecked ? ' checked' : ''}>
+                            <input type="checkbox" class="evidence-card-checkbox" data-change="toggleScenarioEvidenceCard" data-arg="${safeFactId}" aria-label="Include ${safeFactId}"${isEffectivelyChecked ? ' checked' : ''}>
                             <span class="evidence-fact-badge">[${safeFactId}]</span>
                         </label>
                         <span class="evidence-filename" title="${escapeHtml(filename)}">${escapeHtml(filename)}</span>
@@ -5380,12 +5424,7 @@ function refreshScenarioComposedOutput() {
     const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
     if (!resp) return;
     renderScenarioEvidenceCards(resp);
-    syncScenarioSectionTogglesUi(resp);
-    const output = document.getElementById('scenario-result-output');
-    if (output) {
-        output.textContent = OryxPromptComposer.assemblePrompt(resp);
-    }
-    syncScenarioPreviewVisibilityUi();
+    refreshScenarioPromptOutput(resp);
 }
 
 function toggleScenarioEvidenceCard(factId, isChecked) {
@@ -5393,13 +5432,19 @@ function toggleScenarioEvidenceCard(factId, isChecked) {
         if (!factId) return;
         const idStr = String(factId);
         if (isChecked) {
+            if (!OryxPromptComposer.options.include_evidence) {
+                OryxPromptComposer.options.include_evidence = true;
+            }
             OryxPromptComposer.selectedIds.add(idStr);
         } else {
             OryxPromptComposer.selectedIds.delete(idStr);
         }
         const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
         OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
-        refreshScenarioComposedOutput();
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        if (!resp) return;
+        syncScenarioEvidenceCardsInPlace(resp);
+        refreshScenarioPromptOutput(resp);
     } catch (err) {
         console.error('[Scenario] Failed to toggle evidence card:', err);
         showToast('Failed to update evidence selection: ' + (err?.message || 'Unknown error'), 'error');
@@ -5411,10 +5456,12 @@ function selectScenarioEvidencePreset(preset) {
         const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
         const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
         if (preset === 'high') {
+            OryxPromptComposer.options.include_evidence = true;
             OryxPromptComposer.selectedIds = new Set(
                 items.filter(it => it && it.relevance_tier === 'high' && it.id != null).map(it => String(it.id))
             );
         } else if (preset === 'all') {
+            OryxPromptComposer.options.include_evidence = true;
             OryxPromptComposer.selectedIds = new Set(
                 items.filter(it => it && it.id != null).map(it => String(it.id))
             );
@@ -5423,7 +5470,14 @@ function selectScenarioEvidencePreset(preset) {
         }
         const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
         OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
-        refreshScenarioComposedOutput();
+        if (!resp) return;
+        const cardsEl = document.getElementById('scenario-evidence-cards');
+        if (cardsEl && cardsEl.querySelectorAll('.evidence-card').length === items.length) {
+            syncScenarioEvidenceCardsInPlace(resp);
+            refreshScenarioPromptOutput(resp);
+        } else {
+            refreshScenarioComposedOutput();
+        }
     } catch (err) {
         console.error('[Scenario] Failed to apply evidence preset:', err);
         showToast('Failed to update evidence preset: ' + (err?.message || 'Unknown error'), 'error');
@@ -5451,7 +5505,26 @@ function toggleScenarioPromptOption(optionKey, isChecked) {
     try {
         const allowed = new Set(['include_evidence', 'hide_sources', 'include_rules', 'include_format', 'include_prior']);
         if (!allowed.has(optionKey)) return;
-        OryxPromptComposer.options[optionKey] = Boolean(isChecked);
+        const checked = Boolean(isChecked);
+        OryxPromptComposer.options[optionKey] = checked;
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        if (optionKey === 'include_evidence') {
+            if (checked && OryxPromptComposer.selectedIds.size === 0 && resp) {
+                const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+                items.forEach(it => {
+                    if (it && it.id != null) {
+                        OryxPromptComposer.selectedIds.add(String(it.id));
+                    }
+                });
+                const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
+                OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+            }
+            if (resp) {
+                syncScenarioEvidenceCardsInPlace(resp);
+                refreshScenarioPromptOutput(resp);
+            }
+            return;
+        }
         refreshScenarioComposedOutput();
     } catch (err) {
         console.error('[Scenario] Failed to toggle prompt option:', err);
@@ -5466,6 +5539,17 @@ function toggleScenarioPromptPreview() {
     } catch (err) {
         console.error('[Scenario] Failed to toggle prompt preview:', err);
         showToast('Failed to toggle prompt preview: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function toggleScenarioConflicts() {
+    try {
+        OryxPromptComposer.conflictsExpanded = !OryxPromptComposer.conflictsExpanded;
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        syncScenarioConflictsVisibilityUi(resp);
+    } catch (err) {
+        console.error('[Scenario] Failed to toggle conflicts visibility:', err);
+        showToast('Failed to toggle conflicts visibility: ' + (err?.message || 'Unknown error'), 'error');
     }
 }
 
@@ -5554,9 +5638,12 @@ function renderScenarioResult(resp, opts = {}) {
         if (confList) {
             confList.innerHTML = resp.conflicts.map(c => `<li>${escapeHtml(c)}</li>`).join('');
         }
+        syncScenarioConflictsVisibilityUi(resp);
     } else {
+        OryxPromptComposer.conflictsExpanded = false;
         if (confBox) confBox.style.display = 'none';
         if (confList) confList.innerHTML = '';
+        syncScenarioConflictsVisibilityUi(resp);
     }
 
     if (resp.warnings && resp.warnings.length > 0) {
@@ -5961,6 +6048,8 @@ if (typeof window !== 'undefined') {
     window.toggleScenarioEvidenceExpand = toggleScenarioEvidenceExpand;
     window.toggleScenarioPromptOption = toggleScenarioPromptOption;
     window.toggleScenarioPromptPreview = toggleScenarioPromptPreview;
+    window.toggleScenarioConflicts = toggleScenarioConflicts;
+    window.syncScenarioConflictsVisibilityUi = syncScenarioConflictsVisibilityUi;
     window.executeScenarioAsk = executeScenarioAsk;
     window.selectAskLens = selectAskLens;
     window.activateAskVerifyNudge = activateAskVerifyNudge;
@@ -6055,6 +6144,8 @@ if (typeof globalThis !== 'undefined') {
     globalThis.toggleScenarioEvidenceExpand = toggleScenarioEvidenceExpand;
     globalThis.toggleScenarioPromptOption = toggleScenarioPromptOption;
     globalThis.toggleScenarioPromptPreview = toggleScenarioPromptPreview;
+    globalThis.toggleScenarioConflicts = toggleScenarioConflicts;
+    globalThis.syncScenarioConflictsVisibilityUi = syncScenarioConflictsVisibilityUi;
     globalThis.executeScenarioAsk = executeScenarioAsk;
     globalThis.selectAskLens = selectAskLens;
     globalThis.activateAskVerifyNudge = activateAskVerifyNudge;

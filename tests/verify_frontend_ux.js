@@ -3328,6 +3328,140 @@ async function runTestSuite() {
             'Suite 18: assemblePrompt escapes fallback <chunk> XML and omits <context>/[F#] directives when evidence is excluded or unselected'
         );
 
+        // 18.12 Include Evidence toggle syncs card checkboxes & checking a card re-enables Include Evidence
+        composer.reset();
+        win.renderScenarioResult(mockEvidenceResp, { mode: 'standard' });
+        includeEvCb.checked = false;
+        includeEvCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        const cardsAfterIncludeOff = Array.from(cardsWrap.querySelectorAll('.evidence-card'));
+        const allVisuallyUnchecked = cardsAfterIncludeOff.length === 3 &&
+            cardsAfterIncludeOff.every(c =>
+                c.classList.contains('evidence-card--unchecked') &&
+                c.querySelector('input.evidence-card-checkbox')?.checked === false
+            );
+
+        // Checking F3 while Include Evidence is off automatically flips Include Evidence back on
+        const f3Card = cardsWrap.querySelector('[data-fact-id="F3"]');
+        const f3Cb = f3Card?.querySelector('input.evidence-card-checkbox');
+        if (f3Cb) {
+            f3Cb.checked = true;
+            f3Cb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        }
+        const reEnabledByCard = composer.options.include_evidence === true &&
+            includeEvCb.checked === true &&
+            !f3Card.classList.contains('evidence-card--unchecked') &&
+            f3Cb?.checked === true &&
+            outEl.textContent.includes('<chunk id="F3"');
+
+        // Re-checking Include Evidence when selectedIds is empty restores all items; preset 'high' while off flips include_evidence on
+        presetNoneBtn?.click();
+        includeEvCb.checked = false;
+        includeEvCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        includeEvCb.checked = true;
+        includeEvCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        const restoredAllOnEmpty = composer.selectedIds.size === 3 && outEl.textContent.includes('<chunk id="F1"');
+
+        includeEvCb.checked = false;
+        includeEvCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        presetHighBtn?.click();
+        const presetReEnabledInclude = composer.options.include_evidence === true &&
+            includeEvCb.checked === true &&
+            composer.selectedIds.size === 1 &&
+            composer.selectedIds.has('F1') &&
+            outEl.textContent.includes('<chunk id="F1"');
+
+        assert(
+            allVisuallyUnchecked && reEnabledByCard && restoredAllOnEmpty && presetReEnabledInclude,
+            'Suite 18: Include Evidence toggle syncs card checkboxes/dimming and checking a card or preset re-enables Include Evidence'
+        );
+
+        // 18.13 Rapid/repeated checking and unchecking updates cards in place without rebuilding DOM or losing state
+        composer.reset();
+        win.renderScenarioResult(mockEvidenceResp, { mode: 'standard' });
+        const cardF1Ref = cardsWrap.querySelector('[data-fact-id="F1"]');
+        const cardF2Ref = cardsWrap.querySelector('[data-fact-id="F2"]');
+        const cardF3Ref = cardsWrap.querySelector('[data-fact-id="F3"]');
+        const cbF1Ref = cardF1Ref.querySelector('input.evidence-card-checkbox');
+        const cbF2Ref = cardF2Ref.querySelector('input.evidence-card-checkbox');
+        const cbF3Ref = cardF3Ref.querySelector('input.evidence-card-checkbox');
+
+        // Rapid sequence: uncheck F1, uncheck F2, check F3, check F1, uncheck F3
+        cbF1Ref.checked = false;
+        cbF1Ref.dispatchEvent(new win.Event('change', { bubbles: true }));
+        cbF2Ref.checked = false;
+        cbF2Ref.dispatchEvent(new win.Event('change', { bubbles: true }));
+        cbF3Ref.checked = true;
+        cbF3Ref.dispatchEvent(new win.Event('change', { bubbles: true }));
+        cbF1Ref.checked = true;
+        cbF1Ref.dispatchEvent(new win.Event('change', { bubbles: true }));
+        cbF3Ref.checked = false;
+        cbF3Ref.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+        assert(
+            cardsWrap.querySelector('[data-fact-id="F1"]') === cardF1Ref &&
+            cardsWrap.querySelector('[data-fact-id="F2"]') === cardF2Ref &&
+            cardsWrap.querySelector('[data-fact-id="F3"]') === cardF3Ref &&
+            !cardF1Ref.classList.contains('evidence-card--unchecked') &&
+            cardF2Ref.classList.contains('evidence-card--unchecked') &&
+            cardF3Ref.classList.contains('evidence-card--unchecked') &&
+            cbF1Ref.checked === true &&
+            cbF2Ref.checked === false &&
+            cbF3Ref.checked === false &&
+            summaryEl.textContent.includes('1 of 3 facts selected') &&
+            summaryEl.textContent.includes('~140 tokens') &&
+            outEl.textContent.includes('<chunk id="F1"') &&
+            !outEl.textContent.includes('<chunk id="F2"') &&
+            !outEl.textContent.includes('<chunk id="F3"'),
+            'Suite 18: Rapid/repeated card check/uncheck updates classes, summary, and prompt in place without recreating card DOM nodes'
+        );
+
+        // 18.14 Detected Cross-Document Conflicts starts collapsed with count and toggles via #toggle-scenario-conflicts-btn
+        composer.reset();
+        win.renderScenarioResult(mockEvidenceResp, { mode: 'standard' });
+        const confBoxEl = doc.getElementById('scenario-conflicts-box');
+        const confTitleEl = doc.getElementById('scenario-conflicts-title');
+        const confToggleBtn = doc.getElementById('toggle-scenario-conflicts-btn');
+        const confListEl = doc.getElementById('scenario-conflicts-list');
+
+        const startsCollapsed = confBoxEl?.style.display === 'block' &&
+            confTitleEl?.textContent === 'Detected Cross-Document Conflicts (1)' &&
+            confToggleBtn?.getAttribute('aria-expanded') === 'false' &&
+            confToggleBtn?.textContent === 'Show' &&
+            confListEl?.style.display === 'none';
+
+        confToggleBtn?.click();
+        const afterExpand = composer.conflictsExpanded === true &&
+            confToggleBtn?.getAttribute('aria-expanded') === 'true' &&
+            confToggleBtn?.textContent === 'Hide' &&
+            confListEl?.style.display !== 'none' &&
+            confListEl?.textContent?.includes('[F1] vs [F2]: Cap variance detected');
+
+        confToggleBtn?.click();
+        const afterCollapse = composer.conflictsExpanded === false &&
+            confToggleBtn?.getAttribute('aria-expanded') === 'false' &&
+            confToggleBtn?.textContent === 'Show' &&
+            confListEl?.style.display === 'none';
+
+        assert(
+            startsCollapsed && afterExpand && afterCollapse,
+            'Suite 18: Detected Cross-Document Conflicts starts collapsed with count in title and expands/collapses on button click'
+        );
+
+        const promptText18 = doc.getElementById('scenario-result-output')?.textContent || '';
+        const regularPromptText18 = composer.assemblePrompt({
+            ...mockEvidenceResp,
+            prompt_sections: { ...mockEvidenceResp.prompt_sections, mode_tag: 'regular' },
+        });
+        assert(
+            Array.isArray(mockEvidenceResp.conflicts) &&
+            mockEvidenceResp.conflicts.length > 0 &&
+            !promptText18.includes('# DETECTED EVIDENCE CONFLICTS') &&
+            !promptText18.includes('### Detected Evidence Conflicts') &&
+            !regularPromptText18.includes('# DETECTED EVIDENCE CONFLICTS') &&
+            !regularPromptText18.includes('### Detected Evidence Conflicts'),
+            'Suite 18: #scenario-result-output and assemblePrompt omit conflict sections even when resp.conflicts is non-empty'
+        );
+
         // Restore Suite 18 state
         win.API.scenarioAsk = origScenarioAsk18;
         win.State.token = prevToken18;

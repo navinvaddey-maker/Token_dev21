@@ -709,14 +709,9 @@ fn render_user_prompt(
         body.push_str(context_xml);
         body.push_str("\n\n");
 
+        // ARCH: ARCHITECTURE.md §6.6 — Conflict metadata is surfaced in structured
+        // `ScenarioResponse.conflicts` UI controls rather than injected into the downstream LLM prompt.
         let conflict_strings = ScenarioPromptBuilder::format_evidence_conflicts(input.conflicts);
-        if !conflict_strings.is_empty() {
-            body.push_str("# DETECTED EVIDENCE CONFLICTS\n");
-            for line in &conflict_strings {
-                let _ = writeln!(body, "- {line}");
-            }
-            body.push('\n');
-        }
 
         body.push_str("# TASK\n");
         body.push_str(
