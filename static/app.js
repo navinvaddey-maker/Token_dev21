@@ -1928,6 +1928,8 @@ async function compress(isSilent = false, opts = {}) {
         return;
     }
 
+    const gestureAutoCopy = (State.autoCopy && !opts.skipAutoCopy) ? beginGestureClipboardWrite() : null;
+
     const btn = document.getElementById('compress-btn');
     // ARCH: §1 Reality Check — Non-blocking inline progress replacing full-screen overlay (R5)
     const inlineProgress = document.getElementById('inline-progress');
@@ -2061,7 +2063,10 @@ async function compress(isSilent = false, opts = {}) {
         ]);
 
         // FIX: Defects 2, 3, 4 - If newer request initiated, discard stale response
-        if (reqId !== currentCompressId) return;
+        if (reqId !== currentCompressId) {
+            if (gestureAutoCopy) gestureAutoCopy.cancel();
+            return;
+        }
 
         // Hydrate multi-turn continuation state from backend or client-side guest ledger
         if (isGuest && guestContinuationPlan && typeof ClientContinuation !== 'undefined') {
@@ -2171,26 +2176,33 @@ async function compress(isSilent = false, opts = {}) {
         // writes active prompt output without blocking render or raising unhandled rejections.
         if (State.autoCopy && !opts.skipAutoCopy) {
             const autoCopyText = getActiveOutputText(result);
-            if (autoCopyText && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-                navigator.clipboard.writeText(autoCopyText)
-                    .then(() => {
-                        if (!isSilent) {
-                            showToast('Optimized & copied to clipboard!', 'success');
-                        }
-                    })
-                    .catch((err) => {
-                        console.warn('Auto-copy failed:', err);
-                        if (!isSilent) {
-                            showToast(repairContext ? 'Surgical repair prompt generated!' : 'Prompt compressed successfully', 'success');
-                        }
-                    });
-            } else if (!isSilent) {
+            if (autoCopyText) {
+                writeTextToClipboardWithFallback(autoCopyText, gestureAutoCopy).then((outcome) => {
+                    if (outcome.ok) {
+                        flashCopyResultButton();
+                        showToast('Optimized & copied to clipboard!', 'success');
+                    } else {
+                        console.warn('Auto-copy failed:', outcome.error);
+                        showToast('Optimized — browser blocked auto-copy; click Copy', 'error');
+                    }
+                }).catch((err) => {
+                    console.warn('Auto-copy failed:', err);
+                    showToast('Optimized — browser blocked auto-copy; click Copy', 'error');
+                });
+            } else {
+                if (gestureAutoCopy) gestureAutoCopy.cancel();
+                if (!isSilent) {
+                    showToast(repairContext ? 'Surgical repair prompt generated!' : 'Prompt compressed successfully', 'success');
+                }
+            }
+        } else {
+            if (gestureAutoCopy) gestureAutoCopy.cancel();
+            if (!isSilent) {
                 showToast(repairContext ? 'Surgical repair prompt generated!' : 'Prompt compressed successfully', 'success');
             }
-        } else if (!isSilent) {
-            showToast(repairContext ? 'Surgical repair prompt generated!' : 'Prompt compressed successfully', 'success');
         }
     } catch (err) {
+        if (gestureAutoCopy) gestureAutoCopy.cancel();
         if (reqId !== currentCompressId) return;
         console.error('Compression error:', err);
         showToast(err?.message || 'Compression failed', 'error');
@@ -2591,16 +2603,173 @@ function openWorkbenchVerifyModal() {
 }
 
 /**
+ * Fallback mechanism for copying text using an off-screen textarea and execCommand.
+ * 
+ * @param {string} text Text to copy.
+ * @returns {boolean} True if copy succeeded, false otherwise.
+ */
+function fallbackExecCommandCopy(text) {
+    if (!text || typeof document === 'undefined' || !document.body) return false;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    const prevActive = document.activeElement;
+    document.body.appendChild(ta);
+    try {
+        ta.focus();
+        ta.select();
+        if (typeof ta.setSelectionRange === 'function') {
+            ta.setSelectionRange(0, text.length);
+        }
+        const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+        return Boolean(ok);
+    } catch (err) {
+        console.warn('Fallback execCommand copy failed:', err);
+        return false;
+    } finally {
+        if (ta && ta.parentNode) {
+            ta.parentNode.removeChild(ta);
+        }
+        if (prevActive && typeof prevActive.focus === 'function') {
+            try { prevActive.focus(); } catch (e) { /* ignore focus restoration errors */ }
+        }
+    }
+}
+
+/**
+ * Idempotently updates `#copy-result-btn` to '✓ Copied' and adds class 'btn-copied' for 2000ms.
+ */
+function flashCopyResultButton() {
+    const btn = document.getElementById('copy-result-btn');
+    if (!btn) return;
+    if (!btn.dataset.origLabel) {
+        btn.dataset.origLabel = btn.textContent || 'Copy';
+    }
+    if (btn._copyResetTimer) {
+        clearTimeout(btn._copyResetTimer);
+    }
+    btn.textContent = '✓ Copied';
+    btn.classList.add('btn-copied');
+    btn._copyResetTimer = setTimeout(() => {
+        btn.textContent = btn.dataset.origLabel || 'Copy';
+        btn.classList.remove('btn-copied');
+        btn._copyResetTimer = null;
+    }, 2000);
+}
+
+/**
+ * Initiates ClipboardItem write synchronously while a click/keydown user gesture is active.
+ * // FIX: Safari/WebKit and Firefox revoke transient user activation across async fetch boundaries; initiate ClipboardItem write synchronously while the click/keydown gesture is active.
+ * 
+ * @returns {Object|null} Gesture write controller or null if unavailable.
+ */
+function beginGestureClipboardWrite() {
+    if (
+        typeof navigator === 'undefined' ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.write !== 'function' ||
+        typeof ClipboardItem !== 'function' ||
+        typeof Blob !== 'function'
+    ) {
+        return null;
+    }
+
+    let resolveTextFn;
+    let rejectTextFn;
+    let settled = false;
+    const textPromise = new Promise((res, rej) => {
+        resolveTextFn = res;
+        rejectTextFn = rej;
+    });
+    const blobPromise = textPromise.then((txt) => new Blob([txt], { type: 'text/plain' }));
+    // Prevent UnhandledPromiseRejection if cancel() fires before/after clipboard.write settles
+    blobPromise.catch(() => {});
+
+    let rawWrite;
+    try {
+        const item = new ClipboardItem({ 'text/plain': blobPromise });
+        rawWrite = navigator.clipboard.write([item]);
+    } catch (err) {
+        return null;
+    }
+
+    const writePromise = Promise.resolve(rawWrite).then(() => ({ ok: true })).catch((err) => ({ ok: false, error: err }));
+
+    return {
+        resolveText(txt) {
+            if (!settled) {
+                settled = true;
+                resolveTextFn(txt);
+            }
+        },
+        cancel() {
+            if (!settled) {
+                settled = true;
+                rejectTextFn(new Error('Clipboard write cancelled'));
+            }
+        },
+        writePromise
+    };
+}
+
+/**
+ * Writes text to clipboard using gesture write, navigator.clipboard.writeText, or fallback execCommand.
+ * 
+ * @param {string} text Text to write.
+ * @param {Object|null} gestureWrite Optional gesture write controller.
+ * @returns {Promise<{ok: boolean, method?: string, error?: Error}>}
+ */
+async function writeTextToClipboardWithFallback(text, gestureWrite = null) {
+    if (!text) {
+        if (gestureWrite) gestureWrite.cancel();
+        return { ok: false, error: new Error('No text to copy') };
+    }
+
+    let lastError = null;
+    if (gestureWrite) {
+        gestureWrite.resolveText(text);
+        const gestureResult = await gestureWrite.writePromise;
+        if (gestureResult && gestureResult.ok) {
+            return { ok: true, method: 'clipboard-item' };
+        }
+        if (gestureResult && gestureResult.error) {
+            lastError = gestureResult.error;
+        }
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+            await navigator.clipboard.writeText(text);
+            return { ok: true, method: 'write-text' };
+        } catch (err) {
+            lastError = err;
+        }
+    }
+
+    if (fallbackExecCommandCopy(text)) {
+        return { ok: true, method: 'exec-command' };
+    }
+
+    return { ok: false, error: lastError || new Error('Clipboard unavailable') };
+}
+
+/**
  * Safely writes text to the clipboard if available, showing a fallback toast otherwise.
  */
 function copyToClipboardSafe(text, onSuccess, errorPrefix = 'Copy failed') {
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        showToast('Clipboard unavailable in this browser context', 'error');
-        return;
-    }
-    navigator.clipboard.writeText(text).then(() => {
-        if (typeof onSuccess === 'function') onSuccess();
-    }).catch(err => showToast(`${errorPrefix}: ${err?.message || 'Clipboard unavailable'}`, 'error'));
+    writeTextToClipboardWithFallback(text, null).then((outcome) => {
+        if (outcome.ok) {
+            if (typeof onSuccess === 'function') onSuccess();
+        } else {
+            showToast(`${errorPrefix}: ${outcome.error?.message || 'Clipboard unavailable'}`, 'error');
+        }
+    }).catch((err) => {
+        showToast(`${errorPrefix}: ${err?.message || 'Clipboard unavailable'}`, 'error');
+    });
 }
 
 function exportAuditCard() {
@@ -3096,10 +3265,19 @@ function toggleAutoCopy() {
     } catch (err) {
         console.warn('Failed to persist auto-copy setting:', err);
     }
-    showToast(
-        enabled ? 'Auto-copy enabled — results copy automatically' : 'Auto-copy disabled',
-        'success'
-    );
+    if (enabled) {
+        const existingText = getActiveOutputText(State.lastResult);
+        if (existingText) {
+            copyToClipboardSafe(existingText, () => {
+                flashCopyResultButton();
+                showToast('Auto-copy enabled — current prompt copied!', 'success');
+            }, 'Auto-copy enabled, copy failed');
+        } else {
+            showToast('Auto-copy enabled — results copy automatically', 'success');
+        }
+    } else {
+        showToast('Auto-copy disabled', 'success');
+    }
 }
 
 /**
@@ -3112,23 +3290,8 @@ function copyResult() {
     const text = cleanPrompt || (resultOutputEl && !resultOutputEl.querySelector('.text-placeholder') ? resultOutputEl.textContent : '');
     if (!text) return showToast('No output to copy', 'error');
     copyToClipboardSafe(text, () => {
+        flashCopyResultButton();
         showToast('Copied to clipboard!', 'success');
-        const btn = document.getElementById('copy-result-btn');
-        if (btn) {
-            if (!btn.dataset.origLabel) {
-                btn.dataset.origLabel = btn.textContent || 'Copy';
-            }
-            if (btn._copyResetTimer) {
-                clearTimeout(btn._copyResetTimer);
-            }
-            btn.textContent = '✓ Copied';
-            btn.classList.add('btn-copied');
-            btn._copyResetTimer = setTimeout(() => {
-                btn.textContent = btn.dataset.origLabel || 'Copy';
-                btn.classList.remove('btn-copied');
-                btn._copyResetTimer = null;
-            }, 2000);
-        }
     }, 'Failed to copy');
 }
 

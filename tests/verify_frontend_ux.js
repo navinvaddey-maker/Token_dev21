@@ -2660,6 +2660,349 @@ async function runTestSuite() {
         win.State.railCollapsed = prevRailState16;
         if (studioGrid16) studioGrid16.classList.toggle('rail-collapsed', Boolean(prevRailState16));
         if (railBtn16) railBtn16.setAttribute('aria-expanded', prevRailState16 ? 'false' : 'true');
+
+        // 16.10 Auto-copy gesture ClipboardItem, execCommand fallback, explicit error toast, and immediate toggle copy
+        const restoreProp16 = (obj, prop, desc) => {
+            if (desc) Object.defineProperty(obj, prop, desc);
+            else delete obj[prop];
+        };
+        const resetCopyBtn16 = () => {
+            const btn = doc.getElementById('copy-result-btn');
+            if (btn) {
+                if (btn._copyResetTimer) {
+                    clearTimeout(btn._copyResetTimer);
+                    btn._copyResetTimer = null;
+                }
+                btn.textContent = btn.dataset.origLabel || 'Copy';
+                btn.classList.remove('btn-copied');
+            }
+            return btn;
+        };
+
+        // 16.10a Gesture-safe async ClipboardItem path invokes navigator.clipboard.write synchronously before API.compress resolves
+        {
+            const origClipboardDesc = Object.getOwnPropertyDescriptor(win.navigator, 'clipboard');
+            const origClipboardItemDesc = Object.getOwnPropertyDescriptor(win, 'ClipboardItem');
+            const origCompress = win.API.compress;
+            const prevAutoCopy10 = win.localStorage.getItem('oryx_auto_copy');
+            const prevGuestUses10 = win.localStorage.getItem('tce_guest_uses');
+            const prevAutoCopyState10 = win.State.autoCopy;
+            try {
+                win.resetParentSession(true);
+                win.clearInput();
+                resetCopyBtn16();
+                win.localStorage.setItem('tce_guest_uses', '0');
+                win.State.guestUses = 0;
+
+                const callOrder = [];
+                let resolvedBlobText = '';
+                let writeTextCalled = false;
+
+                Object.defineProperty(win, 'ClipboardItem', {
+                    configurable: true,
+                    writable: true,
+                    value: function MockClipboardItem(items) {
+                        this.items = items;
+                    }
+                });
+                Object.defineProperty(win.navigator, 'clipboard', {
+                    configurable: true,
+                    value: {
+                        write: (items) => {
+                            callOrder.push('clipboard.write');
+                            const blobPromise = items && items[0] && items[0].items ? items[0].items['text/plain'] : null;
+                            return Promise.resolve(blobPromise).then(async (blob) => {
+                                if (!blob) return;
+                                resolvedBlobText = typeof blob.text === 'function'
+                                    ? await blob.text()
+                                    : await new Promise((resolve) => {
+                                        const fr = new win.FileReader();
+                                        fr.onload = () => resolve(String(fr.result || ''));
+                                        fr.readAsText(blob);
+                                    });
+                            });
+                        },
+                        writeText: async () => {
+                            writeTextCalled = true;
+                            const err = new Error('Document is not focused.');
+                            err.name = 'NotAllowedError';
+                            throw err;
+                        }
+                    }
+                });
+
+                win.API.compress = async () => {
+                    callOrder.push('API.compress');
+                    return {
+                        id: 'suite16-10a',
+                        mode: 'balanced',
+                        token_original: 40,
+                        token_final: 18,
+                        token_saved: 22,
+                        savings_pct: 55,
+                        optimized_prompt: 'GESTURE_CLIPBOARD_PROMPT_16_10A'
+                    };
+                };
+
+                autoCopyToggle.checked = true;
+                autoCopyToggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+                promptEl.value = 'Draft a short deployment checklist with rollback steps and health checks.';
+                win.validatePromptLength();
+                await win.compress(true);
+                await new Promise(r => setTimeout(r, 40));
+
+                const copyBtn10a = doc.getElementById('copy-result-btn');
+                assert(
+                    callOrder[0] === 'clipboard.write' &&
+                    callOrder[1] === 'API.compress' &&
+                    !writeTextCalled &&
+                    resolvedBlobText === 'GESTURE_CLIPBOARD_PROMPT_16_10A' &&
+                    Boolean(copyBtn10a && copyBtn10a.classList.contains('btn-copied')),
+                    'Suite 16.10a: Gesture-safe ClipboardItem invokes navigator.clipboard.write synchronously before API.compress resolves and copies optimized prompt even if writeText rejects'
+                );
+            } finally {
+                win.API.compress = origCompress;
+                restoreProp16(win.navigator, 'clipboard', origClipboardDesc);
+                restoreProp16(win, 'ClipboardItem', origClipboardItemDesc);
+                if (prevAutoCopy10 === null) win.localStorage.removeItem('oryx_auto_copy');
+                else win.localStorage.setItem('oryx_auto_copy', prevAutoCopy10);
+                if (prevGuestUses10 === null) win.localStorage.removeItem('tce_guest_uses');
+                else win.localStorage.setItem('tce_guest_uses', prevGuestUses10);
+                win.State.guestUses = parseInt(prevGuestUses10 || '0', 10) || 0;
+                win.State.autoCopy = prevAutoCopyState10;
+                autoCopyToggle.checked = Boolean(prevAutoCopyState10);
+                resetCopyBtn16();
+                win.resetParentSession(true);
+                win.clearInput();
+                win.updateUserBar();
+            }
+        }
+
+        // 16.10b Fallback to document.execCommand('copy') when navigator.clipboard.writeText rejects (and no ClipboardItem)
+        {
+            const origClipboardDesc = Object.getOwnPropertyDescriptor(win.navigator, 'clipboard');
+            const origClipboardItemDesc = Object.getOwnPropertyDescriptor(win, 'ClipboardItem');
+            const origExecCommandDesc = Object.getOwnPropertyDescriptor(doc, 'execCommand');
+            const origCompress = win.API.compress;
+            const prevAutoCopy10 = win.localStorage.getItem('oryx_auto_copy');
+            const prevGuestUses10 = win.localStorage.getItem('tce_guest_uses');
+            const prevAutoCopyState10 = win.State.autoCopy;
+            try {
+                win.resetParentSession(true);
+                win.clearInput();
+                resetCopyBtn16();
+                win.localStorage.setItem('tce_guest_uses', '0');
+                win.State.guestUses = 0;
+
+                let execCmd = '';
+                let execCopiedValue = '';
+
+                Object.defineProperty(win, 'ClipboardItem', {
+                    configurable: true,
+                    writable: true,
+                    value: undefined
+                });
+                Object.defineProperty(win.navigator, 'clipboard', {
+                    configurable: true,
+                    value: {
+                        writeText: async () => {
+                            const err = new Error('Clipboard writeText denied');
+                            err.name = 'NotAllowedError';
+                            throw err;
+                        }
+                    }
+                });
+                Object.defineProperty(doc, 'execCommand', {
+                    configurable: true,
+                    writable: true,
+                    value: (cmd) => {
+                        execCmd = cmd;
+                        execCopiedValue = doc.activeElement && doc.activeElement.tagName === 'TEXTAREA'
+                            ? doc.activeElement.value
+                            : '';
+                        return true;
+                    }
+                });
+
+                win.API.compress = async () => ({
+                    id: 'suite16-10b',
+                    mode: 'balanced',
+                    token_original: 36,
+                    token_final: 16,
+                    token_saved: 20,
+                    savings_pct: 56,
+                    optimized_prompt: 'EXEC_COMMAND_FALLBACK_PROMPT_16_10B'
+                });
+
+                autoCopyToggle.checked = true;
+                autoCopyToggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+                promptEl.value = 'Summarize key security controls for a multi-tenant SQLite backend.';
+                win.validatePromptLength();
+                await win.compress(true);
+                await new Promise(r => setTimeout(r, 40));
+
+                const copyBtn10b = doc.getElementById('copy-result-btn');
+                assert(
+                    execCmd === 'copy' &&
+                    execCopiedValue === 'EXEC_COMMAND_FALLBACK_PROMPT_16_10B' &&
+                    Boolean(copyBtn10b && copyBtn10b.classList.contains('btn-copied')),
+                    'Suite 16.10b: Falls back to document.execCommand("copy") when writeText rejects and ClipboardItem is absent'
+                );
+            } finally {
+                win.API.compress = origCompress;
+                restoreProp16(win.navigator, 'clipboard', origClipboardDesc);
+                restoreProp16(win, 'ClipboardItem', origClipboardItemDesc);
+                restoreProp16(doc, 'execCommand', origExecCommandDesc);
+                if (prevAutoCopy10 === null) win.localStorage.removeItem('oryx_auto_copy');
+                else win.localStorage.setItem('oryx_auto_copy', prevAutoCopy10);
+                if (prevGuestUses10 === null) win.localStorage.removeItem('tce_guest_uses');
+                else win.localStorage.setItem('tce_guest_uses', prevGuestUses10);
+                win.State.guestUses = parseInt(prevGuestUses10 || '0', 10) || 0;
+                win.State.autoCopy = prevAutoCopyState10;
+                autoCopyToggle.checked = Boolean(prevAutoCopyState10);
+                resetCopyBtn16();
+                win.resetParentSession(true);
+                win.clearInput();
+                win.updateUserBar();
+            }
+        }
+
+        // 16.10c Explicit error toast when all clipboard methods fail (no silent swallowing)
+        {
+            const origClipboardDesc = Object.getOwnPropertyDescriptor(win.navigator, 'clipboard');
+            const origClipboardItemDesc = Object.getOwnPropertyDescriptor(win, 'ClipboardItem');
+            const origExecCommandDesc = Object.getOwnPropertyDescriptor(doc, 'execCommand');
+            const origCompress = win.API.compress;
+            const prevAutoCopy10 = win.localStorage.getItem('oryx_auto_copy');
+            const prevGuestUses10 = win.localStorage.getItem('tce_guest_uses');
+            const prevAutoCopyState10 = win.State.autoCopy;
+            try {
+                win.resetParentSession(true);
+                win.clearInput();
+                resetCopyBtn16();
+                win.localStorage.setItem('tce_guest_uses', '0');
+                win.State.guestUses = 0;
+
+                Object.defineProperty(win, 'ClipboardItem', {
+                    configurable: true,
+                    writable: true,
+                    value: undefined
+                });
+                Object.defineProperty(win.navigator, 'clipboard', {
+                    configurable: true,
+                    value: {
+                        writeText: async () => {
+                            const err = new Error('NotAllowedError');
+                            err.name = 'NotAllowedError';
+                            throw err;
+                        }
+                    }
+                });
+                Object.defineProperty(doc, 'execCommand', {
+                    configurable: true,
+                    writable: true,
+                    value: () => false
+                });
+
+                win.API.compress = async () => ({
+                    id: 'suite16-10c',
+                    mode: 'balanced',
+                    token_original: 32,
+                    token_final: 15,
+                    token_saved: 17,
+                    savings_pct: 53,
+                    optimized_prompt: 'BLOCKED_CLIPBOARD_PROMPT_16_10C'
+                });
+
+                autoCopyToggle.checked = true;
+                autoCopyToggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+                promptEl.value = 'Draft an incident response runbook with clear escalation owners and timelines.';
+                win.validatePromptLength();
+                await win.compress(true);
+                await new Promise(r => setTimeout(r, 40));
+
+                const toastEl = doc.querySelector('.toast');
+                const copyBtn10c = doc.getElementById('copy-result-btn');
+                assert(
+                    Boolean(toastEl) &&
+                    toastEl.classList.contains('toast-error') &&
+                    toastEl.textContent.trim() === 'Optimized — browser blocked auto-copy; click Copy' &&
+                    Boolean(copyBtn10c && !copyBtn10c.classList.contains('btn-copied')),
+                    'Suite 16.10c: Displays explicit error toast when all clipboard methods fail'
+                );
+            } finally {
+                win.API.compress = origCompress;
+                restoreProp16(win.navigator, 'clipboard', origClipboardDesc);
+                restoreProp16(win, 'ClipboardItem', origClipboardItemDesc);
+                restoreProp16(doc, 'execCommand', origExecCommandDesc);
+                if (prevAutoCopy10 === null) win.localStorage.removeItem('oryx_auto_copy');
+                else win.localStorage.setItem('oryx_auto_copy', prevAutoCopy10);
+                if (prevGuestUses10 === null) win.localStorage.removeItem('tce_guest_uses');
+                else win.localStorage.setItem('tce_guest_uses', prevGuestUses10);
+                win.State.guestUses = parseInt(prevGuestUses10 || '0', 10) || 0;
+                win.State.autoCopy = prevAutoCopyState10;
+                autoCopyToggle.checked = Boolean(prevAutoCopyState10);
+                resetCopyBtn16();
+                win.resetParentSession(true);
+                win.clearInput();
+                win.updateUserBar();
+            }
+        }
+
+        // 16.10d Toggling #auto-copy-toggle ON when State.lastResult exists immediately copies active output and flashes #copy-result-btn
+        {
+            const origClipboardDesc = Object.getOwnPropertyDescriptor(win.navigator, 'clipboard');
+            const prevAutoCopy10 = win.localStorage.getItem('oryx_auto_copy');
+            const prevAutoCopyState10 = win.State.autoCopy;
+            const prevOutputView10 = win.State.outputView;
+            try {
+                win.resetParentSession(true);
+                win.clearInput();
+                resetCopyBtn16();
+                autoCopyToggle.checked = false;
+                win.State.autoCopy = false;
+                win.State.outputView = 'rehydrated';
+                win.State.lastResult = {
+                    id: 'suite16-10d',
+                    mode: 'balanced',
+                    optimized_prompt: 'EXISTING_RESULT_IMMEDIATE_COPY_16_10D'
+                };
+
+                let immediateCopiedText = '';
+                Object.defineProperty(win.navigator, 'clipboard', {
+                    configurable: true,
+                    value: {
+                        writeText: async (text) => {
+                            immediateCopiedText = text;
+                        }
+                    }
+                });
+
+                autoCopyToggle.checked = true;
+                autoCopyToggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+                await new Promise(r => setTimeout(r, 40));
+
+                const copyBtn10d = doc.getElementById('copy-result-btn');
+                const toastEl = doc.querySelector('.toast');
+                assert(
+                    immediateCopiedText === 'EXISTING_RESULT_IMMEDIATE_COPY_16_10D' &&
+                    Boolean(copyBtn10d && copyBtn10d.classList.contains('btn-copied') && copyBtn10d.textContent === '✓ Copied') &&
+                    Boolean(toastEl && toastEl.classList.contains('toast-success') && toastEl.textContent.trim() === 'Auto-copy enabled — current prompt copied!'),
+                    'Suite 16.10d: Toggling #auto-copy-toggle ON with existing State.lastResult immediately copies active output and flashes #copy-result-btn'
+                );
+            } finally {
+                restoreProp16(win.navigator, 'clipboard', origClipboardDesc);
+                if (prevAutoCopy10 === null) win.localStorage.removeItem('oryx_auto_copy');
+                else win.localStorage.setItem('oryx_auto_copy', prevAutoCopy10);
+                win.State.autoCopy = prevAutoCopyState10;
+                win.State.outputView = prevOutputView10;
+                autoCopyToggle.checked = Boolean(prevAutoCopyState10);
+                resetCopyBtn16();
+                win.resetParentSession(true);
+                win.clearInput();
+                win.updateUserBar();
+            }
+        }
     }
 
     // =========================================================================
