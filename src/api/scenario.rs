@@ -11,6 +11,11 @@ use super::middleware::{
 };
 use crate::{data::Repository, domain::AuthContext, errors::AppError, AppState};
 
+/// Maximum byte length for chunk metadata text fields (`source_file`, `section_title`).
+const MAX_CHUNK_META_TEXT_BYTES: usize = 256;
+/// Maximum byte length for `file_extension` metadata on retrieved/curated chunks.
+const MAX_CHUNK_FILE_EXT_BYTES: usize = 32;
+
 /// Request payload accepted by `POST /api/scenario/ask`.
 #[derive(Debug, serde::Deserialize)]
 pub struct ScenarioAskRequest {
@@ -44,6 +49,15 @@ pub struct ScenarioAskRequest {
     /// Optional parent `PromptStateLedger` ID linking this query to an earlier Scenario thread.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// When `true`, strips `source`, `page`, `section`, `reliability`, and `verification` metadata from `<chunk>` tags.
+    #[serde(default)]
+    pub hide_sources: Option<bool>,
+    /// When `true`, skips RAG retrieval/attachment and builds the prompt from question and rules only.
+    #[serde(default)]
+    pub exclude_evidence: Option<bool>,
+    /// Optional pre-selected subset of chunks (max 10) bypassing retrieval for Deep Blueprint curation.
+    #[serde(default)]
+    pub curated_chunks: Option<Vec<crate::rag::local::LocalRetrievedChunk>>,
 }
 
 /// Returns the available scenario domains and styles via `GET /api/scenario/registry`.
@@ -60,6 +74,79 @@ pub(crate) async fn scenario_get_registry(
         })),
     )
         .into_response()
+}
+
+/// Enforces count, content byte length, and metadata field byte limits on retrieved/curated chunks.
+///
+/// # Errors
+/// Returns [`AppError::Validation`] if chunk count exceeds `max_chunks`, content exceeds
+/// `MAX_LOCAL_CHUNK_BYTES`, `source_file` or `section_title` exceeds 256 bytes, or `file_extension`
+/// exceeds 32 bytes.
+fn validate_retrieved_chunk_bounds(
+    chunks: &[crate::rag::local::LocalRetrievedChunk],
+    max_chunks: usize,
+    field_name: &str,
+) -> Result<(), AppError> {
+    if chunks.len() > max_chunks {
+        return Err(AppError::Validation(format!(
+            "{field_name} exceeds maximum of {max_chunks} chunks"
+        )));
+    }
+    for c in chunks {
+        if c.content.len() > MAX_LOCAL_CHUNK_BYTES {
+            return Err(AppError::Validation(format!(
+                "{field_name} entry content exceeds maximum of {MAX_LOCAL_CHUNK_BYTES} bytes"
+            )));
+        }
+        if c.source_file.len() > MAX_CHUNK_META_TEXT_BYTES {
+            return Err(AppError::Validation(format!(
+                "{field_name} entry source_file exceeds maximum of {MAX_CHUNK_META_TEXT_BYTES} bytes"
+            )));
+        }
+        if c.section_title.as_deref().map_or(0, str::len) > MAX_CHUNK_META_TEXT_BYTES {
+            return Err(AppError::Validation(format!(
+                "{field_name} entry section_title exceeds maximum of {MAX_CHUNK_META_TEXT_BYTES} bytes"
+            )));
+        }
+        if c.file_extension.len() > MAX_CHUNK_FILE_EXT_BYTES {
+            return Err(AppError::Validation(format!(
+                "{field_name} entry file_extension exceeds maximum of {MAX_CHUNK_FILE_EXT_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates chunk count and byte-length bounds and maps [`LocalRetrievedChunk`] entries into [`RagChunk`]s.
+fn validate_and_map_retrieved_chunks(
+    raw_chunks: Vec<crate::rag::local::LocalRetrievedChunk>,
+    max_chunks: usize,
+    field_name: &str,
+    domain_tag: &str,
+) -> Result<Vec<crate::types::RagChunk>, AppError> {
+    validate_retrieved_chunk_bounds(&raw_chunks, max_chunks, field_name)?;
+    let mut mapped = Vec::with_capacity(raw_chunks.len());
+    for c in raw_chunks {
+        let trimmed = c.content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        mapped.push(crate::types::RagChunk {
+            domain_tag: domain_tag.to_string(),
+            content: trimmed.to_string(),
+            metadata: Some(crate::types::ChunkMetadata {
+                page_number: Some(c.page_number),
+                source_file: c.source_file.trim().to_string(),
+                section_title: c.section_title,
+                source_reliability: c.source_reliability,
+                verification_status: c.verification_status,
+                similarity_score: Some(c.score),
+                chunk_index: i64::try_from(c.chunk_index).ok(),
+                document_id: None,
+            }),
+        });
+    }
+    Ok(mapped)
 }
 
 /// Validates and maps `data_source` + `local_chunks` into an exclusive [`crate::scenario::ScenarioDataSource`].
@@ -80,37 +167,12 @@ fn resolve_scenario_data_source(
         }
         "own" => {
             let raw_chunks = local_chunks.unwrap_or_default();
-            if raw_chunks.len() > MAX_LOCAL_CHUNKS {
-                return Err(AppError::Validation(format!(
-                    "local_chunks exceeds maximum of {MAX_LOCAL_CHUNKS} chunks"
-                )));
-            }
-            let mut mapped = Vec::with_capacity(raw_chunks.len());
-            for c in raw_chunks {
-                if c.content.len() > MAX_LOCAL_CHUNK_BYTES {
-                    return Err(AppError::Validation(format!(
-                        "local_chunk content exceeds maximum of {MAX_LOCAL_CHUNK_BYTES} bytes"
-                    )));
-                }
-                let trimmed = c.content.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                mapped.push(crate::types::RagChunk {
-                    domain_tag: "local_own_data".to_string(),
-                    content: trimmed.to_string(),
-                    metadata: Some(crate::types::ChunkMetadata {
-                        page_number: Some(c.page_number),
-                        source_file: c.source_file.trim().to_string(),
-                        section_title: c.section_title,
-                        source_reliability: c.source_reliability,
-                        verification_status: c.verification_status,
-                        similarity_score: Some(c.score),
-                        chunk_index: i64::try_from(c.chunk_index).ok(),
-                        document_id: None,
-                    }),
-                });
-            }
+            let mapped = validate_and_map_retrieved_chunks(
+                raw_chunks,
+                MAX_LOCAL_CHUNKS,
+                "local_chunks",
+                "local_own_data",
+            )?;
             Ok(crate::scenario::ScenarioDataSource::Own {
                 local_chunks: mapped,
             })
@@ -227,6 +289,10 @@ fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppErro
         }
     }
 
+    if let Some(ref curated) = req.curated_chunks {
+        validate_retrieved_chunk_bounds(curated, MAX_LOCAL_CHUNKS, "curated_chunks")?;
+    }
+
     Ok(())
 }
 
@@ -240,6 +306,22 @@ pub(crate) async fn scenario_ask(
 
     let local_chunks = req.local_chunks.take();
     let scenario_source = resolve_scenario_data_source(req.data_source.as_deref(), local_chunks)?;
+    let hide_sources = req.hide_sources.unwrap_or(false);
+    let exclude_evidence = req.exclude_evidence.unwrap_or(false);
+    let curated_chunks = if exclude_evidence {
+        req.curated_chunks = None;
+        None
+    } else if let Some(raw_curated) = req.curated_chunks.take() {
+        let mapped = validate_and_map_retrieved_chunks(
+            raw_curated,
+            MAX_LOCAL_CHUNKS,
+            "curated_chunks",
+            "curated_evidence",
+        )?;
+        (!mapped.is_empty()).then_some(mapped)
+    } else {
+        None
+    };
 
     let _permit = if req
         .mode
@@ -283,9 +365,8 @@ pub(crate) async fn scenario_ask(
 
     let mut resp = tokio::time::timeout(
         std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
-        state
-            .scenario_router
-            .handle_ask(crate::scenario::ScenarioAskInput {
+        state.scenario_router.handle_ask_with_options(
+            crate::scenario::ScenarioAskInput {
                 tenant_id: &auth.tenant_id,
                 app_mode: &req.app_mode,
                 domain_key: req.domain.as_deref(),
@@ -301,7 +382,13 @@ pub(crate) async fn scenario_ask(
                 detail_level: req.detail_level.as_deref(),
                 document_ids: effective_doc_ids.as_deref(),
                 continuation: prepared_ledger.continuation_ctx.as_ref(),
-            }),
+            },
+            crate::scenario::ScenarioAskOptions {
+                hide_sources,
+                exclude_evidence,
+                curated_chunks,
+            },
+        ),
     )
     .await
     .map_err(|_| AppError::Timeout("Scenario query timed out".into()))?
@@ -614,6 +701,9 @@ mod tests {
             document_ids,
             collection_id: None,
             parent_id: None,
+            hide_sources: None,
+            exclude_evidence: None,
+            curated_chunks: None,
         }
     }
 
@@ -681,5 +771,88 @@ mod tests {
             bad_parent.parent_id = Some(bad.to_string());
             assert!(validate_scenario_ask_request(&bad_parent).is_err());
         }
+    }
+
+    #[test]
+    fn test_validate_scenario_ask_curated_chunks_and_backward_compat_json() {
+        let legacy_json = r#"{
+            "app_mode": "scenario",
+            "domain": "legal",
+            "question": "What is the termination notice period?"
+        }"#;
+        let parsed: ScenarioAskRequest =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize");
+        assert_eq!(parsed.hide_sources, None);
+        assert_eq!(parsed.exclude_evidence, None);
+        assert!(parsed.curated_chunks.is_none());
+
+        let sample_chunk = |content: String| crate::rag::local::LocalRetrievedChunk {
+            source_file: "doc.pdf".to_string(),
+            file_extension: ".pdf".to_string(),
+            page_number: 1,
+            chunk_index: 0,
+            score: 0.85,
+            content,
+            section_title: None,
+            source_reliability: None,
+            verification_status: None,
+        };
+
+        let mut ok_req = base_req(None);
+        ok_req.curated_chunks = Some(vec![
+            sample_chunk("Valid chunk text.".to_string());
+            MAX_LOCAL_CHUNKS
+        ]);
+        assert!(validate_scenario_ask_request(&ok_req).is_ok());
+
+        let mut too_many = base_req(None);
+        too_many.curated_chunks = Some(vec![
+            sample_chunk("Valid chunk text.".to_string());
+            MAX_LOCAL_CHUNKS + 1
+        ]);
+        assert!(validate_scenario_ask_request(&too_many).is_err());
+
+        let mut too_big = base_req(None);
+        too_big.curated_chunks = Some(vec![sample_chunk("x".repeat(MAX_LOCAL_CHUNK_BYTES + 1))]);
+        assert!(validate_scenario_ask_request(&too_big).is_err());
+
+        // Enforce per-field metadata byte caps in validate_and_map_retrieved_chunks
+        let mut long_source = sample_chunk("Valid chunk.".to_string());
+        long_source.source_file = "a".repeat(257);
+        assert!(validate_and_map_retrieved_chunks(
+            vec![long_source],
+            MAX_LOCAL_CHUNKS,
+            "curated_chunks",
+            "curated_evidence"
+        )
+        .is_err());
+
+        let mut long_section = sample_chunk("Valid chunk.".to_string());
+        long_section.section_title = Some("s".repeat(257));
+        assert!(validate_and_map_retrieved_chunks(
+            vec![long_section],
+            MAX_LOCAL_CHUNKS,
+            "curated_chunks",
+            "curated_evidence"
+        )
+        .is_err());
+
+        let mut long_ext = sample_chunk("Valid chunk.".to_string());
+        long_ext.file_extension = "e".repeat(33);
+        assert!(validate_and_map_retrieved_chunks(
+            vec![long_ext],
+            MAX_LOCAL_CHUNKS,
+            "curated_chunks",
+            "curated_evidence"
+        )
+        .is_err());
+
+        let valid_mapped = validate_and_map_retrieved_chunks(
+            vec![sample_chunk("Valid chunk.".to_string())],
+            MAX_LOCAL_CHUNKS,
+            "curated_chunks",
+            "curated_evidence",
+        );
+        assert!(valid_mapped.is_ok());
     }
 }

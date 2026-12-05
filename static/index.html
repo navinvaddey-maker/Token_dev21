@@ -870,7 +870,16 @@
                                     </div>
 
                                     <div id="scenario-citations-box" style="margin-bottom: 0.9rem; display: none;">
-                                        <div class="section-label">Retrieved Internal Citations (Click to Preview Evidence)</div>
+                                        <div class="section-label">Retrieved Evidence Cards &amp; Citations</div>
+                                        <div id="scenario-evidence-toolbar" class="evidence-toolbar" style="display: none;">
+                                            <span id="scenario-evidence-summary" class="evidence-summary">0 of 0 facts selected &middot; ~0 tokens</span>
+                                            <div class="evidence-preset-pills" role="group" aria-label="Evidence selection presets">
+                                                <button type="button" class="evidence-preset-pill" data-action="selectScenarioEvidencePreset" data-arg="high">High match only</button>
+                                                <button type="button" class="evidence-preset-pill" data-action="selectScenarioEvidencePreset" data-arg="all">All</button>
+                                                <button type="button" class="evidence-preset-pill" data-action="selectScenarioEvidencePreset" data-arg="none">None</button>
+                                            </div>
+                                        </div>
+                                        <div id="scenario-evidence-cards" class="evidence-cards-list"></div>
                                         <ul id="scenario-citations-list"
                                             style="margin: 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--text-muted);">
                                         </ul>
@@ -889,6 +898,33 @@
                                             </div>
                                         </div>
                                         <div id="ask-mode-hint" class="helper-text" style="margin-bottom: 0.65rem;">Standard: verbatim [F#] passages — best for quick answers &amp; exact quotes.</div>
+
+                                        <div id="scenario-section-toggles" class="section-toggle-row" role="group" aria-label="Prompt sections and privacy controls">
+                                            <label class="section-toggle-pill">
+                                                <input type="checkbox" id="opt-scenario-include-evidence" data-change="toggleScenarioPromptOption" data-arg="include_evidence" checked>
+                                                <span>Include Evidence</span>
+                                            </label>
+                                            <label class="section-toggle-pill">
+                                                <input type="checkbox" id="opt-scenario-hide-sources" data-change="toggleScenarioPromptOption" data-arg="hide_sources">
+                                                <span>Hide Source Names</span>
+                                            </label>
+                                            <label class="section-toggle-pill">
+                                                <input type="checkbox" id="opt-scenario-include-rules" data-change="toggleScenarioPromptOption" data-arg="include_rules" checked>
+                                                <span>Grounding Rules</span>
+                                            </label>
+                                            <label class="section-toggle-pill">
+                                                <input type="checkbox" id="opt-scenario-include-format" data-change="toggleScenarioPromptOption" data-arg="include_format" checked>
+                                                <span>Output Format</span>
+                                            </label>
+                                            <label class="section-toggle-pill" id="scenario-opt-prior-wrap" style="display: none;">
+                                                <input type="checkbox" id="opt-scenario-include-prior" data-change="toggleScenarioPromptOption" data-arg="include_prior" checked>
+                                                <span>Prior Turn</span>
+                                            </label>
+                                        </div>
+
+                                        <div id="scenario-empty-selection-warn" class="evidence-empty-warn" style="display: none;" role="status">
+                                            No evidence cards selected — prompt will include your question only.
+                                        </div>
 
                                         <div class="ask-handoff-row">
                                             <button type="button" class="ask-primary-copy-btn oryx-icon-start" id="copy-scenario-output-btn"
@@ -914,6 +950,13 @@
                                             <button type="button" class="ask-secondary-btn" id="export-scenario-md-btn"
                                                 data-action="exportScenarioMarkdown">
                                                 Export .md
+                                            </button>
+                                        </div>
+
+                                        <div class="evidence-preview-bar">
+                                            <button type="button" class="ask-secondary-btn evidence-preview-toggle-btn" id="toggle-scenario-preview-btn"
+                                                data-action="toggleScenarioPromptPreview" aria-expanded="true" aria-controls="scenario-result-output">
+                                                Prompt Preview (Hide)
                                             </button>
                                         </div>
 

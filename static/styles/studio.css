@@ -3984,3 +3984,278 @@ dialog.studio-dialog.cmd-palette-dialog {
     border-color: var(--accent-border);
     font-weight: 600;
 }
+
+/* ── Interactive RAG Evidence Card Picker & Live Prompt Builder ───────────── */
+.evidence-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    margin: 0.45rem 0 0.6rem;
+    padding: 0.45rem 0.65rem;
+    border-radius: 10px;
+    background: var(--card-sub-bg, var(--surface-sub));
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+}
+
+.evidence-summary {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--head-text, var(--text-primary));
+    font-variant-numeric: tabular-nums;
+}
+
+.evidence-preset-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    flex-wrap: wrap;
+}
+
+.evidence-preset-pill {
+    appearance: none;
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 0.72rem;
+    font-weight: 500;
+    padding: 0.2rem 0.55rem;
+    border-radius: 999px;
+    background: var(--surface-card);
+    color: var(--text-secondary);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.evidence-preset-pill:hover {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    background: var(--accent-tint);
+}
+
+.evidence-cards-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+.evidence-card {
+    background: var(--surface-card);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    border-radius: 10px;
+    padding: 0.65rem 0.8rem;
+    transition: opacity 150ms ease, border-color 150ms ease, background-color 150ms ease;
+}
+
+.evidence-card:hover {
+    border-color: var(--border-strong);
+}
+
+.evidence-card--unchecked {
+    opacity: 0.56;
+    background: var(--card-sub-bg, var(--surface-sub));
+}
+
+.evidence-card-header {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.35rem;
+}
+
+.evidence-card-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    cursor: pointer;
+}
+
+.evidence-card-checkbox {
+    cursor: pointer;
+    accent-color: var(--accent-primary);
+}
+
+.evidence-fact-badge {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 0.12rem 0.42rem;
+    border-radius: 6px;
+    background: var(--tag-bg);
+    color: var(--tag-text);
+}
+
+.evidence-filename {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--head-text, var(--text-primary));
+    max-width: 18rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.evidence-hidden-pill {
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.1rem 0.42rem;
+    border-radius: 999px;
+    background: var(--surface-control);
+    color: var(--text-muted);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+}
+
+.evidence-meta-pill,
+.evidence-section-pill,
+.evidence-token-pill {
+    font-size: 0.7rem;
+    font-weight: 500;
+    padding: 0.1rem 0.42rem;
+    border-radius: 999px;
+    background: var(--card-sub-bg, var(--surface-sub));
+    color: var(--text-muted);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    font-variant-numeric: tabular-nums;
+}
+
+.evidence-section-pill {
+    max-width: 14rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.evidence-match-pill {
+    font-size: 0.69rem;
+    font-weight: 600;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+}
+
+.evidence-match-pill--high {
+    background: rgba(36, 138, 61, 0.12);
+    color: var(--success, #248A3D);
+    border: 0.5px solid rgba(36, 138, 61, 0.28);
+}
+
+.evidence-match-pill--medium {
+    background: rgba(178, 80, 0, 0.11);
+    color: var(--warning, #B25000);
+    border: 0.5px solid rgba(178, 80, 0, 0.28);
+}
+
+.evidence-match-pill--low {
+    background: var(--surface-control);
+    color: var(--text-muted);
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+}
+
+.evidence-conflict-pill {
+    font-size: 0.69rem;
+    font-weight: 600;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    background: rgba(215, 0, 21, 0.10);
+    color: var(--danger, #D70015);
+    border: 0.5px solid rgba(215, 0, 21, 0.28);
+}
+
+.evidence-snippet {
+    font-size: 0.8rem;
+    line-height: 1.45;
+    color: var(--body-text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+}
+
+.evidence-snippet--expanded {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+    white-space: pre-wrap;
+}
+
+.evidence-hl {
+    background: rgba(255, 204, 0, 0.28);
+    color: inherit;
+    padding: 0 0.15rem;
+    border-radius: 3px;
+}
+
+.evidence-expand-btn {
+    appearance: none;
+    background: transparent;
+    border: none;
+    color: var(--accent-text);
+    font-family: inherit;
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 0.2rem 0 0;
+    cursor: pointer;
+}
+
+.evidence-expand-btn:hover {
+    text-decoration: underline;
+}
+
+.section-toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.6rem;
+}
+
+.section-toggle-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.24rem 0.6rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 500;
+    color: var(--body-text);
+    background: var(--card-sub-bg, var(--surface-sub));
+    border: var(--border-width-hairline, 0.5px) solid var(--border-hairline);
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.section-toggle-pill:hover {
+    border-color: var(--accent-border);
+}
+
+.section-toggle-pill input[type="checkbox"] {
+    cursor: pointer;
+    accent-color: var(--accent-primary);
+}
+
+.evidence-empty-warn {
+    margin-bottom: 0.6rem;
+    padding: 0.48rem 0.72rem;
+    border-radius: 8px;
+    font-size: 0.76rem;
+    font-weight: 500;
+    color: var(--warning, #B25000);
+    background: rgba(178, 80, 0, 0.09);
+    border: 0.5px solid rgba(178, 80, 0, 0.28);
+}
+
+.evidence-preview-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin-bottom: 0.4rem;
+}
+
+.evidence-preview-toggle-btn {
+    min-block-size: 1.65rem;
+    padding: 0.18rem 0.55rem;
+    font-size: 0.72rem;
+}

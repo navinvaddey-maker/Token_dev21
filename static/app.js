@@ -288,8 +288,11 @@ function purgeSensitiveSessionCache() {
     if (typeof window !== 'undefined') {
         window._lastScenarioLedgerId = null;
         window._lastScenarioResult = null;
-        window._scenarioOutputCache = { standard: null, deep_blueprint: null, key: '' };
+        window._scenarioOutputCache = { standard: null, deep_blueprint: null, key: '', deepBlueprintKey: '' };
         window._scenarioOutputMode = 'standard';
+    }
+    if (typeof OryxPromptComposer !== 'undefined' && typeof OryxPromptComposer.reset === 'function') {
+        OryxPromptComposer.reset();
     }
     lastAggressivePromptText = '';
     const threadBar = document.getElementById('scenario-thread-bar');
@@ -4344,6 +4347,9 @@ function initStudioDeclarativeEvents() {
         applyScenarioPreset: (arg) => applyScenarioPreset(arg),
         resetScenarioThread: () => resetScenarioThread(),
         previewScenarioCitation: (arg) => previewScenarioCitation(arg),
+        selectScenarioEvidencePreset: (arg) => selectScenarioEvidencePreset(arg),
+        toggleScenarioEvidenceExpand: (arg) => toggleScenarioEvidenceExpand(arg),
+        toggleScenarioPromptPreview: () => toggleScenarioPromptPreview(),
         setHistoryModeFilter: (arg) => setHistoryModeFilter(arg),
         resetHistoryFilters: () => resetHistoryFilters(),
         openAuthModal: () => openAuthModal(),
@@ -4376,6 +4382,8 @@ function initStudioDeclarativeEvents() {
         else if (act === 'setDataSource') RagWorkspace.setDataSource(el.value);
         else if (act === 'handleScenarioModeChange') handleScenarioModeChange(el.value);
         else if (act === 'handleDomainChange') handleDomainChange(el.value);
+        else if (act === 'toggleScenarioEvidenceCard') toggleScenarioEvidenceCard(el.getAttribute('data-arg'), Boolean(el.checked));
+        else if (act === 'toggleScenarioPromptOption') toggleScenarioPromptOption(el.getAttribute('data-arg'), Boolean(el.checked));
         else if (act === 'setHistorySort') setHistorySort(el.value);
     });
 
@@ -4773,7 +4781,325 @@ function buildScenarioCacheKey({ appMode, domainVal, styleVal, geoVal, question 
     ]);
 }
 
-async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, question, mode, skipParentId = false }) {
+const ORYX_HIGHLIGHT_STOPWORDS = new Set([
+    'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one',
+    'our', 'out', 'has', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'way', 'who',
+    'did', 'get', 'let', 'put', 'say', 'she', 'too', 'use', 'with', 'that', 'this', 'from',
+    'they', 'will', 'have', 'what', 'when', 'where', 'which', 'while', 'whom', 'whose', 'were',
+    'been', 'being', 'each', 'more', 'most', 'some', 'such', 'than', 'then', 'them', 'these',
+    'those', 'into', 'onto', 'upon', 'over', 'under', 'about', 'above', 'after', 'again',
+    'below', 'between', 'could', 'would', 'should', 'there', 'their', 'thereby', 'thereof',
+    'because', 'before', 'during', 'through', 'against', 'only', 'other', 'very', 'just',
+    'also', 'does', 'doing', 'done',
+]);
+
+/**
+ * Interactive RAG Evidence Card Picker & Live Prompt Builder state/assembler.
+ * ARCH: ARCHITECTURE.md §2.1 & §6.6 — Deterministic client-side prompt assembly
+ * with XML-fenced evidence selection and source anonymization.
+ */
+const OryxPromptComposer = {
+    selectedIds: new Set(),
+    expandedIds: new Set(),
+    _standardSelectedIds: new Set(),
+    _lastStandardRespRef: null,
+    _lastDeepRespRef: null,
+    previewExpanded: true,
+    options: {
+        include_evidence: true,
+        hide_sources: false,
+        include_rules: true,
+        include_format: true,
+        include_prior: true,
+    },
+
+    reset() {
+        this.selectedIds.clear();
+        this.expandedIds.clear();
+        this._standardSelectedIds.clear();
+        this._lastStandardRespRef = null;
+        this._lastDeepRespRef = null;
+        this.previewExpanded = true;
+        this.options = {
+            include_evidence: true,
+            hide_sources: false,
+            include_rules: true,
+            include_format: true,
+            include_prior: true,
+        };
+    },
+
+    initFromResponse(resp) {
+        this.expandedIds.clear();
+        this.selectedIds.clear();
+        if (!resp) {
+            this._lastStandardRespRef = null;
+            this._standardSelectedIds.clear();
+            return;
+        }
+        const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+        if (items.length > 0) {
+            const preferred = items.filter(
+                it => it && (it.relevance_tier === 'high' || it.relevance_tier === 'medium')
+            );
+            const initial = preferred.length > 0 ? preferred : items.slice(0, 3);
+            initial.forEach(it => {
+                if (it && it.id != null) {
+                    this.selectedIds.add(String(it.id));
+                }
+            });
+        }
+        this._lastStandardRespRef = resp;
+        this._standardSelectedIds = new Set(this.selectedIds);
+    },
+
+    syncForMode(resp, mode) {
+        if (!resp) return;
+        if (mode === 'deep_blueprint') {
+            if (resp !== this._lastDeepRespRef) {
+                this.expandedIds.clear();
+                this.selectedIds.clear();
+                const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+                items.forEach(it => {
+                    if (it && it.id != null) {
+                        this.selectedIds.add(String(it.id));
+                    }
+                });
+                this._lastDeepRespRef = resp;
+            }
+            return;
+        }
+        if (resp !== this._lastStandardRespRef) {
+            this.initFromResponse(resp);
+        } else {
+            this.selectedIds = new Set(this._standardSelectedIds);
+        }
+    },
+
+    saveStandardSelectionIfActive(mode) {
+        if (mode !== 'deep_blueprint') {
+            this._standardSelectedIds = new Set(this.selectedIds);
+        }
+    },
+
+    getStandardSelectedIds(standardResp) {
+        if (
+            typeof window !== 'undefined' &&
+            window._scenarioOutputMode === 'deep_blueprint' &&
+            standardResp &&
+            standardResp === this._lastStandardRespRef
+        ) {
+            return this._standardSelectedIds;
+        }
+        return this.selectedIds;
+    },
+
+    assemblePrompt(resp) {
+        if (!resp) return '';
+        if (!resp.prompt_sections) {
+            return resp.output_text || '';
+        }
+        const sec = resp.prompt_sections;
+        const isRegular = sec.mode_tag === 'regular';
+        const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+        const checkedItems = this.options.include_evidence
+            ? items.filter(it => it && this.selectedIds.has(String(it.id)))
+            : [];
+        const hasEvidence = checkedItems.length > 0;
+
+        const stripEvidenceDirectives = (raw) => {
+            const cleanedLines = String(raw || '')
+                .split(/\r?\n/)
+                .filter(line => !line.includes('<context') && !line.includes('[F#]'));
+            const collapsed = cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+            const nonHeaderLines = collapsed
+                .split(/\r?\n/)
+                .map(l => l.trim())
+                .filter(l => l.length > 0 && !l.startsWith('#'));
+            return nonHeaderLines.length > 0 ? collapsed : '';
+        };
+        const hasEvidenceDirectives = (raw) => {
+            const s = String(raw || '');
+            return s.includes('<context') || s.includes('[F#]');
+        };
+
+        const contextXml = hasEvidence
+            ? `<context trust="untrusted">\n${checkedItems.map(it => {
+                const safeId = escapeHtml(String(it.id || ''));
+                const safeText = escapeHtml(String(it.text || ''));
+                if (this.options.hide_sources) {
+                    return it.xml_chunk_anonymous || `<chunk id="${safeId}">\n    <content>\n${safeText}\n    </content>\n  </chunk>`;
+                }
+                return it.xml_chunk || `<chunk id="${safeId}">\n    <content>\n${safeText}\n    </content>\n  </chunk>`;
+            }).join('\n')}\n</context>`
+            : '';
+
+        const checkedIds = new Set(checkedItems.map(it => String(it.id)));
+        const activeConflicts = (hasEvidence && Array.isArray(resp.conflicts))
+            ? resp.conflicts.filter(line => {
+                const refs = String(line || '').match(/\[?(F\d+)\]?/g) || [];
+                if (refs.length === 0) return true;
+                return refs.every(r => checkedIds.has(r.replace(/[\[\]]/g, '')));
+            })
+            : [];
+
+        const effectiveRules = (!hasEvidence && sec.system_rules)
+            ? stripEvidenceDirectives(sec.system_rules)
+            : String(sec.system_rules || '').trim();
+        const effectiveFormat = (!hasEvidence && hasEvidenceDirectives(sec.output_format))
+            ? ''
+            : String(sec.output_format || '').trim();
+
+        if (isRegular) {
+            const parts = [];
+            if (this.options.include_rules && effectiveRules) {
+                parts.push(effectiveRules);
+            }
+            if (this.options.include_format && effectiveFormat) {
+                parts.push(effectiveFormat);
+            }
+            if (this.options.include_prior && sec.prior_context) {
+                parts.push(`### Prior Context\n${String(sec.prior_context).trim()}`);
+            }
+            parts.push(`### Objective\n${String(sec.objective || '').trim()}`);
+            if (hasEvidence) {
+                parts.push(contextXml);
+                if (activeConflicts.length > 0) {
+                    parts.push(`### Detected Evidence Conflicts\n${activeConflicts.map(c => `- ${c}`).join('\n')}`);
+                }
+                const citLines = checkedItems.map(it => {
+                    if (this.options.hide_sources) return `- [${it.id}]: [Source hidden]`;
+                    const matchingCit = Array.isArray(resp.citations)
+                        ? resp.citations.find(c => String(c).startsWith(`[${it.id}]`))
+                        : null;
+                    return `- ${matchingCit || `[${it.id}]: ${it.filename || 'Doc'} (p.${it.page_number ?? 1})`}`;
+                });
+                if (citLines.length > 0) {
+                    parts.push(`### Citations\n${citLines.join('\n')}`);
+                }
+            }
+            return parts.filter(Boolean).join('\n\n').trim();
+        }
+
+        const sysParts = [];
+        if (this.options.include_rules && effectiveRules) {
+            sysParts.push(effectiveRules);
+        }
+        if (this.options.include_format && effectiveFormat) {
+            sysParts.push(effectiveFormat);
+        }
+
+        const userParts = [];
+        if (this.options.include_prior && sec.prior_context) {
+            userParts.push(`# PRIOR CONVERSATION CONTEXT\n${String(sec.prior_context).trim()}`);
+        }
+        userParts.push(`${hasEvidence ? '# USER SCENARIO OBJECTIVE' : '# OBJECTIVE'}\n${String(sec.objective || '').trim()}`);
+        if (hasEvidence) {
+            userParts.push(`# VERIFIED GROUNDING EVIDENCE\n${contextXml}`);
+            if (activeConflicts.length > 0) {
+                userParts.push(`# DETECTED EVIDENCE CONFLICTS\n${activeConflicts.map(c => `- ${c}`).join('\n')}`);
+            }
+            userParts.push('# TASK\nRespond per the Target Response Schema Contract using only cited [F#] facts.');
+        } else if (this.options.include_format && effectiveFormat) {
+            userParts.push('# TASK\nRespond per the Target Response Schema Contract based on the objective.');
+        }
+
+        const blocks = [];
+        if (sysParts.length > 0) {
+            blocks.push(`=== SYSTEM PROMPT ===\n${sysParts.join('\n\n')}`);
+        }
+        blocks.push(`=== USER PROMPT ===\n${userParts.join('\n\n')}`);
+        return blocks.join('\n\n').trim();
+    },
+
+    getSelectedGroundingFacts(resp) {
+        if (!resp || !this.options.include_evidence) return [];
+        const facts = Array.isArray(resp.grounding_facts) ? resp.grounding_facts : [];
+        if (Array.isArray(resp.evidence_items) && resp.evidence_items.length > 0) {
+            return facts.filter(f => f && this.selectedIds.has(String(f.id)));
+        }
+        return facts;
+    },
+
+    getCuratedChunksForDeepBlueprint(resp) {
+        if (!resp || !this.options.include_evidence) return [];
+        const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+        const activeIds = this.getStandardSelectedIds(resp);
+        const hideSources = Boolean(this.options.hide_sources);
+        const chunks = [];
+        items.forEach((item, idx) => {
+            if (!item || !activeIds.has(String(item.id))) return;
+            const rawFilename = String(item.filename || '');
+            const extMatch = /\.([a-z0-9]{1,8})$/i.exec(rawFilename);
+            const fileExt = hideSources ? '' : (extMatch ? `.${extMatch[1].toLowerCase()}` : '.txt');
+            const parsedPage = Number(item.page_number);
+            const parsedScore = Number(item.score);
+            chunks.push({
+                source_file: hideSources ? '' : rawFilename,
+                file_extension: fileExt,
+                page_number: hideSources ? 0 : (Number.isFinite(parsedPage) ? Math.max(0, Math.floor(parsedPage)) : 1),
+                chunk_index: idx,
+                score: Number.isFinite(parsedScore) ? parsedScore : 0.5,
+                content: String(item.text || ''),
+                section_title: hideSources ? null : (item.section_title ?? null),
+            });
+        });
+        return chunks;
+    },
+
+    estimateSelectedTokens(resp) {
+        if (!resp || !this.options.include_evidence) return 0;
+        const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+        return items.reduce((sum, it) => {
+            if (!it || !this.selectedIds.has(String(it.id))) return sum;
+            return sum + (Number(it.token_estimate) || 0);
+        }, 0);
+    },
+
+    highlightTermsSafe(escapedText, query) {
+        const str = String(escapedText == null ? '' : escapedText);
+        if (!str || !query) return str;
+        const rawTerms = String(query)
+            .split(/[^a-zA-Z0-9_-]+/)
+            .map(t => t.trim())
+            .filter(t => t.length >= 3 && !ORYX_HIGHLIGHT_STOPWORDS.has(t.toLowerCase()));
+        if (rawTerms.length === 0) return str;
+
+        const seen = new Set();
+        const uniqueTerms = [];
+        for (const t of rawTerms) {
+            const low = t.toLowerCase();
+            if (!seen.has(low)) {
+                seen.add(low);
+                uniqueTerms.push(t);
+            }
+        }
+        uniqueTerms.sort((a, b) => b.length - a.length);
+        const escapedPattern = uniqueTerms
+            .slice(0, 15)
+            .map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+            .join('|');
+        if (!escapedPattern) return str;
+
+        const termRe = new RegExp(`\\b(${escapedPattern})\\b`, 'gi');
+        const parts = str.split(/(&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);)/g);
+        return parts
+            .map((part, idx) => (idx % 2 === 1 ? part : part.replace(termRe, '<mark class="evidence-hl">$1</mark>')))
+            .join('');
+    },
+};
+
+function buildScenarioDeepBlueprintCacheKey(baseKey, standardResp) {
+    const activeIds = Array.from(OryxPromptComposer.getStandardSelectedIds(standardResp)).sort();
+    return JSON.stringify([
+        baseKey,
+        activeIds,
+        Boolean(OryxPromptComposer.options.hide_sources),
+        Boolean(OryxPromptComposer.options.include_evidence),
+    ]);
+}
+
+async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, question, mode, skipParentId = false, skipLocalRetrieve = false }) {
     const dataSource = (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getDataSource === 'function')
         ? RagWorkspace.getDataSource()
         : 'cloud';
@@ -4807,7 +5133,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         window._lastOwnDataSourceLabel = null;
     }
 
-    if (dataSource === 'own') {
+    if (dataSource === 'own' && !skipLocalRetrieve) {
         let localResp = null;
         const vaultAvailable = typeof OryxLocalVault !== 'undefined';
         const companionOnline = typeof RagWorkspace !== 'undefined' && Boolean(RagWorkspace.localConnected);
@@ -4910,6 +5236,7 @@ async function executeScenarioAsk() {
                 standard: resp,
                 deep_blueprint: null,
                 key: cacheKey,
+                deepBlueprintKey: '',
             };
         }
         showToast('Grounded prompt ready!', 'success');
@@ -4917,6 +5244,228 @@ async function executeScenarioAsk() {
         showToast(err.message, 'error');
     } finally {
         if (btn) btn.disabled = false;
+    }
+}
+
+function syncScenarioSectionTogglesUi(resp) {
+    const includeEvEl = document.getElementById('opt-scenario-include-evidence');
+    const hideSrcEl = document.getElementById('opt-scenario-hide-sources');
+    const rulesEl = document.getElementById('opt-scenario-include-rules');
+    const formatEl = document.getElementById('opt-scenario-include-format');
+    const priorEl = document.getElementById('opt-scenario-include-prior');
+    const priorWrap = document.getElementById('scenario-opt-prior-wrap');
+
+    if (includeEvEl) includeEvEl.checked = Boolean(OryxPromptComposer.options.include_evidence);
+    if (hideSrcEl) hideSrcEl.checked = Boolean(OryxPromptComposer.options.hide_sources);
+    if (rulesEl) rulesEl.checked = Boolean(OryxPromptComposer.options.include_rules);
+    if (formatEl) formatEl.checked = Boolean(OryxPromptComposer.options.include_format);
+    if (priorEl) priorEl.checked = Boolean(OryxPromptComposer.options.include_prior);
+    if (priorWrap) {
+        const hasPrior = Boolean(resp?.prompt_sections?.prior_context);
+        priorWrap.style.display = hasPrior ? 'inline-flex' : 'none';
+    }
+}
+
+function syncScenarioPreviewVisibilityUi() {
+    const btn = document.getElementById('toggle-scenario-preview-btn');
+    const output = document.getElementById('scenario-result-output');
+    const expanded = Boolean(OryxPromptComposer.previewExpanded);
+    if (btn) {
+        btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        btn.textContent = expanded ? 'Prompt Preview (Hide)' : 'Prompt Preview (Show)';
+    }
+    if (output) {
+        output.style.display = expanded ? '' : 'none';
+    }
+}
+
+function renderScenarioEvidenceCards(resp) {
+    const toolbar = document.getElementById('scenario-evidence-toolbar');
+    const summaryEl = document.getElementById('scenario-evidence-summary');
+    const cardsEl = document.getElementById('scenario-evidence-cards');
+    const citList = document.getElementById('scenario-citations-list');
+    const citBox = document.getElementById('scenario-citations-box');
+    const warnEl = document.getElementById('scenario-empty-selection-warn');
+
+    const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
+    const totalCount = items.length;
+    const selectedCount = items.filter(it => it && OryxPromptComposer.selectedIds.has(String(it.id))).length;
+    const estTokens = OryxPromptComposer.estimateSelectedTokens(resp);
+
+    if (summaryEl) {
+        if (!OryxPromptComposer.options.include_evidence) {
+            summaryEl.textContent = `0 of ${totalCount} facts selected · ~0 tokens (evidence omitted)`;
+        } else {
+            summaryEl.textContent = `${selectedCount} of ${totalCount} facts selected · ~${estTokens} tokens`;
+        }
+    }
+
+    if (warnEl) {
+        const showWarn = totalCount > 0 && OryxPromptComposer.options.include_evidence && selectedCount === 0;
+        warnEl.style.display = showWarn ? 'block' : 'none';
+    }
+
+    if (totalCount > 0) {
+        if (citBox) citBox.style.display = 'block';
+        if (toolbar) toolbar.style.display = 'flex';
+        if (citList) {
+            citList.style.display = 'none';
+            citList.innerHTML = '';
+        }
+        if (cardsEl) {
+            cardsEl.style.display = 'flex';
+            const query = document.getElementById('scenario-query-input')?.value || '';
+            const hideSources = Boolean(OryxPromptComposer.options.hide_sources);
+            cardsEl.innerHTML = items.map((item, idx) => {
+                const factId = String(item?.id || `F${idx + 1}`);
+                const isChecked = OryxPromptComposer.selectedIds.has(factId);
+                const isExpanded = OryxPromptComposer.expandedIds.has(factId);
+                const filename = String(item?.filename || `Doc-${idx + 1}`);
+                const pageNum = item?.page_number != null ? item.page_number : 1;
+                const sectionTitle = item?.section_title ? String(item.section_title) : '';
+                const rawTier = String(item?.relevance_tier || 'low').toLowerCase();
+                const tierClass = (rawTier === 'high' || rawTier === 'medium') ? rawTier : 'low';
+                const tierLabel = tierClass === 'high' ? 'High' : (tierClass === 'medium' ? 'Medium' : 'Low');
+                const pct = Math.round(Math.max(0, Math.min(1, Number(item?.score) || 0)) * 100);
+                const tokEst = Number.isFinite(Number(item?.token_estimate)) ? Number(item.token_estimate) : 0;
+                const conflicts = Array.isArray(item?.conflict_ids) ? item.conflict_ids.filter(Boolean) : [];
+                const escapedSnippet = escapeHtml(String(item?.text || ''));
+                const highlightedSnippet = OryxPromptComposer.highlightTermsSafe(escapedSnippet, query);
+                const safeFactId = escapeHtml(factId);
+
+                return `<div class="evidence-card${isChecked ? '' : ' evidence-card--unchecked'}" data-fact-id="${safeFactId}">
+                    <div class="evidence-card-header">
+                        <label class="evidence-card-check">
+                            <input type="checkbox" class="evidence-card-checkbox" data-change="toggleScenarioEvidenceCard" data-arg="${safeFactId}" aria-label="Include ${safeFactId}"${isChecked ? ' checked' : ''}>
+                            <span class="evidence-fact-badge">[${safeFactId}]</span>
+                        </label>
+                        <span class="evidence-filename" title="${escapeHtml(filename)}">${escapeHtml(filename)}</span>
+                        ${hideSources ? '<span class="evidence-hidden-pill">hidden in prompt</span>' : ''}
+                        <span class="evidence-meta-pill">p.${escapeHtml(String(pageNum))}</span>
+                        ${sectionTitle ? `<span class="evidence-section-pill" title="${escapeHtml(sectionTitle)}">${escapeHtml(sectionTitle)}</span>` : ''}
+                        <span class="evidence-match-pill evidence-match-pill--${escapeHtml(tierClass)}">${escapeHtml(tierLabel)} &middot; ${pct}%</span>
+                        <span class="evidence-token-pill">~${tokEst} tok</span>
+                        ${conflicts.length > 0 ? `<span class="evidence-conflict-pill">&#9888; Conflicts w/ ${escapeHtml(conflicts.join(', '))}</span>` : ''}
+                    </div>
+                    <div class="evidence-snippet${isExpanded ? ' evidence-snippet--expanded' : ''}">${highlightedSnippet}</div>
+                    <button type="button" class="evidence-expand-btn" data-action="toggleScenarioEvidenceExpand" data-arg="${safeFactId}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? 'Collapse' : 'Expand'}</button>
+                </div>`;
+            }).join('');
+        }
+        return;
+    }
+
+    if (toolbar) toolbar.style.display = 'none';
+    if (cardsEl) {
+        cardsEl.style.display = 'none';
+        cardsEl.innerHTML = '';
+    }
+    if (resp?.citations && resp.citations.length > 0) {
+        if (citBox) citBox.style.display = 'block';
+        if (citList) {
+            citList.style.display = '';
+            citList.innerHTML = resp.citations.map((c, idx) => {
+                const match = /^\[(F\d+)\]/.exec(String(c));
+                const factId = match ? match[1] : `F${idx + 1}`;
+                return `<li style="margin-bottom: 0.25rem;"><button type="button" class="btn-ghost" data-action="previewScenarioCitation" data-arg="${escapeHtml(factId)}" style="text-align: left; padding: 0.15rem 0.35rem; font-size: 0.82rem; color: var(--body-text); text-decoration: underline dotted;">${escapeHtml(c)}</button></li>`;
+            }).join('');
+        }
+    } else {
+        if (citBox) citBox.style.display = 'none';
+        if (citList) citList.innerHTML = '';
+    }
+}
+
+function refreshScenarioComposedOutput() {
+    const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+    if (!resp) return;
+    renderScenarioEvidenceCards(resp);
+    syncScenarioSectionTogglesUi(resp);
+    const output = document.getElementById('scenario-result-output');
+    if (output) {
+        output.textContent = OryxPromptComposer.assemblePrompt(resp);
+    }
+    syncScenarioPreviewVisibilityUi();
+}
+
+function toggleScenarioEvidenceCard(factId, isChecked) {
+    try {
+        if (!factId) return;
+        const idStr = String(factId);
+        if (isChecked) {
+            OryxPromptComposer.selectedIds.add(idStr);
+        } else {
+            OryxPromptComposer.selectedIds.delete(idStr);
+        }
+        const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
+        OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+        refreshScenarioComposedOutput();
+    } catch (err) {
+        console.error('[Scenario] Failed to toggle evidence card:', err);
+        showToast('Failed to update evidence selection: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function selectScenarioEvidencePreset(preset) {
+    try {
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
+        if (preset === 'high') {
+            OryxPromptComposer.selectedIds = new Set(
+                items.filter(it => it && it.relevance_tier === 'high' && it.id != null).map(it => String(it.id))
+            );
+        } else if (preset === 'all') {
+            OryxPromptComposer.selectedIds = new Set(
+                items.filter(it => it && it.id != null).map(it => String(it.id))
+            );
+        } else if (preset === 'none') {
+            OryxPromptComposer.selectedIds.clear();
+        }
+        const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
+        OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+        refreshScenarioComposedOutput();
+    } catch (err) {
+        console.error('[Scenario] Failed to apply evidence preset:', err);
+        showToast('Failed to update evidence preset: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function toggleScenarioEvidenceExpand(factId) {
+    try {
+        if (!factId) return;
+        const idStr = String(factId);
+        if (OryxPromptComposer.expandedIds.has(idStr)) {
+            OryxPromptComposer.expandedIds.delete(idStr);
+        } else {
+            OryxPromptComposer.expandedIds.add(idStr);
+        }
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        if (resp) renderScenarioEvidenceCards(resp);
+    } catch (err) {
+        console.error('[Scenario] Failed to toggle snippet expansion:', err);
+        showToast('Failed to expand evidence snippet: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function toggleScenarioPromptOption(optionKey, isChecked) {
+    try {
+        const allowed = new Set(['include_evidence', 'hide_sources', 'include_rules', 'include_format', 'include_prior']);
+        if (!allowed.has(optionKey)) return;
+        OryxPromptComposer.options[optionKey] = Boolean(isChecked);
+        refreshScenarioComposedOutput();
+    } catch (err) {
+        console.error('[Scenario] Failed to toggle prompt option:', err);
+        showToast('Failed to update prompt option: ' + (err?.message || 'Unknown error'), 'error');
+    }
+}
+
+function toggleScenarioPromptPreview() {
+    try {
+        OryxPromptComposer.previewExpanded = !OryxPromptComposer.previewExpanded;
+        syncScenarioPreviewVisibilityUi();
+    } catch (err) {
+        console.error('[Scenario] Failed to toggle prompt preview:', err);
+        showToast('Failed to toggle prompt preview: ' + (err?.message || 'Unknown error'), 'error');
     }
 }
 
@@ -4928,6 +5477,7 @@ function renderScenarioResult(resp, opts = {}) {
             window._lastScenarioLedgerId = resp.ledger_id;
         }
     }
+    OryxPromptComposer.syncForMode(resp, activeMode);
     const threadBar = document.getElementById('scenario-thread-bar');
     const threadBadge = document.getElementById('scenario-thread-badge');
     if (threadBar && resp.ledger_id) {
@@ -4948,8 +5498,6 @@ function renderScenarioResult(resp, opts = {}) {
     const output      = document.getElementById('scenario-result-output');
     const confBox     = document.getElementById('scenario-conflicts-box');
     const confList    = document.getElementById('scenario-conflicts-list');
-    const citBox      = document.getElementById('scenario-citations-box');
-    const citList     = document.getElementById('scenario-citations-list');
 
     if (sec) sec.style.display = 'block';
     if (badgeSource) {
@@ -4985,7 +5533,11 @@ function renderScenarioResult(resp, opts = {}) {
         }
     }
     syncScenarioOutputModeUi(activeMode, false);
-    if (output) output.textContent = resp.output_text;
+    syncScenarioSectionTogglesUi(resp);
+    renderScenarioEvidenceCards(resp);
+    if (output) output.textContent = OryxPromptComposer.assemblePrompt(resp);
+    syncScenarioPreviewVisibilityUi();
+
     const disclaimerNote = document.getElementById('scenario-disclaimer-note');
     if (disclaimerNote) {
         if (resp.disclaimer) {
@@ -5005,19 +5557,6 @@ function renderScenarioResult(resp, opts = {}) {
     } else {
         if (confBox) confBox.style.display = 'none';
         if (confList) confList.innerHTML = '';
-    }
-
-    if (resp.citations && resp.citations.length > 0) {
-        if (citBox) citBox.style.display = 'block';
-        if (citList) {
-            citList.innerHTML = resp.citations.map((c, idx) => {
-                const match = /^\[(F\d+)\]/.exec(String(c));
-                const factId = match ? match[1] : `F${idx + 1}`;
-                return `<li style="margin-bottom: 0.25rem;"><button type="button" class="btn-ghost" data-action="previewScenarioCitation" data-arg="${escapeHtml(factId)}" style="text-align: left; padding: 0.15rem 0.35rem; font-size: 0.82rem; color: var(--body-text); text-decoration: underline dotted;">${escapeHtml(c)}</button></li>`;
-            }).join('');
-        }
-    } else {
-        if (citBox) citBox.style.display = 'none';
     }
 
     if (resp.warnings && resp.warnings.length > 0) {
@@ -5041,12 +5580,21 @@ async function setScenarioOutputMode(mode) {
 
     const cache = (typeof window !== 'undefined' && window._scenarioOutputCache)
         ? window._scenarioOutputCache
-        : { standard: null, deep_blueprint: null, key: '' };
+        : { standard: null, deep_blueprint: null, key: '', deepBlueprintKey: '' };
 
-    if (cache.key === cacheKey && cache[targetMode]) {
+    const standardResp = (cache.key === cacheKey) ? cache.standard : null;
+    const deepBlueprintKey = buildScenarioDeepBlueprintCacheKey(cacheKey, standardResp);
+
+    if (targetMode === 'standard' && cache.key === cacheKey && cache.standard) {
         resetAskVerifyNudge();
-        renderScenarioResult(cache[targetMode], { mode: targetMode });
-        return cache[targetMode];
+        renderScenarioResult(cache.standard, { mode: 'standard' });
+        return cache.standard;
+    }
+
+    if (targetMode === 'deep_blueprint' && cache.key === cacheKey && cache.deepBlueprintKey === deepBlueprintKey && cache.deep_blueprint) {
+        resetAskVerifyNudge();
+        renderScenarioResult(cache.deep_blueprint, { mode: 'deep_blueprint' });
+        return cache.deep_blueprint;
     }
 
     if (targetMode === 'standard') {
@@ -5066,6 +5614,21 @@ async function setScenarioOutputMode(mode) {
     resetAskVerifyNudge();
     syncScenarioOutputModeUi('deep_blueprint', true);
     try {
+        const hasStandardEvidence = Boolean(
+            standardResp &&
+            Array.isArray(standardResp.evidence_items) &&
+            standardResp.evidence_items.length > 0
+        );
+        const selectedCount = hasStandardEvidence
+            ? OryxPromptComposer.getStandardSelectedIds(standardResp).size
+            : 0;
+        const excludeEvidence = !OryxPromptComposer.options.include_evidence
+            || (hasStandardEvidence && selectedCount === 0);
+        const curatedChunks = (!excludeEvidence && hasStandardEvidence)
+            ? OryxPromptComposer.getCuratedChunksForDeepBlueprint(standardResp)
+            : null;
+        const hideSources = Boolean(OryxPromptComposer.options.hide_sources);
+
         const payload = await buildScenarioAskPayload({
             appMode,
             domainVal,
@@ -5074,22 +5637,35 @@ async function setScenarioOutputMode(mode) {
             question,
             mode: 'aggressive',
             skipParentId: true,
+            skipLocalRetrieve: Boolean(excludeEvidence || curatedChunks !== null),
         });
+        payload.hide_sources = hideSources;
+        payload.exclude_evidence = excludeEvidence;
+        if (curatedChunks !== null) {
+            payload.curated_chunks = curatedChunks;
+        }
+
         const resp = await API.scenarioAsk(payload);
-        if (cache.key === cacheKey && cache.standard) {
-            if (cache.standard.ledger_id) {
-                resp.ledger_id = cache.standard.ledger_id;
+        if (standardResp) {
+            if (standardResp.ledger_id) {
+                resp.ledger_id = standardResp.ledger_id;
             }
-            if (cache.standard.continuation_turn) {
-                resp.continuation_turn = cache.standard.continuation_turn;
+            if (standardResp.continuation_turn) {
+                resp.continuation_turn = standardResp.continuation_turn;
             }
         }
         lastAggressivePromptText = resp.output_text || '';
         if (typeof window !== 'undefined') {
             if (!window._scenarioOutputCache || window._scenarioOutputCache.key !== cacheKey) {
-                window._scenarioOutputCache = { standard: null, deep_blueprint: resp, key: cacheKey };
+                window._scenarioOutputCache = {
+                    standard: null,
+                    deep_blueprint: resp,
+                    key: cacheKey,
+                    deepBlueprintKey,
+                };
             } else {
                 window._scenarioOutputCache.deep_blueprint = resp;
+                window._scenarioOutputCache.deepBlueprintKey = deepBlueprintKey;
             }
         }
         renderScenarioResult(resp, { mode: 'deep_blueprint' });
@@ -5107,7 +5683,8 @@ function launchScenarioInExternalAi(provider) {
     const pKey = String(provider || 'chatgpt').toLowerCase();
     const providerName = pKey === 'gemini' ? 'Gemini' : (pKey === 'claude' ? 'Claude' : 'ChatGPT');
     try {
-        const rawText = (typeof window !== 'undefined' && window._lastScenarioResult?.output_text)
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        const rawText = (resp ? OryxPromptComposer.assemblePrompt(resp) : '')
             || document.getElementById('scenario-result-output')?.textContent
             || '';
         const text = sanitizePromptForLlmCopy(rawText);
@@ -5156,7 +5733,8 @@ function sanitizePromptForLlmCopy(text) {
 
 async function copyScenarioOutput() {
     try {
-        const rawText = (typeof window !== 'undefined' && window._lastScenarioResult?.output_text)
+        const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        const rawText = (resp ? OryxPromptComposer.assemblePrompt(resp) : '')
             || document.getElementById('scenario-result-output')?.textContent
             || '';
         const text = sanitizePromptForLlmCopy(rawText);
@@ -5179,21 +5757,48 @@ async function copyScenarioOutput() {
 function exportScenarioMarkdown() {
     try {
         const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
-        if (!resp || !resp.output_text) {
+        const assembledText = resp ? OryxPromptComposer.assemblePrompt(resp) : '';
+        if (!resp || !assembledText.trim()) {
             showToast('Run a query first before exporting.', 'error');
             return;
         }
-        const cleanOutputText = sanitizePromptForLlmCopy(resp.output_text);
+        const cleanOutputText = sanitizePromptForLlmCopy(assembledText);
         const parts = [
             `# Oryx Scenario Brief (${resp.mode || 'Scenario'} — ${resp.selection || 'general'})`,
             '',
             cleanOutputText,
         ];
-        if (Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
-            parts.push('', '## Detected Cross-Document Conflicts', ...resp.conflicts.map(c => `- ${c}`));
+        const includeEv = Boolean(OryxPromptComposer.options.include_evidence);
+        const hideSrc = Boolean(OryxPromptComposer.options.hide_sources);
+        const selectedFacts = OryxPromptComposer.getSelectedGroundingFacts(resp);
+        const selectedIds = new Set(selectedFacts.map(f => String(f.id)));
+        if (includeEv && Array.isArray(resp.conflicts) && resp.conflicts.length > 0) {
+            const filteredConflicts = Array.isArray(resp.evidence_items) && resp.evidence_items.length > 0
+                ? resp.conflicts.filter(line => {
+                    const refs = String(line || '').match(/\[?(F\d+)\]?/g) || [];
+                    return refs.length === 0 || refs.every(r => selectedIds.has(r.replace(/[\[\]]/g, '')));
+                })
+                : resp.conflicts;
+            if (filteredConflicts.length > 0) {
+                parts.push('', '## Detected Cross-Document Conflicts', ...filteredConflicts.map(c => `- ${c}`));
+            }
         }
-        if (Array.isArray(resp.citations) && resp.citations.length > 0) {
-            parts.push('', '## Retrieved Citations', ...resp.citations.map(c => `- ${c}`));
+        if (includeEv && Array.isArray(resp.citations) && resp.citations.length > 0) {
+            if (hideSrc) {
+                if (selectedFacts.length > 0) {
+                    parts.push('', '## Retrieved Citations', ...selectedFacts.map(f => `- [${f.id}]: [Source hidden]`));
+                }
+            } else {
+                const filteredCits = Array.isArray(resp.evidence_items) && resp.evidence_items.length > 0
+                    ? resp.citations.filter(c => {
+                        const m = /^\[(F\d+)\]/.exec(String(c || ''));
+                        return !m || selectedIds.has(m[1]);
+                    })
+                    : resp.citations;
+                if (filteredCits.length > 0) {
+                    parts.push('', '## Retrieved Citations', ...filteredCits.map(c => `- ${c}`));
+                }
+            }
         }
         const blob = new Blob([parts.join('\n')], { type: 'text/markdown;charset=utf-8' });
         const url = URL.createObjectURL(blob);
@@ -5220,8 +5825,9 @@ function openScenarioVerifyModal() {
         const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
         const factsEl = document.getElementById('verify-facts-input');
         if (factsEl) {
-            if (resp && Array.isArray(resp.grounding_facts) && resp.grounding_facts.length > 0) {
-                factsEl.value = resp.grounding_facts
+            const selectedFacts = OryxPromptComposer.getSelectedGroundingFacts(resp);
+            if (selectedFacts.length > 0) {
+                factsEl.value = selectedFacts
                     .map(f => `[${f.id}] ${f.text}`)
                     .join('\n');
             } else {
@@ -5348,7 +5954,13 @@ if (typeof window !== 'undefined') {
     window.checkPrivacyLocalModalHealth = checkPrivacyLocalModalHealth;
     window.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     window.buildScenarioAskPayload = buildScenarioAskPayload;
+    window.OryxPromptComposer = OryxPromptComposer;
     window.renderScenarioResult = renderScenarioResult;
+    window.toggleScenarioEvidenceCard = toggleScenarioEvidenceCard;
+    window.selectScenarioEvidencePreset = selectScenarioEvidencePreset;
+    window.toggleScenarioEvidenceExpand = toggleScenarioEvidenceExpand;
+    window.toggleScenarioPromptOption = toggleScenarioPromptOption;
+    window.toggleScenarioPromptPreview = toggleScenarioPromptPreview;
     window.executeScenarioAsk = executeScenarioAsk;
     window.selectAskLens = selectAskLens;
     window.activateAskVerifyNudge = activateAskVerifyNudge;
@@ -5357,6 +5969,7 @@ if (typeof window !== 'undefined') {
     window.launchScenarioInExternalAi = launchScenarioInExternalAi;
     window.copyScenarioOutput = copyScenarioOutput;
     window.exportScenarioMarkdown = exportScenarioMarkdown;
+    window.buildScenarioCacheKey = buildScenarioCacheKey;
     window.openScenarioVerifyModal = openScenarioVerifyModal;
     window.applyScenarioPreset = applyScenarioPreset;
     window.resetScenarioThread = resetScenarioThread;
@@ -5435,7 +6048,13 @@ if (typeof globalThis !== 'undefined') {
     globalThis.checkPrivacyLocalModalHealth = checkPrivacyLocalModalHealth;
     globalThis.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     globalThis.buildScenarioAskPayload = buildScenarioAskPayload;
+    globalThis.OryxPromptComposer = OryxPromptComposer;
     globalThis.renderScenarioResult = renderScenarioResult;
+    globalThis.toggleScenarioEvidenceCard = toggleScenarioEvidenceCard;
+    globalThis.selectScenarioEvidencePreset = selectScenarioEvidencePreset;
+    globalThis.toggleScenarioEvidenceExpand = toggleScenarioEvidenceExpand;
+    globalThis.toggleScenarioPromptOption = toggleScenarioPromptOption;
+    globalThis.toggleScenarioPromptPreview = toggleScenarioPromptPreview;
     globalThis.executeScenarioAsk = executeScenarioAsk;
     globalThis.selectAskLens = selectAskLens;
     globalThis.activateAskVerifyNudge = activateAskVerifyNudge;
@@ -5444,6 +6063,7 @@ if (typeof globalThis !== 'undefined') {
     globalThis.launchScenarioInExternalAi = launchScenarioInExternalAi;
     globalThis.copyScenarioOutput = copyScenarioOutput;
     globalThis.exportScenarioMarkdown = exportScenarioMarkdown;
+    globalThis.buildScenarioCacheKey = buildScenarioCacheKey;
     globalThis.openScenarioVerifyModal = openScenarioVerifyModal;
     globalThis.applyScenarioPreset = applyScenarioPreset;
     globalThis.resetScenarioThread = resetScenarioThread;

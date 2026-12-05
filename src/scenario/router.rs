@@ -72,6 +72,21 @@ fn find_next_context_tag(slice: &str) -> Option<usize> {
     }
 }
 
+/// Optional evidence curation and source-privacy controls for [`ScenarioModeRouter::handle_ask_with_options`].
+///
+/// // ARCH: ARCHITECTURE.md §2.1 & §6.6 — Supports Interactive RAG Evidence Card Picker controls
+/// // (`hide_sources`, `exclude_evidence`, and `curated_chunks`) across Scenario and Regular modes.
+#[derive(Debug, Clone, Default)]
+pub struct ScenarioAskOptions {
+    /// When `true`, strips `source`, `page`, `section`, `reliability`, and `verification`
+    /// metadata from `<chunk>` tags and Regular citations in `output_text`.
+    pub hide_sources: bool,
+    /// When `true`, skips RAG retrieval and omits all evidence chunks from prompt composition.
+    pub exclude_evidence: bool,
+    /// Optional pre-selected subset of chunks bypassing RAG retrieval when non-empty.
+    pub curated_chunks: Option<Vec<crate::types::RagChunk>>,
+}
+
 /// Exclusive data source selector for Ask RAG (`ARCHITECTURE.md` §2.1).
 #[derive(Debug, Clone)]
 pub enum ScenarioDataSource {
@@ -315,6 +330,20 @@ impl ScenarioModeRouter {
         &self,
         input: ScenarioAskInput<'_>,
     ) -> Result<ScenarioResponse, String> {
+        self.handle_ask_with_options(input, ScenarioAskOptions::default())
+            .await
+    }
+
+    /// Ask RAG entrypoint supporting Interactive Evidence Card Picker options (`hide_sources`,
+    /// `exclude_evidence`, and `curated_chunks`).
+    ///
+    /// # Errors
+    /// Returns `Err` on validation, egress guard, or cloud retrieval failure.
+    pub async fn handle_ask_with_options(
+        &self,
+        input: ScenarioAskInput<'_>,
+        options: ScenarioAskOptions,
+    ) -> Result<ScenarioResponse, String> {
         let ScenarioAskInput {
             tenant_id,
             app_mode,
@@ -384,68 +413,93 @@ impl ScenarioModeRouter {
                 let adaptive_top_k = adaptive_top_k_for_complexity(pre_retrieval_complexity);
 
                 let is_own_data = matches!(data_source, ScenarioDataSource::Own { .. });
-                let (filtered_chunks, base_namespace) = match data_source {
-                    ScenarioDataSource::Own { local_chunks } => {
-                        // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely,
-                        // while applying the same deduplication/diversity/topical guards as Cloud RAG.
-                        (
-                            prepare_own_local_chunks(question, local_chunks),
-                            "local_own_data".to_string(),
-                        )
-                    }
-                    ScenarioDataSource::Cloud => {
-                        let mut base_namespace = domain_cfg.rag_namespace.clone();
-                        if let Some(geo) = geography {
-                            base_namespace = format!("{}_{}", base_namespace, geo.to_lowercase());
-                        }
+                let mut cloud_namespace = domain_cfg.rag_namespace.clone();
+                if let Some(geo) = geography {
+                    cloud_namespace = format!("{}_{}", cloud_namespace, geo.to_lowercase());
+                }
 
-                        let mut permitted_ns = ScenarioNamespaceGuard::get_permitted_namespaces(
-                            "scenario",
-                            Some(&base_namespace),
-                            user_business_type,
-                        );
-                        // FIX: D6 — accept documents whose ingested `domain` is one of this scenario
-                        // domain's declared aliases (e.g. `legal` for `legal_docs`). Exact-match only, so
-                        // other domains (e.g. a `legal` doc in a Finance scenario) stay isolated.
-                        // ARCH: §1.4 — scenario domains isolate retrieval by namespace.
-                        permitted_ns.extend(domain_cfg.document_domain_aliases.iter().cloned());
-
-                        // RAG Retrieval restricted to domain namespace with pre-truncation filtering (D2)
-                        let min_sim = domain_cfg.min_similarity.unwrap_or(0.40);
-                        let query = RetrievalQuery {
-                            query_text: question.to_string(),
-                            user_id: user_id.to_string(),
-                            document_ids: document_ids.map(<[String]>::to_vec),
-                            top_k: adaptive_top_k,
-                            min_similarity: min_sim,
-                        };
-
-                        let filter_fn = |res: &crate::rag::types::SearchResult| {
-                            ScenarioNamespaceGuard::is_chunk_permitted(
-                                res.document_domain.as_deref(),
-                                Some(&res.document_filename),
-                                &permitted_ns,
-                            ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
-                                question,
-                                &res.chunk.content,
-                                res.chunk
-                                    .metadata
-                                    .as_ref()
-                                    .and_then(|m| m.section_title.as_deref()),
+                let curated_non_empty = options.curated_chunks.filter(|c| !c.is_empty());
+                let used_curated_cloud =
+                    !options.exclude_evidence && !is_own_data && curated_non_empty.is_some();
+                let (filtered_chunks, base_namespace) = if options.exclude_evidence {
+                    (
+                        Vec::new(),
+                        if is_own_data {
+                            "local_own_data".to_string()
+                        } else {
+                            cloud_namespace
+                        },
+                    )
+                } else if let Some(curated) = curated_non_empty {
+                    // ARCH: Interactive Evidence Card Picker — bypasses RAG retrieval and sends
+                    // only the user's selected subset of chunks into prompt composition.
+                    (
+                        curated,
+                        if is_own_data {
+                            "local_own_data".to_string()
+                        } else {
+                            cloud_namespace
+                        },
+                    )
+                } else {
+                    match data_source {
+                        ScenarioDataSource::Own { local_chunks } => {
+                            // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely,
+                            // while applying the same deduplication/diversity/topical guards as Cloud RAG.
+                            (
+                                prepare_own_local_chunks(question, local_chunks),
+                                "local_own_data".to_string(),
                             )
-                        };
+                        }
+                        ScenarioDataSource::Cloud => {
+                            let mut permitted_ns = ScenarioNamespaceGuard::get_permitted_namespaces(
+                                "scenario",
+                                Some(&cloud_namespace),
+                                user_business_type,
+                            );
+                            // FIX: D6 — accept documents whose ingested `domain` is one of this scenario
+                            // domain's declared aliases (e.g. `legal` for `legal_docs`). Exact-match only, so
+                            // other domains (e.g. a `legal` doc in a Finance scenario) stay isolated.
+                            // ARCH: §1.4 — scenario domains isolate retrieval by namespace.
+                            permitted_ns.extend(domain_cfg.document_domain_aliases.iter().cloned());
 
-                        // FIX: D3 — propagate retrieval errors rather than masking as empty knowledge
-                        let fetched_hits = retriever
-                            .retrieve_filtered_scoped(tenant_id, &query, None, &filter_fn)
-                            .await
-                            .map_err(|e| format!("Retrieval Error: {e}"))?;
+                            // RAG Retrieval restricted to domain namespace with pre-truncation filtering (D2)
+                            let min_sim = domain_cfg.min_similarity.unwrap_or(0.40);
+                            let query = RetrievalQuery {
+                                query_text: question.to_string(),
+                                user_id: user_id.to_string(),
+                                document_ids: document_ids.map(<[String]>::to_vec),
+                                top_k: adaptive_top_k,
+                                min_similarity: min_sim,
+                            };
 
-                        let chunks: Vec<crate::types::RagChunk> = fetched_hits
-                            .into_iter()
-                            .map(crate::types::RagChunk::from)
-                            .collect();
-                        (chunks, base_namespace)
+                            let filter_fn = |res: &crate::rag::types::SearchResult| {
+                                ScenarioNamespaceGuard::is_chunk_permitted(
+                                    res.document_domain.as_deref(),
+                                    Some(&res.document_filename),
+                                    &permitted_ns,
+                                ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
+                                    question,
+                                    &res.chunk.content,
+                                    res.chunk
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|m| m.section_title.as_deref()),
+                                )
+                            };
+
+                            // FIX: D3 — propagate retrieval errors rather than masking as empty knowledge
+                            let fetched_hits = retriever
+                                .retrieve_filtered_scoped(tenant_id, &query, None, &filter_fn)
+                                .await
+                                .map_err(|e| format!("Retrieval Error: {e}"))?;
+
+                            let chunks: Vec<crate::types::RagChunk> = fetched_hits
+                                .into_iter()
+                                .map(crate::types::RagChunk::from)
+                                .collect();
+                            (chunks, cloud_namespace)
+                        }
                     }
                 };
 
@@ -479,7 +533,7 @@ impl ScenarioModeRouter {
                     gap_findings = escalated_gaps;
                 }
 
-                let mut resp = if filtered_chunks.is_empty() {
+                let mut resp = if filtered_chunks.is_empty() && !options.exclude_evidence {
                     ScenarioOutputComposer::compose_scenario_result_v2(
                         &ScenarioPromptInput {
                             domain: domain_cfg,
@@ -496,16 +550,31 @@ impl ScenarioModeRouter {
                             detail_override,
                             complexity,
                             continuation,
+                            hide_sources: options.hide_sources,
+                            exclude_evidence: false,
                         },
                         base_namespace,
                         vec![],
                     )
                 } else {
-                    let executed_tools = ScenarioToolRouter::execute_registered_tools(
-                        domain_cfg,
-                        question,
-                        &filtered_chunks,
-                    );
+                    let executed_tools = if options.exclude_evidence {
+                        Vec::new()
+                    } else {
+                        let tools = ScenarioToolRouter::execute_registered_tools(
+                            domain_cfg,
+                            question,
+                            &filtered_chunks,
+                        );
+                        if options.hide_sources {
+                            // FIX: High #4 — suppress CitationIndexerTool filename summaries when hide_sources = true.
+                            tools
+                                .into_iter()
+                                .filter(|t| t.tool_name != "internal_citation_indexer")
+                                .collect()
+                        } else {
+                            tools
+                        }
+                    };
 
                     let mut aggressive_constraints: Vec<String> = Vec::new();
                     let mut derived_rag_opt: Option<
@@ -532,13 +601,15 @@ impl ScenarioModeRouter {
                                 if crate::domain::is_aggressive_mode_name(cm) {
                                     aggressive_constraints =
                                         extract_aggressive_constraints(&compressed_prompt);
-                                    derived_rag_opt = Some(
-                                        crate::npae::aggressive::rag_context::DerivedRagContext::derive(
-                                            &filtered_chunks,
-                                            question,
-                                            250,
-                                        ),
-                                    );
+                                    if !options.exclude_evidence {
+                                        derived_rag_opt = Some(
+                                            crate::npae::aggressive::rag_context::DerivedRagContext::derive(
+                                                &filtered_chunks,
+                                                question,
+                                                250,
+                                            ),
+                                        );
+                                    }
                                 } else {
                                     let balanced =
                                         extract_balanced_prompt_parts(&compressed_prompt, question);
@@ -560,8 +631,11 @@ impl ScenarioModeRouter {
                         .as_ref()
                         .map(|d| d.detailed_facts.as_slice())
                         .filter(|s| !s.is_empty());
-                    let conflicts =
-                        detect_scenario_conflicts(&filtered_chunks, derived_facts_slice);
+                    let conflicts = if options.exclude_evidence {
+                        Vec::new()
+                    } else {
+                        detect_scenario_conflicts(&filtered_chunks, derived_facts_slice)
+                    };
 
                     ScenarioOutputComposer::compose_scenario_result_v2(
                         &ScenarioPromptInput {
@@ -579,6 +653,8 @@ impl ScenarioModeRouter {
                             detail_override,
                             complexity,
                             continuation,
+                            hide_sources: options.hide_sources,
+                            exclude_evidence: options.exclude_evidence,
                         },
                         base_namespace,
                         vec![],
@@ -588,13 +664,17 @@ impl ScenarioModeRouter {
                 if is_own_data {
                     resp.source_badge =
                         "Source: own local folder only (127.0.0.1:49152)".to_string();
+                } else if used_curated_cloud {
+                    resp.source_badge = "Source: curated evidence selection".to_string();
                 }
 
-                ScenarioOutputValidator::validate(
-                    &resp.output_text,
-                    &resp.citations,
-                    resp.is_empty_knowledge,
-                )?;
+                if !options.exclude_evidence {
+                    ScenarioOutputValidator::validate(
+                        &resp.output_text,
+                        &resp.citations,
+                        resp.is_empty_knowledge,
+                    )?;
+                }
                 Ok(resp)
             }
             "regular" => {
@@ -616,61 +696,84 @@ impl ScenarioModeRouter {
                     .ok_or_else(|| format!("Validation Error: Unknown style '{}'.", s_key))?;
 
                 let is_own_data = matches!(data_source, ScenarioDataSource::Own { .. });
-                let (filtered_chunks, searched_ns) = match data_source {
-                    ScenarioDataSource::Own { local_chunks } => {
-                        // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely.
-                        (
-                            prepare_own_local_chunks(question, local_chunks),
-                            vec!["local_own_data".to_string()],
-                        )
-                    }
-                    ScenarioDataSource::Cloud => {
-                        let permitted_ns = ScenarioNamespaceGuard::get_permitted_namespaces(
-                            "regular",
-                            None,
-                            user_business_type,
-                        );
-
-                        let query = RetrievalQuery {
-                            query_text: question.to_string(),
-                            user_id: user_id.to_string(),
-                            document_ids: document_ids.map(<[String]>::to_vec),
-                            top_k: 5,
-                            min_similarity: 0.20,
-                        };
-
-                        let filter_fn = |res: &crate::rag::types::SearchResult| {
-                            ScenarioNamespaceGuard::is_chunk_permitted(
-                                res.document_domain.as_deref(),
-                                Some(&res.document_filename),
-                                &permitted_ns,
-                            ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
-                                question,
-                                &res.chunk.content,
-                                res.chunk
-                                    .metadata
-                                    .as_ref()
-                                    .and_then(|m| m.section_title.as_deref()),
+                let curated_non_empty = options.curated_chunks.filter(|c| !c.is_empty());
+                let used_curated_cloud =
+                    !options.exclude_evidence && !is_own_data && curated_non_empty.is_some();
+                let (filtered_chunks, searched_ns) = if options.exclude_evidence {
+                    (
+                        Vec::new(),
+                        if is_own_data {
+                            vec!["local_own_data".to_string()]
+                        } else {
+                            vec!["evidence_excluded".to_string()]
+                        },
+                    )
+                } else if let Some(curated) = curated_non_empty {
+                    (
+                        curated,
+                        if is_own_data {
+                            vec!["local_own_data".to_string()]
+                        } else {
+                            vec!["curated_evidence".to_string()]
+                        },
+                    )
+                } else {
+                    match data_source {
+                        ScenarioDataSource::Own { local_chunks } => {
+                            // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely.
+                            (
+                                prepare_own_local_chunks(question, local_chunks),
+                                vec!["local_own_data".to_string()],
                             )
-                        };
+                        }
+                        ScenarioDataSource::Cloud => {
+                            let permitted_ns = ScenarioNamespaceGuard::get_permitted_namespaces(
+                                "regular",
+                                None,
+                                user_business_type,
+                            );
 
-                        // FIX: D3 — propagate retrieval errors rather than masking as empty knowledge
-                        let fetched_hits = retriever
-                            .retrieve_filtered_scoped(tenant_id, &query, None, &filter_fn)
-                            .await
-                            .map_err(|e| format!("Retrieval Error: {e}"))?;
+                            let query = RetrievalQuery {
+                                query_text: question.to_string(),
+                                user_id: user_id.to_string(),
+                                document_ids: document_ids.map(<[String]>::to_vec),
+                                top_k: 5,
+                                min_similarity: 0.20,
+                            };
 
-                        let chunks: Vec<crate::types::RagChunk> = fetched_hits
-                            .into_iter()
-                            .map(crate::types::RagChunk::from)
-                            .collect();
-                        (chunks, permitted_ns)
+                            let filter_fn = |res: &crate::rag::types::SearchResult| {
+                                ScenarioNamespaceGuard::is_chunk_permitted(
+                                    res.document_domain.as_deref(),
+                                    Some(&res.document_filename),
+                                    &permitted_ns,
+                                ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
+                                    question,
+                                    &res.chunk.content,
+                                    res.chunk
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|m| m.section_title.as_deref()),
+                                )
+                            };
+
+                            // FIX: D3 — propagate retrieval errors rather than masking as empty knowledge
+                            let fetched_hits = retriever
+                                .retrieve_filtered_scoped(tenant_id, &query, None, &filter_fn)
+                                .await
+                                .map_err(|e| format!("Retrieval Error: {e}"))?;
+
+                            let chunks: Vec<crate::types::RagChunk> = fetched_hits
+                                .into_iter()
+                                .map(crate::types::RagChunk::from)
+                                .collect();
+                            (chunks, permitted_ns)
+                        }
                     }
                 };
 
                 let mut compressed_objective: Option<String> = None;
                 if let (Some(cm), Some(orch)) = (compression_mode, orchestrator) {
-                    if !filtered_chunks.is_empty() {
+                    if !filtered_chunks.is_empty() || options.exclude_evidence {
                         let mut session = crate::session::SessionHistory::new(5);
                         match orch
                             .process(question, &mut session, None, Some(cm), None, None)
@@ -697,12 +800,18 @@ impl ScenarioModeRouter {
                     }
                 }
 
+                let mut regular_prior_context: Option<String> = None;
                 let effective_regular_objective =
                     match (compressed_objective.as_deref(), continuation) {
                         (Some(obj), Some(cont))
                             if !cont.prior_objective.trim().is_empty()
                                 && !is_near_duplicate_objective(&cont.prior_objective, obj) =>
                         {
+                            regular_prior_context = Some(format!(
+                                "Prior Turn {}: {}",
+                                cont.turn_number.saturating_sub(1).max(1),
+                                cont.prior_objective.trim()
+                            ));
                             let mut parts = vec![format!(
                                 "[Prior Turn {} Context: {}]",
                                 cont.turn_number.saturating_sub(1).max(1),
@@ -724,6 +833,11 @@ impl ScenarioModeRouter {
                                     question.trim(),
                                 ) =>
                         {
+                            regular_prior_context = Some(format!(
+                                "Prior Turn {}: {}",
+                                cont.turn_number.saturating_sub(1).max(1),
+                                cont.prior_objective.trim()
+                            ));
                             let mut parts = vec![format!(
                                 "[Prior Turn {} Context: {}]",
                                 cont.turn_number.saturating_sub(1).max(1),
@@ -755,7 +869,7 @@ impl ScenarioModeRouter {
 
                 let cached_style = (!style_cfg.prompt_content.is_empty())
                     .then_some(style_cfg.prompt_content.as_str());
-                let mut resp = ScenarioRegularPipeline::run_with_options(
+                let mut resp = ScenarioRegularPipeline::run_with_picker_options(
                     question,
                     style_cfg,
                     &self.prompts_dir,
@@ -764,17 +878,26 @@ impl ScenarioModeRouter {
                     compression_mode,
                     cached_style,
                     effective_regular_objective.as_deref(),
+                    options.hide_sources,
+                    options.exclude_evidence,
                 );
+                if let Some(ref mut sections) = resp.prompt_sections {
+                    sections.prior_context = regular_prior_context;
+                }
                 if is_own_data {
                     resp.source_badge =
                         "Source: own local folder only (127.0.0.1:49152)".to_string();
+                } else if used_curated_cloud {
+                    resp.source_badge = "Source: curated evidence selection".to_string();
                 }
 
-                ScenarioOutputValidator::validate(
-                    &resp.output_text,
-                    &resp.citations,
-                    resp.is_empty_knowledge,
-                )?;
+                if !options.exclude_evidence {
+                    ScenarioOutputValidator::validate(
+                        &resp.output_text,
+                        &resp.citations,
+                        resp.is_empty_knowledge,
+                    )?;
+                }
                 Ok(resp)
             }
             _ => Err(format!(
@@ -821,7 +944,9 @@ fn prepare_own_local_chunks(
             c.metadata
                 .as_ref()
                 .and_then(|m| m.similarity_score)
-                .unwrap_or_else(|| (1.0 - (*idx as f32) * 0.01).max(0.1))
+                .unwrap_or_else(|| {
+                    (1.0 - f32::from(u16::try_from(*idx).unwrap_or(u16::MAX)) * 0.01).max(0.1)
+                })
         },
     )
     .into_iter()
@@ -1333,5 +1458,261 @@ mod tests {
             DetailLevelOverride::Auto,
         );
         assert_eq!(adaptive_top_k_for_complexity(complex), 10);
+    }
+
+    #[tokio::test]
+    async fn test_picker_options_exclude_evidence_hide_sources_and_curated_deep_blueprint() {
+        use crate::npae::aggressive::config::{ConfigHandle, UnifiedConfig};
+        use crate::npae::ory::OryEngine;
+        use crate::pipeline::orchestrator::PipelineOrchestrator;
+        use crate::types::{ChunkMetadata, RagChunk};
+        use dashmap::DashMap;
+
+        let (router, retriever) = setup_test_router().await;
+
+        let curated_only = RagChunk {
+            domain_tag: "legal".to_string(),
+            content: "Indemnity cap is capped at 12 months of fees paid.".to_string(),
+            metadata: Some(ChunkMetadata {
+                source_file: "confidential_msa.pdf".to_string(),
+                page_number: Some(9),
+                section_title: Some("Liability".to_string()),
+                similarity_score: Some(0.88),
+                ..Default::default()
+            }),
+        };
+
+        // 1. exclude_evidence = true in Scenario & Regular modes
+        let excluded_scenario = router
+            .handle_ask_with_options(
+                ScenarioAskInput {
+                    tenant_id: "default",
+                    app_mode: "scenario",
+                    domain_key: Some("legal"),
+                    style_key: None,
+                    geography: None,
+                    question: "Summarize key indemnity considerations.",
+                    user_id: "u_picker",
+                    user_business_type: "legal",
+                    compression_mode: None,
+                    retriever: &retriever,
+                    orchestrator: None,
+                    data_source: ScenarioDataSource::Own {
+                        local_chunks: vec![curated_only.clone()],
+                    },
+                    detail_level: None,
+                    document_ids: None,
+                    continuation: None,
+                },
+                ScenarioAskOptions {
+                    hide_sources: false,
+                    exclude_evidence: true,
+                    curated_chunks: None,
+                },
+            )
+            .await
+            .expect("exclude_evidence scenario");
+        assert!(!excluded_scenario.is_empty_knowledge);
+        assert!(excluded_scenario.evidence_items.is_empty());
+        assert!(excluded_scenario.citations.is_empty());
+        assert!(!excluded_scenario.output_text.contains("<context"));
+        assert!(!excluded_scenario
+            .output_text
+            .contains("confidential_msa.pdf"));
+        assert_eq!(
+            excluded_scenario
+                .prompt_sections
+                .as_ref()
+                .map(|s| s.mode_tag.as_str()),
+            Some("scenario")
+        );
+
+        let excluded_regular = router
+            .handle_ask_with_options(
+                ScenarioAskInput {
+                    tenant_id: "default",
+                    app_mode: "regular",
+                    domain_key: None,
+                    style_key: Some("concise"),
+                    geography: None,
+                    question: "Summarize key indemnity considerations.",
+                    user_id: "u_picker",
+                    user_business_type: "legal",
+                    compression_mode: None,
+                    retriever: &retriever,
+                    orchestrator: None,
+                    data_source: ScenarioDataSource::Own {
+                        local_chunks: vec![curated_only.clone()],
+                    },
+                    detail_level: None,
+                    document_ids: None,
+                    continuation: None,
+                },
+                ScenarioAskOptions {
+                    hide_sources: false,
+                    exclude_evidence: true,
+                    curated_chunks: None,
+                },
+            )
+            .await
+            .expect("exclude_evidence regular");
+        assert!(!excluded_regular.is_empty_knowledge);
+        assert!(excluded_regular.evidence_items.is_empty());
+        assert!(!excluded_regular.output_text.contains("<context"));
+        assert_eq!(
+            excluded_regular
+                .prompt_sections
+                .as_ref()
+                .map(|s| s.mode_tag.as_str()),
+            Some("regular")
+        );
+
+        // 2. hide_sources = true in Regular mode omits filenames, source=, page=, section= from output_text
+        let hidden_regular = router
+            .handle_ask_with_options(
+                ScenarioAskInput {
+                    tenant_id: "default",
+                    app_mode: "regular",
+                    domain_key: None,
+                    style_key: Some("concise"),
+                    geography: None,
+                    question: "What is the indemnity cap?",
+                    user_id: "u_picker",
+                    user_business_type: "legal",
+                    compression_mode: None,
+                    retriever: &retriever,
+                    orchestrator: None,
+                    data_source: ScenarioDataSource::Own {
+                        local_chunks: vec![curated_only.clone()],
+                    },
+                    detail_level: None,
+                    document_ids: None,
+                    continuation: None,
+                },
+                ScenarioAskOptions {
+                    hide_sources: true,
+                    exclude_evidence: false,
+                    curated_chunks: None,
+                },
+            )
+            .await
+            .expect("hide_sources regular");
+        assert!(hidden_regular
+            .output_text
+            .contains("<context trust=\"untrusted\">"));
+        assert!(hidden_regular.output_text.contains("<chunk id=\"F1\">"));
+        assert!(!hidden_regular.output_text.contains("source="));
+        assert!(!hidden_regular.output_text.contains("page="));
+        assert!(!hidden_regular.output_text.contains("section="));
+        assert!(!hidden_regular.output_text.contains("confidential_msa.pdf"));
+        assert_eq!(hidden_regular.evidence_items.len(), 1);
+
+        // 3. curated_chunks bypasses retrieval and passes only checked subset into Deep Blueprint (aggressive)
+        let config_handle = Arc::new(ConfigHandle::new(UnifiedConfig::default()));
+        let ory_engine = Arc::new(tokio::sync::Mutex::new(OryEngine::new()));
+        let orchestrator =
+            PipelineOrchestrator::build(Arc::new(DashMap::new()), config_handle, ory_engine);
+
+        let unchecked_chunk = RagChunk {
+            domain_tag: "legal".to_string(),
+            content: "Unchecked clause: penalty fee is $999,000.".to_string(),
+            metadata: Some(ChunkMetadata {
+                source_file: "unchecked_doc.pdf".to_string(),
+                page_number: Some(4),
+                similarity_score: Some(0.95),
+                ..Default::default()
+            }),
+        };
+
+        let curated_resp = router
+            .handle_ask_with_options(
+                ScenarioAskInput {
+                    tenant_id: "default",
+                    app_mode: "scenario",
+                    domain_key: Some("legal"),
+                    style_key: None,
+                    geography: None,
+                    question: "What is the indemnity cap?",
+                    user_id: "u_picker",
+                    user_business_type: "legal",
+                    compression_mode: Some("aggressive"),
+                    retriever: &retriever,
+                    orchestrator: Some(&orchestrator),
+                    data_source: ScenarioDataSource::Own {
+                        local_chunks: vec![unchecked_chunk],
+                    },
+                    detail_level: None,
+                    document_ids: None,
+                    continuation: None,
+                },
+                ScenarioAskOptions {
+                    hide_sources: true,
+                    exclude_evidence: false,
+                    curated_chunks: Some(vec![curated_only]),
+                },
+            )
+            .await
+            .expect("curated deep blueprint");
+        assert!(curated_resp.output_text.contains("12 months of fees paid"));
+        assert!(!curated_resp.output_text.contains("$999,000"));
+        assert!(!curated_resp.output_text.contains("unchecked_doc.pdf"));
+        assert!(!curated_resp.output_text.contains("confidential_msa.pdf"));
+        assert!(!curated_resp.output_text.contains("source="));
+        assert!(curated_resp.output_text.contains("<chunk id=\"F1\">"));
+        assert_eq!(curated_resp.evidence_items.len(), 1);
+        assert_eq!(curated_resp.citations, vec!["[F1]: [Source hidden]"]);
+        assert_eq!(curated_resp.evidence_items[0].filename, "[Source hidden]");
+        assert_eq!(curated_resp.evidence_items[0].page_number, 0);
+        assert_eq!(curated_resp.evidence_items[0].section_title, None);
+        assert!(curated_resp
+            .executed_tools
+            .iter()
+            .all(|t| t.tool_name != "internal_citation_indexer"));
+        let serialized_curated = serde_json::to_string(&curated_resp).expect("serialize response");
+        assert!(!serialized_curated.contains("confidential_msa.pdf"));
+        assert!(!serialized_curated.contains("unchecked_doc.pdf"));
+
+        // 4. Cloud mode curated_chunks sets curated provenance badge
+        let cloud_curated_only = RagChunk {
+            domain_tag: "legal".to_string(),
+            content: "Indemnity cap is capped at 12 months of fees paid.".to_string(),
+            metadata: Some(ChunkMetadata {
+                source_file: "cloud_msa.pdf".to_string(),
+                page_number: Some(3),
+                similarity_score: Some(0.90),
+                ..Default::default()
+            }),
+        };
+        let cloud_curated_resp = router
+            .handle_ask_with_options(
+                ScenarioAskInput {
+                    tenant_id: "default",
+                    app_mode: "scenario",
+                    domain_key: Some("legal"),
+                    style_key: None,
+                    geography: None,
+                    question: "What is the indemnity cap?",
+                    user_id: "u_picker",
+                    user_business_type: "legal",
+                    compression_mode: None,
+                    retriever: &retriever,
+                    orchestrator: None,
+                    data_source: ScenarioDataSource::Cloud,
+                    detail_level: None,
+                    document_ids: None,
+                    continuation: None,
+                },
+                ScenarioAskOptions {
+                    hide_sources: false,
+                    exclude_evidence: false,
+                    curated_chunks: Some(vec![cloud_curated_only]),
+                },
+            )
+            .await
+            .expect("cloud curated");
+        assert_eq!(
+            cloud_curated_resp.source_badge,
+            "Source: curated evidence selection"
+        );
     }
 }

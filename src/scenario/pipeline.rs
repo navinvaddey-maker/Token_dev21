@@ -26,6 +26,58 @@ use crate::types::RagChunk;
 use crate::utils::security::OryxSecuritySanitizer;
 use crate::utils::text::OryxTextMatcher;
 
+/// Structured RAG evidence card item aligned 1-to-1 with `[F1]..[Fn]` grounding facts.
+///
+/// // ARCH: ARCHITECTURE.md §2.1 & §6.6 — Supports the Interactive RAG Evidence Card Picker &
+/// // Live Prompt Builder without mutating canonical `output_text`, `citations`, or `grounding_facts`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScenarioEvidenceItem {
+    /// Fact identifier without brackets (e.g. `"F1"`).
+    pub id: String,
+    /// Sanitized source filename or fallback document label.
+    pub filename: String,
+    /// 1-based page number inside the source document.
+    pub page_number: u32,
+    /// Active section heading detected for this passage, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_title: Option<String>,
+    /// Normalized similarity/relevance score in `[0.0, 1.0]`.
+    pub score: f32,
+    /// Relevance tier derived from `score`: `"high"` (`>= 0.70`), `"medium"` (`>= 0.45`), or `"low"`.
+    pub relevance_tier: String,
+    /// Clean normalized passage text.
+    pub text: String,
+    /// Exact `OryxSecuritySanitizer`-escaped `<chunk id="F#" ...>...</chunk>` XML block.
+    pub xml_chunk: String,
+    /// Anonymous `OryxSecuritySanitizer`-escaped `<chunk id="F#">\n    <content>\n...\n    </content>\n  </chunk>`
+    /// XML block omitting `source`, `page`, `section`, `reliability`, and `verification` attributes.
+    pub xml_chunk_anonymous: String,
+    /// Estimated BPE token count computed via [`crate::utils::tokens::estimate_tokens`].
+    pub token_estimate: u32,
+    /// Other `[F#]` fact identifiers that contradict this item.
+    #[serde(default)]
+    pub conflict_ids: Vec<String>,
+}
+
+/// Decomposed prompt contract sections surfaced for the Live Prompt Builder UI.
+///
+/// // ARCH: ARCHITECTURE.md §1.4 & §6.6 — Exposes modular directive, schema, objective, and
+/// // continuation sections alongside `output_text` for deterministic client-side inspection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScenarioPromptSections {
+    /// `# SYSTEM PROMPT` / directive and grounding rules block.
+    pub system_rules: String,
+    /// `# RESPONSE SCHEMA` / output contract block (empty string if none).
+    pub output_format: String,
+    /// `# OBJECTIVE` / user question block.
+    pub objective: String,
+    /// Prior-turn continuation context, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_context: Option<String>,
+    /// Execution mode tag (`"scenario"` or `"regular"`).
+    pub mode_tag: String,
+}
+
 /// Unified response contract returned by Scenario and Regular Ask RAG pipelines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenarioResponse {
@@ -72,6 +124,12 @@ pub struct ScenarioResponse {
     /// Domain-specific compliance disclaimer separated from `output_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disclaimer: Option<String>,
+    /// Structured evidence card items aligned 1-to-1 with `grounding_facts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_items: Vec<ScenarioEvidenceItem>,
+    /// Decomposed prompt sections for the Live Prompt Builder UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sections: Option<ScenarioPromptSections>,
 }
 
 /// Deterministic query token analyzer for Scenario intake.
@@ -708,7 +766,8 @@ pub fn detect_scenario_conflicts(
             for (idx, fact) in facts.iter().enumerate() {
                 let trimmed = fact.text.trim().trim_end_matches('.');
                 let fact_id = format!("F{}", idx + 1);
-                let score = (0.95 - (idx as f32 * 0.01)).max(0.10);
+                let score =
+                    (0.95 - (f32::from(u16::try_from(idx).unwrap_or(u16::MAX)) * 0.01)).max(0.10);
                 if bundle.push_fact(
                     trimmed,
                     Provenance::RagDocument {
@@ -741,9 +800,9 @@ pub fn detect_scenario_conflicts(
         let meta = chunk.metadata.as_ref();
         let src = meta.map(|m| m.source_file.clone()).unwrap_or_default();
         let page = meta.and_then(|m| m.page_number);
-        let score = meta
-            .and_then(|m| m.similarity_score)
-            .unwrap_or_else(|| (0.95 - (idx as f32 * 0.01)).max(0.10));
+        let score = meta.and_then(|m| m.similarity_score).unwrap_or_else(|| {
+            (0.95 - (f32::from(u16::try_from(idx).unwrap_or(u16::MAX)) * 0.01)).max(0.10)
+        });
 
         if bundle.push_fact(
             trimmed,
@@ -789,7 +848,7 @@ impl ScenarioOutputComposer {
     ) -> ScenarioResponse {
         let searched_ns = vec![searched_namespace];
 
-        if input.rag_chunks.is_empty() {
+        if input.rag_chunks.is_empty() && !input.exclude_evidence {
             let not_found_text = format!(
                 "Not found in the internal knowledge base\n\nSearched namespaces: {}",
                 searched_ns.join(", ")
@@ -819,6 +878,8 @@ impl ScenarioOutputComposer {
                 model_tier_rationale: None,
                 executed_tools: vec![],
                 disclaimer: None,
+                evidence_items: vec![],
+                prompt_sections: None,
             };
         }
 
@@ -841,6 +902,8 @@ impl ScenarioOutputComposer {
             model_tier_rationale: Some(built.model_tier_rationale),
             executed_tools: built.executed_tools,
             disclaimer: (!built.disclaimer.is_empty()).then_some(built.disclaimer),
+            evidence_items: built.evidence_items,
+            prompt_sections: Some(built.prompt_sections),
         }
     }
 
@@ -924,6 +987,8 @@ impl ScenarioOutputComposer {
                 detail_override: DetailLevelOverride::Auto,
                 complexity,
                 continuation: None,
+                hide_sources: false,
+                exclude_evidence: false,
             },
             searched_namespace,
             vec![],
@@ -1004,6 +1069,39 @@ impl ScenarioRegularPipeline {
         style_instructions: Option<&str>,
         compressed_objective: Option<&str>,
     ) -> ScenarioResponse {
+        Self::run_with_picker_options(
+            question,
+            style,
+            prompts_dir,
+            rag_chunks,
+            searched_namespaces,
+            compression_mode,
+            style_instructions,
+            compressed_objective,
+            false,
+            false,
+        )
+    }
+
+    /// Runs Regular mode prompt generation with cached style instructions, an optional
+    /// pre-compressed objective, and Interactive Evidence Card Picker privacy/exclusion flags.
+    ///
+    /// # Panics
+    /// Never.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn run_with_picker_options(
+        question: &str,
+        style: &ScenarioStyleConfig,
+        prompts_dir: &str,
+        rag_chunks: &[RagChunk],
+        searched_namespaces: Vec<String>,
+        compression_mode: Option<&str>,
+        style_instructions: Option<&str>,
+        compressed_objective: Option<&str>,
+        hide_sources: bool,
+        exclude_evidence: bool,
+    ) -> ScenarioResponse {
         let q_lower = question.to_ascii_lowercase();
         let is_web_request = q_lower.contains("search the web")
             || q_lower.contains("online info")
@@ -1017,7 +1115,7 @@ impl ScenarioRegularPipeline {
             );
         }
 
-        if rag_chunks.is_empty() {
+        if rag_chunks.is_empty() && !exclude_evidence {
             let not_found_text = format!(
                 "Not found in the internal knowledge base\n\nSearched namespaces: {}",
                 searched_namespaces.join(", ")
@@ -1040,6 +1138,8 @@ impl ScenarioRegularPipeline {
                 model_tier_rationale: None,
                 executed_tools: vec![],
                 disclaimer: None,
+                evidence_items: vec![],
+                prompt_sections: None,
             };
         }
 
@@ -1050,56 +1150,63 @@ impl ScenarioRegularPipeline {
             fs::read_to_string(&prompt_path).unwrap_or_else(|_| format!("Style: {}", style.label))
         };
 
-        let complexity =
-            classify_query_complexity(question, rag_chunks, &[], DetailLevelOverride::Auto);
-        let conflicts = detect_scenario_conflicts(rag_chunks, None);
+        let complexity = if exclude_evidence {
+            classify_query_complexity(question, &[], &[], DetailLevelOverride::Auto)
+        } else {
+            classify_query_complexity(question, rag_chunks, &[], DetailLevelOverride::Auto)
+        };
+        let conflicts = if exclude_evidence {
+            Vec::new()
+        } else {
+            detect_scenario_conflicts(rag_chunks, None)
+        };
 
-        let mut body = String::new();
+        use std::fmt::Write as _;
+
+        let mut system_rules = String::new();
         let mode_tag = compression_mode.unwrap_or("balanced");
-        body.push_str(&format!(
-            "**Response Style**: {} (Mode: {mode_tag})\n\n",
+        let _ = writeln!(
+            system_rules,
+            "**Response Style**: {} (Mode: {mode_tag})\n",
             style.label
-        ));
+        );
 
-        body.push_str("### Style Persona & Directives\n");
-        body.push_str(instructions_resolved.trim());
-        body.push_str("\n\n");
+        system_rules.push_str("### Style Persona & Directives\n");
+        system_rules.push_str(instructions_resolved.trim());
+        system_rules.push_str("\n\n");
 
         if style.key.eq_ignore_ascii_case("aggressive") {
-            body.push_str("### Core Stance & Risk Evaluation\n");
-            body.push_str(
+            system_rules.push_str("### Core Stance & Risk Evaluation\n");
+            system_rules.push_str(
                 "Based strictly on internal knowledge, here is the strongest supported position:\n\n",
             );
         }
+
+        let mut body = String::new();
+        body.push_str(&system_rules);
 
         let objective_raw = compressed_objective
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| question.trim());
+        let safe_objective = OryxSecuritySanitizer::escape_xml_inline_text(objective_raw);
         body.push_str("### Objective\n");
-        body.push_str(&OryxSecuritySanitizer::escape_xml_inline_text(
-            objective_raw,
-        ));
+        body.push_str(&safe_objective);
         body.push_str("\n\n");
 
-        let (context_xml, citations, grounding_facts) =
-            ScenarioPromptBuilder::render_evidence_context(None, rag_chunks, None);
-        body.push_str(&context_xml);
-        body.push_str("\n\n");
+        let (citations, grounding_facts, evidence_items, conflict_strings) = if exclude_evidence {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        } else {
+            render_regular_evidence_section(&mut body, rag_chunks, &conflicts, hide_sources)
+        };
 
-        let conflict_strings = ScenarioPromptBuilder::format_evidence_conflicts(&conflicts);
-        if !conflict_strings.is_empty() {
-            body.push_str("### Detected Evidence Conflicts\n");
-            for line in &conflict_strings {
-                body.push_str(&format!("- {line}\n"));
-            }
-            body.push('\n');
-        }
-
-        body.push_str("### Citations\n");
-        for cit in &citations {
-            body.push_str(&format!("- {cit}\n"));
-        }
+        let prompt_sections = ScenarioPromptSections {
+            system_rules: system_rules.trim_end().to_string(),
+            output_format: String::new(),
+            objective: safe_objective,
+            prior_context: None,
+            mode_tag: "regular".to_string(),
+        };
 
         ScenarioResponse {
             mode: "Regular".to_string(),
@@ -1119,6 +1226,56 @@ impl ScenarioRegularPipeline {
             model_tier_rationale: None,
             executed_tools: vec![],
             disclaimer: None,
+            evidence_items,
+            prompt_sections: Some(prompt_sections),
         }
     }
+}
+
+fn render_regular_evidence_section(
+    body: &mut String,
+    rag_chunks: &[RagChunk],
+    conflicts: &[EvidenceConflict],
+    hide_sources: bool,
+) -> (
+    Vec<String>,
+    Vec<NumberedFact>,
+    Vec<ScenarioEvidenceItem>,
+    Vec<String>,
+) {
+    use std::fmt::Write as _;
+
+    let (context_xml, citations, grounding_facts, mut evidence_items) =
+        ScenarioPromptBuilder::render_evidence_context_with_items(
+            None,
+            rag_chunks,
+            None,
+            hide_sources,
+        );
+    body.push_str(&context_xml);
+    body.push_str("\n\n");
+
+    let conflict_strings = ScenarioPromptBuilder::format_evidence_conflicts(conflicts);
+    ScenarioPromptBuilder::attach_conflict_ids(&mut evidence_items, &conflict_strings);
+
+    if !conflict_strings.is_empty() {
+        body.push_str("### Detected Evidence Conflicts\n");
+        for line in &conflict_strings {
+            let _ = writeln!(body, "- {line}");
+        }
+        body.push('\n');
+    }
+
+    body.push_str("### Citations\n");
+    if hide_sources {
+        for item in &evidence_items {
+            let _ = writeln!(body, "- [{}]: [Source hidden]", item.id);
+        }
+    } else {
+        for cit in &citations {
+            let _ = writeln!(body, "- {cit}");
+        }
+    }
+
+    (citations, grounding_facts, evidence_items, conflict_strings)
 }

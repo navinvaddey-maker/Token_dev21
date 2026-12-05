@@ -1014,7 +1014,13 @@ const RagWorkspace = {
                 .split(/\r?\n/)
                 .map(l => l.trim())
                 .filter(Boolean)
-                .map((text, idx) => ({ id: `F${idx + 1}`, text }));
+                .map((text, idx) => {
+                    const match = /^\[(F\d+)\]\s*(.*)$/i.exec(text);
+                    if (match) {
+                        return { id: match[1].toUpperCase(), text: match[2] };
+                    }
+                    return { id: `F${idx + 1}`, text };
+                });
 
             const isAuthed = typeof State !== 'undefined' && Boolean(State.token);
             if (!isAuthed) {
