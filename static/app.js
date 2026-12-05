@@ -4805,6 +4805,7 @@ const OryxPromptComposer = {
     _standardSelectedIds: new Set(),
     _lastStandardRespRef: null,
     _lastDeepRespRef: null,
+    _deepBlueprintRefreshTimer: null,
     previewExpanded: true,
     conflictsExpanded: false,
     options: {
@@ -4815,7 +4816,34 @@ const OryxPromptComposer = {
         include_prior: true,
     },
 
+    cancelDeepBlueprintRefresh() {
+        if (this._deepBlueprintRefreshTimer !== null) {
+            clearTimeout(this._deepBlueprintRefreshTimer);
+            this._deepBlueprintRefreshTimer = null;
+        }
+    },
+
+    scheduleDeepBlueprintRefresh() {
+        this.cancelDeepBlueprintRefresh();
+        const hintEl = (typeof document !== 'undefined')
+            ? document.getElementById('ask-mode-hint')
+            : null;
+        if (hintEl) {
+            hintEl.textContent = 'Updating Deep Blueprint...';
+        }
+        this._deepBlueprintRefreshTimer = setTimeout(() => {
+            this._deepBlueprintRefreshTimer = null;
+            if (
+                typeof window !== 'undefined' &&
+                window._scenarioOutputMode === 'deep_blueprint'
+            ) {
+                setScenarioOutputMode('deep_blueprint');
+            }
+        }, 450);
+    },
+
     reset() {
+        this.cancelDeepBlueprintRefresh();
         this.selectedIds.clear();
         this.expandedIds.clear();
         this._standardSelectedIds.clear();
@@ -4833,9 +4861,11 @@ const OryxPromptComposer = {
     },
 
     initFromResponse(resp) {
+        this.cancelDeepBlueprintRefresh();
         this.expandedIds.clear();
         this.selectedIds.clear();
         this.conflictsExpanded = false;
+        this._lastDeepRespRef = null;
         if (!resp) {
             this._lastStandardRespRef = null;
             this._standardSelectedIds.clear();
@@ -4861,16 +4891,24 @@ const OryxPromptComposer = {
         if (!resp) return;
         if (mode === 'deep_blueprint') {
             if (resp !== this._lastDeepRespRef) {
-                this.expandedIds.clear();
-                this.selectedIds.clear();
                 this.conflictsExpanded = false;
-                const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
-                items.forEach(it => {
-                    if (it && it.id != null) {
-                        this.selectedIds.add(String(it.id));
-                    }
-                });
+                if (this._lastStandardRespRef) {
+                    // ARCH: Keep evidence picker selection anchored to Standard's curated cards
+                    // so all retrieved cards remain visible with their exact checked/unchecked state.
+                    this.selectedIds = new Set(this._standardSelectedIds);
+                } else {
+                    this.expandedIds.clear();
+                    this.selectedIds.clear();
+                    const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+                    items.forEach(it => {
+                        if (it && it.id != null) {
+                            this.selectedIds.add(String(it.id));
+                        }
+                    });
+                }
                 this._lastDeepRespRef = resp;
+            } else if (this._lastStandardRespRef) {
+                this.selectedIds = new Set(this._standardSelectedIds);
             }
             return;
         }
@@ -4907,9 +4945,15 @@ const OryxPromptComposer = {
         const sec = resp.prompt_sections;
         const isRegular = sec.mode_tag === 'regular';
         const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
-        const checkedItems = this.options.include_evidence
-            ? items.filter(it => it && this.selectedIds.has(String(it.id)))
-            : [];
+        const isDeepRespActive =
+            typeof window !== 'undefined' &&
+            window._scenarioOutputMode === 'deep_blueprint' &&
+            resp === this._lastDeepRespRef;
+        const checkedItems = (!this.options.include_evidence || this.selectedIds.size === 0)
+            ? []
+            : (isDeepRespActive
+                ? items
+                : items.filter(it => it && this.selectedIds.has(String(it.id))));
         const hasEvidence = checkedItems.length > 0;
 
         const stripEvidenceDirectives = (raw) => {
@@ -5007,6 +5051,13 @@ const OryxPromptComposer = {
     getSelectedGroundingFacts(resp) {
         if (!resp || !this.options.include_evidence) return [];
         const facts = Array.isArray(resp.grounding_facts) ? resp.grounding_facts : [];
+        const isDeepRespActive =
+            typeof window !== 'undefined' &&
+            window._scenarioOutputMode === 'deep_blueprint' &&
+            resp === this._lastDeepRespRef;
+        if (isDeepRespActive) {
+            return this.selectedIds.size === 0 ? [] : facts;
+        }
         if (Array.isArray(resp.evidence_items) && resp.evidence_items.length > 0) {
             return facts.filter(f => f && this.selectedIds.has(String(f.id)));
         }
@@ -5208,6 +5259,7 @@ async function executeScenarioAsk() {
 
     const btn = document.getElementById('ask-btn');
     if (btn) btn.disabled = true;
+    OryxPromptComposer.cancelDeepBlueprintRefresh();
     resetAskVerifyNudge();
 
     try {
@@ -5290,13 +5342,27 @@ function syncScenarioConflictsVisibilityUi(resp) {
     }
 }
 
+/**
+ * Anchors the evidence card picker to the full retrieved Standard response when available,
+ * falling back to `fallbackResp` or `window._lastScenarioResult`.
+ */
+function getEvidencePickerResponse(fallbackResp) {
+    const std = OryxPromptComposer._lastStandardRespRef;
+    if (std && Array.isArray(std.evidence_items) && std.evidence_items.length > 0) {
+        return std;
+    }
+    if (fallbackResp) return fallbackResp;
+    return (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+}
+
 function syncScenarioEvidenceSummaryAndWarn(resp) {
+    const pickerResp = getEvidencePickerResponse(resp);
     const summaryEl = document.getElementById('scenario-evidence-summary');
     const warnEl = document.getElementById('scenario-empty-selection-warn');
-    const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
+    const items = Array.isArray(pickerResp?.evidence_items) ? pickerResp.evidence_items : [];
     const totalCount = items.length;
     const selectedCount = items.filter(it => it && OryxPromptComposer.selectedIds.has(String(it.id))).length;
-    const estTokens = OryxPromptComposer.estimateSelectedTokens(resp);
+    const estTokens = OryxPromptComposer.estimateSelectedTokens(pickerResp);
 
     if (summaryEl) {
         if (!OryxPromptComposer.options.include_evidence) {
@@ -5313,6 +5379,7 @@ function syncScenarioEvidenceSummaryAndWarn(resp) {
 }
 
 function syncScenarioEvidenceCardsInPlace(resp) {
+    const pickerResp = getEvidencePickerResponse(resp);
     const cardsEl = document.getElementById('scenario-evidence-cards');
     const includeEv = Boolean(OryxPromptComposer.options.include_evidence);
     if (cardsEl) {
@@ -5327,7 +5394,7 @@ function syncScenarioEvidenceCardsInPlace(resp) {
             }
         });
     }
-    syncScenarioEvidenceSummaryAndWarn(resp);
+    syncScenarioEvidenceSummaryAndWarn(pickerResp);
 }
 
 function refreshScenarioPromptOutput(resp) {
@@ -5340,14 +5407,15 @@ function refreshScenarioPromptOutput(resp) {
 }
 
 function renderScenarioEvidenceCards(resp) {
+    const pickerResp = getEvidencePickerResponse(resp);
     const toolbar = document.getElementById('scenario-evidence-toolbar');
     const cardsEl = document.getElementById('scenario-evidence-cards');
     const citList = document.getElementById('scenario-citations-list');
     const citBox = document.getElementById('scenario-citations-box');
 
-    const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
+    const items = Array.isArray(pickerResp?.evidence_items) ? pickerResp.evidence_items : [];
     const totalCount = items.length;
-    syncScenarioEvidenceSummaryAndWarn(resp);
+    syncScenarioEvidenceSummaryAndWarn(pickerResp);
 
     if (totalCount > 0) {
         if (citBox) citBox.style.display = 'block';
@@ -5440,11 +5508,18 @@ function toggleScenarioEvidenceCard(factId, isChecked) {
             OryxPromptComposer.selectedIds.delete(idStr);
         }
         const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
-        OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+        if (activeMode === 'deep_blueprint') {
+            OryxPromptComposer._standardSelectedIds = new Set(OryxPromptComposer.selectedIds);
+        } else {
+            OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+        }
         const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
         if (!resp) return;
         syncScenarioEvidenceCardsInPlace(resp);
         refreshScenarioPromptOutput(resp);
+        if (activeMode === 'deep_blueprint') {
+            OryxPromptComposer.scheduleDeepBlueprintRefresh();
+        }
     } catch (err) {
         console.error('[Scenario] Failed to toggle evidence card:', err);
         showToast('Failed to update evidence selection: ' + (err?.message || 'Unknown error'), 'error');
@@ -5454,7 +5529,8 @@ function toggleScenarioEvidenceCard(factId, isChecked) {
 function selectScenarioEvidencePreset(preset) {
     try {
         const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
-        const items = Array.isArray(resp?.evidence_items) ? resp.evidence_items : [];
+        const pickerResp = getEvidencePickerResponse(resp);
+        const items = Array.isArray(pickerResp?.evidence_items) ? pickerResp.evidence_items : [];
         if (preset === 'high') {
             OryxPromptComposer.options.include_evidence = true;
             OryxPromptComposer.selectedIds = new Set(
@@ -5469,7 +5545,11 @@ function selectScenarioEvidencePreset(preset) {
             OryxPromptComposer.selectedIds.clear();
         }
         const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
-        OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+        if (activeMode === 'deep_blueprint') {
+            OryxPromptComposer._standardSelectedIds = new Set(OryxPromptComposer.selectedIds);
+        } else {
+            OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+        }
         if (!resp) return;
         const cardsEl = document.getElementById('scenario-evidence-cards');
         if (cardsEl && cardsEl.querySelectorAll('.evidence-card').length === items.length) {
@@ -5477,6 +5557,9 @@ function selectScenarioEvidencePreset(preset) {
             refreshScenarioPromptOutput(resp);
         } else {
             refreshScenarioComposedOutput();
+        }
+        if (activeMode === 'deep_blueprint') {
+            OryxPromptComposer.scheduleDeepBlueprintRefresh();
         }
     } catch (err) {
         console.error('[Scenario] Failed to apply evidence preset:', err);
@@ -5508,24 +5591,41 @@ function toggleScenarioPromptOption(optionKey, isChecked) {
         const checked = Boolean(isChecked);
         OryxPromptComposer.options[optionKey] = checked;
         const resp = (typeof window !== 'undefined') ? window._lastScenarioResult : null;
+        const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
         if (optionKey === 'include_evidence') {
-            if (checked && OryxPromptComposer.selectedIds.size === 0 && resp) {
-                const items = Array.isArray(resp.evidence_items) ? resp.evidence_items : [];
+            const pickerResp = getEvidencePickerResponse(resp);
+            if (checked && OryxPromptComposer.selectedIds.size === 0 && pickerResp) {
+                const items = Array.isArray(pickerResp.evidence_items) ? pickerResp.evidence_items : [];
                 items.forEach(it => {
                     if (it && it.id != null) {
                         OryxPromptComposer.selectedIds.add(String(it.id));
                     }
                 });
-                const activeMode = (typeof window !== 'undefined' && window._scenarioOutputMode) || 'standard';
-                OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+                if (activeMode === 'deep_blueprint') {
+                    OryxPromptComposer._standardSelectedIds = new Set(OryxPromptComposer.selectedIds);
+                } else {
+                    OryxPromptComposer.saveStandardSelectionIfActive(activeMode);
+                }
             }
             if (resp) {
                 syncScenarioEvidenceCardsInPlace(resp);
                 refreshScenarioPromptOutput(resp);
             }
+            if (activeMode === 'deep_blueprint') {
+                OryxPromptComposer.scheduleDeepBlueprintRefresh();
+            }
             return;
         }
-        refreshScenarioComposedOutput();
+        if (optionKey === 'hide_sources') {
+            refreshScenarioComposedOutput();
+            if (activeMode === 'deep_blueprint') {
+                OryxPromptComposer.scheduleDeepBlueprintRefresh();
+            }
+            return;
+        }
+        if (resp) {
+            refreshScenarioPromptOutput(resp);
+        }
     } catch (err) {
         console.error('[Scenario] Failed to toggle prompt option:', err);
         showToast('Failed to update prompt option: ' + (err?.message || 'Unknown error'), 'error');
@@ -5657,6 +5757,7 @@ function renderScenarioResult(resp, opts = {}) {
 }
 
 async function setScenarioOutputMode(mode) {
+    OryxPromptComposer.cancelDeepBlueprintRefresh();
     const targetMode = mode === 'deep_blueprint' ? 'deep_blueprint' : 'standard';
     const appMode = document.getElementById('scenario-mode-select')?.value || 'Scenario';
     const domainVal = document.getElementById('scenario-domain-select')?.value || 'general';
@@ -5744,6 +5845,8 @@ async function setScenarioOutputMode(mode) {
         lastAggressivePromptText = resp.output_text || '';
         if (typeof window !== 'undefined') {
             if (!window._scenarioOutputCache || window._scenarioOutputCache.key !== cacheKey) {
+                OryxPromptComposer._lastStandardRespRef = null;
+                OryxPromptComposer._standardSelectedIds.clear();
                 window._scenarioOutputCache = {
                     standard: null,
                     deep_blueprint: resp,
@@ -6042,6 +6145,7 @@ if (typeof window !== 'undefined') {
     window.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     window.buildScenarioAskPayload = buildScenarioAskPayload;
     window.OryxPromptComposer = OryxPromptComposer;
+    window.getEvidencePickerResponse = getEvidencePickerResponse;
     window.renderScenarioResult = renderScenarioResult;
     window.toggleScenarioEvidenceCard = toggleScenarioEvidenceCard;
     window.selectScenarioEvidencePreset = selectScenarioEvidencePreset;
@@ -6138,6 +6242,7 @@ if (typeof globalThis !== 'undefined') {
     globalThis.openLocalRagFromPrivacyModal = openLocalRagFromPrivacyModal;
     globalThis.buildScenarioAskPayload = buildScenarioAskPayload;
     globalThis.OryxPromptComposer = OryxPromptComposer;
+    globalThis.getEvidencePickerResponse = getEvidencePickerResponse;
     globalThis.renderScenarioResult = renderScenarioResult;
     globalThis.toggleScenarioEvidenceCard = toggleScenarioEvidenceCard;
     globalThis.selectScenarioEvidencePreset = selectScenarioEvidencePreset;

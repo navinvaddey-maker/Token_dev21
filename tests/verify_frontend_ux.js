@@ -3462,7 +3462,174 @@ async function runTestSuite() {
             'Suite 18: #scenario-result-output and assemblePrompt omit conflict sections even when resp.conflicts is non-empty'
         );
 
+        // 18.15 Persistent Evidence Cards & 1-to-1 Deep Blueprint Sync + Debounced Refresh
+        composer.reset();
+        win.State.token = 'suite18-deep-sync-token';
+        win.RagWorkspace.setDataSource('cloud');
+        doc.getElementById('scenario-mode-select').value = 'Scenario';
+        doc.getElementById('scenario-domain-select').value = 'legal';
+        queryInput18.value = 'What is the indemnity cap and Q3 revenue?';
+        win.renderScenarioResult(mockEvidenceResp, { mode: 'standard' });
+        const cacheKey18Deep = win.buildScenarioCacheKey({
+            appMode: 'Scenario',
+            domainVal: 'legal',
+            styleVal: doc.getElementById('scenario-style-select')?.value || '',
+            geoVal: doc.getElementById('scenario-geography-select')?.value || '',
+            question: 'What is the indemnity cap and Q3 revenue?',
+        });
+        win._scenarioOutputCache = {
+            standard: mockEvidenceResp,
+            deep_blueprint: null,
+            key: cacheKey18Deep,
+            deepBlueprintKey: '',
+        };
+
+        // Uncheck F1, check F2 & F3 (so F1 is unchecked while F2/F3 are checked)
+        const deepCbF1 = cardsWrap.querySelector('[data-fact-id="F1"] input.evidence-card-checkbox');
+        const deepCbF2 = cardsWrap.querySelector('[data-fact-id="F2"] input.evidence-card-checkbox');
+        const deepCbF3 = cardsWrap.querySelector('[data-fact-id="F3"] input.evidence-card-checkbox');
+        if (deepCbF1) { deepCbF1.checked = false; deepCbF1.dispatchEvent(new win.Event('change', { bubbles: true })); }
+        if (deepCbF2) { deepCbF2.checked = true; deepCbF2.dispatchEvent(new win.Event('change', { bubbles: true })); }
+        if (deepCbF3) { deepCbF3.checked = true; deepCbF3.dispatchEvent(new win.Event('change', { bubbles: true })); }
+
+        let deepSyncCallCount = 0;
+        let lastDeepSyncPayload = null;
+        const deepRespWithSections = {
+            ...mockEvidenceResp,
+            output_text: 'DISTILLED_BLUEPRINT [F1]',
+            evidence_items: [
+                {
+                    id: 'F1',
+                    filename: 'board_deck_q3.pdf',
+                    page_number: 2,
+                    section_title: 'Financials',
+                    score: 0.94,
+                    relevance_tier: 'high',
+                    text: 'Distilled: Q3 revenue $4.2M & lease note.',
+                    xml_chunk: '  <chunk id="F1" source="board_deck_q3.pdf" page="2">\n    <content>\nDistilled: Q3 revenue $4.2M & lease note.\n    </content>\n  </chunk>',
+                    xml_chunk_anonymous: '  <chunk id="F1">\n    <content>\nDistilled: Q3 revenue $4.2M & lease note.\n    </content>\n  </chunk>',
+                    token_estimate: 42,
+                    conflict_ids: [],
+                },
+            ],
+            grounding_facts: [
+                { id: 'F1', text: 'Distilled: Q3 revenue $4.2M & lease note.' },
+            ],
+            prompt_sections: {
+                system_rules: '# 1. SYSTEM DIRECTIVE\nUse [F#] only.',
+                output_format: '# 2. SCHEMA\nCite [F#].',
+                objective: 'Summarize Q3 revenue and lease note.',
+                prior_context: 'Prior turn note.',
+                mode_tag: 'scenario',
+            },
+        };
+        win.API.scenarioAsk = async (req) => {
+            deepSyncCallCount += 1;
+            lastDeepSyncPayload = req;
+            return {
+                ...deepRespWithSections,
+                curated_count_echo: Array.isArray(req.curated_chunks) ? req.curated_chunks.length : 0,
+            };
+        };
+
+        const deepRespRendered = await win.setScenarioOutputMode('deep_blueprint');
+        const deepCardsAfterSwitch = Array.from(cardsWrap.querySelectorAll('.evidence-card'));
+        const deepCardF1 = cardsWrap.querySelector('[data-fact-id="F1"]');
+        const deepCardF2 = cardsWrap.querySelector('[data-fact-id="F2"]');
+        const deepCardF3 = cardsWrap.querySelector('[data-fact-id="F3"]');
+        assert(
+            deepCardsAfterSwitch.length === 3 &&
+            deepCardF1?.classList.contains('evidence-card--unchecked') &&
+            !deepCardF2?.classList.contains('evidence-card--unchecked') &&
+            !deepCardF3?.classList.contains('evidence-card--unchecked') &&
+            deepCardF1?.querySelector('input.evidence-card-checkbox')?.checked === false &&
+            deepCardF2?.querySelector('input.evidence-card-checkbox')?.checked === true &&
+            deepCardF3?.querySelector('input.evidence-card-checkbox')?.checked === true &&
+            summaryEl?.textContent?.includes('2 of 3 facts selected'),
+            'Suite 18: Switching Standard (3 cards, 2 checked) -> Deep Blueprint (1 distilled fact) keeps all 3 original cards visible with exact checked/unchecked state'
+        );
+
+        const deepFactsSelected = composer.getSelectedGroundingFacts(deepRespRendered);
+        const includeRulesCb18 = doc.getElementById('opt-scenario-include-rules');
+        const callsBeforeRulesToggle = deepSyncCallCount;
+        if (includeRulesCb18) {
+            includeRulesCb18.checked = false;
+            includeRulesCb18.dispatchEvent(new win.Event('change', { bubbles: true }));
+        }
+        const deepPromptWithoutRules = outEl.textContent || '';
+        if (includeRulesCb18) {
+            includeRulesCb18.checked = true;
+            includeRulesCb18.dispatchEvent(new win.Event('change', { bubbles: true }));
+        }
+        assert(
+            outEl.textContent.includes('<chunk id="F1"') &&
+            outEl.textContent.includes('Distilled: Q3 revenue $4.2M & lease note.') &&
+            deepFactsSelected.length === 1 &&
+            deepFactsSelected[0].id === 'F1' &&
+            deepFactsSelected[0].text === 'Distilled: Q3 revenue $4.2M & lease note.' &&
+            !deepPromptWithoutRules.includes('# 1. SYSTEM DIRECTIVE') &&
+            outEl.textContent.includes('# 1. SYSTEM DIRECTIVE') &&
+            deepSyncCallCount === callsBeforeRulesToggle,
+            'Suite 18: Deep Blueprint output displays distilled [F1] even when Standard F1 was unchecked, getSelectedGroundingFacts returns deepResp.grounding_facts, and include_rules toggles client-side'
+        );
+
+        // Unchecking Include Evidence or clicking None in Deep Blueprint keeps all 3 cards visible (dimmed/unchecked)
+        includeEvCb.checked = false;
+        includeEvCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        composer.cancelDeepBlueprintRefresh();
+        const cardsDeepIncOff = Array.from(cardsWrap.querySelectorAll('.evidence-card'));
+        const deepFactsIncOff = composer.getSelectedGroundingFacts(deepRespRendered);
+        const deepPromptIncOff = outEl.textContent || '';
+
+        includeEvCb.checked = true;
+        includeEvCb.dispatchEvent(new win.Event('change', { bubbles: true }));
+        composer.cancelDeepBlueprintRefresh();
+        presetNoneBtn?.click();
+        composer.cancelDeepBlueprintRefresh();
+        const cardsDeepNone = Array.from(cardsWrap.querySelectorAll('.evidence-card'));
+        const deepFactsNone = composer.getSelectedGroundingFacts(deepRespRendered);
+        assert(
+            cardsDeepIncOff.length === 3 &&
+            cardsDeepIncOff.every(c => c.classList.contains('evidence-card--unchecked') && c.querySelector('input.evidence-card-checkbox')?.checked === false) &&
+            !deepPromptIncOff.includes('<context') &&
+            deepFactsIncOff.length === 0 &&
+            cardsDeepNone.length === 3 &&
+            cardsDeepNone.every(c => c.classList.contains('evidence-card--unchecked') && c.querySelector('input.evidence-card-checkbox')?.checked === false) &&
+            deepFactsNone.length === 0 &&
+            emptyWarnEl?.style.display === 'block',
+            'Suite 18: Unchecking Include Evidence or clicking None in Deep Blueprint keeps all 3 cards visible (dimmed/unchecked) and clears prompt/facts'
+        );
+
+        // Checking cards rapidly while in Deep Blueprint updates _standardSelectedIds and schedules one debounced refresh
+        deepSyncCallCount = 0;
+        lastDeepSyncPayload = null;
+        const hintEl18 = doc.getElementById('ask-mode-hint');
+        const recheckF1 = cardsWrap.querySelector('[data-fact-id="F1"] input.evidence-card-checkbox');
+        const recheckF2 = cardsWrap.querySelector('[data-fact-id="F2"] input.evidence-card-checkbox');
+        if (recheckF1) { recheckF1.checked = true; recheckF1.dispatchEvent(new win.Event('change', { bubbles: true })); }
+        if (recheckF2) { recheckF2.checked = true; recheckF2.dispatchEvent(new win.Event('change', { bubbles: true })); }
+
+        const syncStateBeforeDebounce =
+            composer._standardSelectedIds.has('F1') &&
+            composer._standardSelectedIds.has('F2') &&
+            composer._standardSelectedIds.size === 2 &&
+            composer._deepBlueprintRefreshTimer !== null &&
+            hintEl18?.textContent === 'Updating Deep Blueprint...' &&
+            deepSyncCallCount === 0;
+
+        await new Promise(resolve => setTimeout(resolve, 520));
+        assert(
+            syncStateBeforeDebounce &&
+            deepSyncCallCount === 1 &&
+            lastDeepSyncPayload !== null &&
+            lastDeepSyncPayload.mode === 'aggressive' &&
+            Array.isArray(lastDeepSyncPayload.curated_chunks) &&
+            lastDeepSyncPayload.curated_chunks.length === 2,
+            'Suite 18: Rapid card checks in Deep Blueprint update _standardSelectedIds and fire one debounced Deep Blueprint refresh'
+        );
+
         // Restore Suite 18 state
+        composer.cancelDeepBlueprintRefresh();
         win.API.scenarioAsk = origScenarioAsk18;
         win.State.token = prevToken18;
         composer.reset();

@@ -72,6 +72,23 @@ fn find_next_context_tag(slice: &str) -> Option<usize> {
     }
 }
 
+/// Computes the token budget for [`DerivedRagContext::derive`] in Deep Blueprint mode.
+///
+/// # Panics
+/// Never.
+fn curated_derived_rag_budget(chunk_count: usize, is_curated: bool) -> usize {
+    // ARCH: ARCHITECTURE.md §2.1 & §6.6 — When a user explicitly curates 3+ cards for Deep
+    // Blueprint, scaling the distillation budget modestly (250 -> 350 -> 450) preserves key facts
+    // from each selected card rather than collapsing all of them into a single fact.
+    if !is_curated || chunk_count <= 2 {
+        250
+    } else if chunk_count == 3 {
+        350
+    } else {
+        450
+    }
+}
+
 /// Optional evidence curation and source-privacy controls for [`ScenarioModeRouter::handle_ask_with_options`].
 ///
 /// // ARCH: ARCHITECTURE.md §2.1 & §6.6 — Supports Interactive RAG Evidence Card Picker controls
@@ -419,8 +436,8 @@ impl ScenarioModeRouter {
                 }
 
                 let curated_non_empty = options.curated_chunks.filter(|c| !c.is_empty());
-                let used_curated_cloud =
-                    !options.exclude_evidence && !is_own_data && curated_non_empty.is_some();
+                let is_curated = !options.exclude_evidence && curated_non_empty.is_some();
+                let used_curated_cloud = is_curated && !is_own_data;
                 let (filtered_chunks, base_namespace) = if options.exclude_evidence {
                     (
                         Vec::new(),
@@ -602,11 +619,15 @@ impl ScenarioModeRouter {
                                     aggressive_constraints =
                                         extract_aggressive_constraints(&compressed_prompt);
                                     if !options.exclude_evidence {
+                                        let budget = curated_derived_rag_budget(
+                                            filtered_chunks.len(),
+                                            is_curated,
+                                        );
                                         derived_rag_opt = Some(
                                             crate::npae::aggressive::rag_context::DerivedRagContext::derive(
                                                 &filtered_chunks,
                                                 question,
-                                                250,
+                                                budget,
                                             ),
                                         );
                                     }
@@ -1714,5 +1735,15 @@ mod tests {
             cloud_curated_resp.source_badge,
             "Source: curated evidence selection"
         );
+    }
+
+    #[test]
+    fn test_curated_derived_rag_budget_scales_modestly() {
+        assert_eq!(curated_derived_rag_budget(1, true), 250);
+        assert_eq!(curated_derived_rag_budget(2, true), 250);
+        assert_eq!(curated_derived_rag_budget(3, true), 350);
+        assert_eq!(curated_derived_rag_budget(4, true), 450);
+        assert_eq!(curated_derived_rag_budget(10, true), 450);
+        assert_eq!(curated_derived_rag_budget(5, false), 250);
     }
 }
