@@ -18,6 +18,184 @@ const HIGH_SIGNAL_3CHAR_ACRONYMS: &[&str] = &[
     "act", "sec", "law", "ipo", "kpi", "cac", "ltv", "gmv",
 ];
 
+/// High-signal 2-character domain tokens retained in topical relevance filtering and fact derivation.
+const HIGH_SIGNAL_2CHAR_TOKENS: &[&str] = &["ai", "ml", "ip", "eu", "uk", "us", "hr", "qa", "db"];
+
+/// Minimum raw dense cosine similarity (`all-MiniLM-L6-v2`) required to bypass the lexical
+/// overlap veto on genuine neural dense hits.
+///
+/// // ARCH: ARCHITECTURE.md §3.2 — Calibrated semantic floor for neural dense retrieval.
+pub const STRONG_DENSE_SEMANTIC_THRESHOLD: f32 = 0.62;
+
+/// Returns `true` when `word_lower` is a high-signal 2- or 3-character domain acronym/token.
+///
+/// # Arguments
+/// * `word_lower` - Lowercased alphanumeric token to inspect.
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub(crate) fn is_high_signal_acronym(word_lower: &str) -> bool {
+    HIGH_SIGNAL_3CHAR_ACRONYMS.contains(&word_lower)
+        || HIGH_SIGNAL_2CHAR_TOKENS.contains(&word_lower)
+}
+
+/// Returns `true` when `word_lower` is a generic query stop-word excluded from term matching.
+fn is_query_stopword(word_lower: &str) -> bool {
+    matches!(
+        word_lower,
+        "this"
+            | "that"
+            | "with"
+            | "from"
+            | "they"
+            | "been"
+            | "have"
+            | "what"
+            | "which"
+            | "when"
+            | "where"
+            | "how"
+            | "who"
+            | "whom"
+            | "than"
+            | "then"
+            | "these"
+            | "those"
+            | "each"
+            | "every"
+            | "some"
+            | "such"
+            | "only"
+            | "into"
+            | "over"
+            | "after"
+            | "also"
+            | "would"
+            | "could"
+            | "should"
+            | "about"
+            | "there"
+            | "their"
+            | "please"
+            | "search"
+    )
+}
+
+/// Extracts deduplicated, non-stopword query terms in original query order.
+///
+/// Retains tokens of `>= 4` characters alongside high-signal 2- and 3-character domain acronyms
+/// ([`is_high_signal_acronym`]), excluding [`GENERIC_QUERY_META_WORDS`] whenever specific domain
+/// terms are present.
+///
+/// # Arguments
+/// * `query` - User query text.
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub(crate) fn extract_query_terms(query: &str) -> Vec<String> {
+    let query_lower = query.to_lowercase();
+    let base_terms: Vec<String> = query_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|&w| {
+            let is_long_or_acronym = w.chars().count() >= 4 || is_high_signal_acronym(w);
+            is_long_or_acronym && !is_query_stopword(w)
+        })
+        .map(str::to_string)
+        .collect();
+
+    let specific_terms: Vec<String> = base_terms
+        .iter()
+        .filter(|w| !GENERIC_QUERY_META_WORDS.contains(&w.as_str()))
+        .cloned()
+        .collect();
+
+    let raw_terms = if specific_terms.is_empty() {
+        base_terms
+    } else {
+        specific_terms
+    };
+
+    let mut seen = HashSet::with_capacity(raw_terms.len());
+    let mut deduped = Vec::with_capacity(raw_terms.len());
+    for term in raw_terms {
+        if seen.insert(term.clone()) {
+            deduped.push(term);
+        }
+    }
+    deduped
+}
+
+/// Builds the lowercased combined searchable text from `chunk_content` and optional `section_title`.
+fn build_combined_lower(chunk_content: &str, section_title: Option<&str>) -> String {
+    match section_title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sec) => format!("{}\n{}", sec.to_lowercase(), chunk_content.to_lowercase()),
+        None => chunk_content.to_lowercase(),
+    }
+}
+
+/// Returns the matched query term or financial synonym if `term` matches `combined_lower`.
+fn match_query_term_or_synonym(term: &str, combined_lower: &str) -> Option<String> {
+    let base_match = if term.chars().count() <= 3 {
+        OryxTextMatcher::contains_whole_word_or_phrase(combined_lower, term)
+    } else {
+        // FIX: D1 — the stem uses `char_indices` to cleanly land on char boundary for UTF-8 safety
+        let stem = if term.chars().count() > 5 {
+            term.char_indices()
+                .last()
+                .map_or(term, |(last_char_start, _)| &term[..last_char_start])
+        } else {
+            term
+        };
+        combined_lower.contains(stem)
+    };
+    if base_match {
+        return Some(term.to_string());
+    }
+    financial_synonyms(term)
+        .iter()
+        .find(|&&syn| OryxTextMatcher::contains_whole_word_or_phrase(combined_lower, syn))
+        .map(|&syn| syn.to_string())
+}
+
+/// Extracts up to 8 deduplicated matched query terms or financial synonyms found in
+/// `chunk_content` or optional `section_title`, preserving query order.
+///
+/// # Arguments
+/// * `query` - User query text.
+/// * `chunk_content` - Retrieved chunk body text.
+/// * `section_title` - Optional section heading associated with the chunk.
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub(crate) fn extract_matched_query_terms(
+    query: &str,
+    chunk_content: &str,
+    section_title: Option<&str>,
+) -> Vec<String> {
+    let query_terms = extract_query_terms(query);
+    if query_terms.is_empty() {
+        return Vec::new();
+    }
+    let combined_lower = build_combined_lower(chunk_content, section_title);
+    let mut seen = HashSet::new();
+    let mut matched = Vec::new();
+
+    for term in &query_terms {
+        if let Some(hit) = match_query_term_or_synonym(term, &combined_lower) {
+            if seen.insert(hit.clone()) {
+                matched.push(hit);
+                if matched.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    matched
+}
+
 /// Generic document/query meta-words excluded when specific domain terms are present so
 /// queries like `"annual revenue breakdown"` do not demand matching `"company"` or `"breakdown"`.
 pub(crate) const GENERIC_QUERY_META_WORDS: &[&str] = &[
@@ -295,6 +473,35 @@ impl ScenarioNamespaceGuard {
         matches >= min_required
     }
 
+    /// Metadata-aware topical relevance filter with a calibrated neural dense semantic floor.
+    ///
+    /// Returns `true` immediately when `dense_semantic_score` is `Some(s)` with
+    /// `s >= STRONG_DENSE_SEMANTIC_THRESHOLD` (`0.62`), allowing genuine neural semantic matches
+    /// (e.g. paraphrases with zero lexical overlap) to bypass the lexical veto; otherwise
+    /// delegates to [`Self::is_chunk_relevant_with_metadata`].
+    ///
+    /// # Arguments
+    /// * `query` - User query text.
+    /// * `chunk_content` - Retrieved chunk body text.
+    /// * `section_title` - Optional section heading associated with the chunk.
+    /// * `dense_semantic_score` - Optional raw dense cosine similarity (never a synthetic FTS5 score).
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn is_chunk_relevant_with_semantic_floor(
+        query: &str,
+        chunk_content: &str,
+        section_title: Option<&str>,
+        dense_semantic_score: Option<f32>,
+    ) -> bool {
+        // ARCH: ARCHITECTURE.md §3.2 — Genuine neural dense hits >= 0.62 bypass lexical veto.
+        if dense_semantic_score.is_some_and(|s| s >= STRONG_DENSE_SEMANTIC_THRESHOLD) {
+            return true;
+        }
+        Self::is_chunk_relevant_with_metadata(query, chunk_content, section_title)
+    }
+
     /// Checks whether at least one non-stopword query term/stem (or financial synonym) matches
     /// `chunk_content` or `section_title`.
     ///
@@ -326,103 +533,107 @@ impl ScenarioNamespaceGuard {
     ) -> (usize, usize) {
         // ARCH: ARCHITECTURE.md §3.2 — Search both chunk body and section heading so tabular/numeric
         // chunks under descriptive section titles (e.g. "Revenue Breakdown") pass topical filtering.
-        let query_lower = query.to_lowercase();
-        let combined_lower = match section_title.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sec) => format!("{}\n{}", sec.to_lowercase(), chunk_content.to_lowercase()),
-            None => chunk_content.to_lowercase(),
-        };
-
-        let base_terms: Vec<&str> = query_lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|&w| {
-                let is_long_or_acronym =
-                    w.chars().count() >= 4 || HIGH_SIGNAL_3CHAR_ACRONYMS.contains(&w);
-                is_long_or_acronym
-                    && !matches!(
-                        w,
-                        "this"
-                            | "that"
-                            | "with"
-                            | "from"
-                            | "they"
-                            | "been"
-                            | "have"
-                            | "what"
-                            | "which"
-                            | "when"
-                            | "where"
-                            | "how"
-                            | "who"
-                            | "whom"
-                            | "than"
-                            | "then"
-                            | "these"
-                            | "those"
-                            | "each"
-                            | "every"
-                            | "some"
-                            | "such"
-                            | "only"
-                            | "into"
-                            | "over"
-                            | "after"
-                            | "also"
-                            | "would"
-                            | "could"
-                            | "should"
-                            | "about"
-                            | "there"
-                            | "their"
-                            | "please"
-                            | "search"
-                    )
-            })
-            .collect();
-
-        let specific_terms: Vec<&str> = base_terms
-            .iter()
-            .copied()
-            .filter(|w| !GENERIC_QUERY_META_WORDS.contains(w))
-            .collect();
-
-        let mut query_terms = if specific_terms.is_empty() {
-            base_terms
-        } else {
-            specific_terms
-        };
-
-        query_terms.sort_unstable();
-        query_terms.dedup();
-
+        let query_terms = extract_query_terms(query);
         if query_terms.is_empty() {
             return (0, 0);
         }
-
+        let combined_lower = build_combined_lower(chunk_content, section_title);
         let matches = query_terms
             .iter()
-            .filter(|&&term| {
-                let base_match = if term.chars().count() <= 3 {
-                    OryxTextMatcher::contains_whole_word_or_phrase(&combined_lower, term)
-                } else {
-                    // FIX: D1 — the stem uses `char_indices` to cleanly land on char boundary for UTF-8 safety
-                    let stem = if term.chars().count() > 5 {
-                        term.char_indices()
-                            .last()
-                            .map_or(term, |(last_char_start, _)| &term[..last_char_start])
-                    } else {
-                        term
-                    };
-                    combined_lower.contains(stem)
-                };
-                if base_match {
-                    return true;
-                }
-                financial_synonyms(term).iter().any(|&syn| {
-                    OryxTextMatcher::contains_whole_word_or_phrase(&combined_lower, syn)
-                })
-            })
+            .filter(|term| match_query_term_or_synonym(term, &combined_lower).is_some())
             .count();
 
         (matches, query_terms.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_high_signal_acronym_2char_and_3char() {
+        for tok in [
+            "arr", "mrr", "cap", "sla", "ai", "ml", "ip", "eu", "uk", "us", "hr", "qa", "db",
+        ] {
+            assert!(
+                is_high_signal_acronym(tok),
+                "expected '{tok}' to be high-signal"
+            );
+        }
+        for tok in ["", "a", "an", "in", "of", "to", "the", "xyz"] {
+            assert!(
+                !is_high_signal_acronym(tok),
+                "expected '{tok}' NOT to be high-signal"
+            );
+        }
+    }
+
+    #[test]
+    fn test_semantic_floor_threshold_and_lexical_fallback() {
+        let query = "What is the indemnity cap under the agreement?";
+        let zero_overlap_chunk = "Vendor liability ceiling equals twelve months of recurring fees.";
+
+        // Lexical fallback rejects 0-overlap chunk when dense score is None or below 0.62
+        assert!(
+            !ScenarioNamespaceGuard::is_chunk_relevant_with_semantic_floor(
+                query,
+                zero_overlap_chunk,
+                None,
+                None
+            )
+        );
+        assert!(
+            !ScenarioNamespaceGuard::is_chunk_relevant_with_semantic_floor(
+                query,
+                zero_overlap_chunk,
+                None,
+                Some(STRONG_DENSE_SEMANTIC_THRESHOLD - 0.01)
+            )
+        );
+
+        // Genuine neural dense cosine >= 0.62 bypasses lexical veto
+        assert!(
+            ScenarioNamespaceGuard::is_chunk_relevant_with_semantic_floor(
+                query,
+                zero_overlap_chunk,
+                None,
+                Some(STRONG_DENSE_SEMANTIC_THRESHOLD)
+            )
+        );
+        assert!(
+            ScenarioNamespaceGuard::is_chunk_relevant_with_semantic_floor(
+                query,
+                zero_overlap_chunk,
+                None,
+                Some(0.84)
+            )
+        );
+    }
+
+    #[test]
+    fn test_extract_query_terms_and_matched_terms_order_dedup_and_cap() {
+        let query = "Explain AI IP revenue cap and EU ML QA DB SLA ROI MRR NRR LTV CAC";
+        let terms = extract_query_terms(query);
+        assert_eq!(terms[0], "ai");
+        assert_eq!(terms[1], "ip");
+        assert_eq!(terms[2], "revenue");
+        assert_eq!(terms[3], "cap");
+        assert!(terms.contains(&"eu".to_string()));
+        assert!(terms.contains(&"db".to_string()));
+
+        // "capability" must NOT match short acronym "cap"; "arr" matches synonym of "revenue"
+        let chunk = "AI IP capability in EU ML QA DB SLA ROI MRR NRR LTV CAC with strong ARR.";
+        let matched = extract_matched_query_terms(query, chunk, None);
+        assert_eq!(
+            matched.len(),
+            8,
+            "matched terms must be capped at 8: {matched:?}"
+        );
+        assert!(!matched.contains(&"cap".to_string()));
+        assert_eq!(matched[0], "ai");
+        assert_eq!(matched[1], "ip");
+        assert_eq!(matched[2], "arr");
+        assert_eq!(matched[3], "eu");
     }
 }

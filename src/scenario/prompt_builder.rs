@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 
-use super::pipeline::{ScenarioEvidenceItem, ScenarioPromptSections};
+use super::pipeline::{
+    format_deep_blueprint_phases_block, DeepBlueprintMeta, ScenarioEvidenceItem,
+    ScenarioPromptSections,
+};
 use super::registry::{GapSeverity, ScenarioDomainConfig};
 use crate::npae::aggressive::rag_context::DerivedFact;
 use crate::npae::aggressive::structurer::EvidenceConflict;
@@ -148,6 +151,10 @@ pub struct ScenarioPromptInput<'a> {
     pub hide_sources: bool,
     /// When `true`, omits `<context>` evidence and `[F#]` citations from `output_text`.
     pub exclude_evidence: bool,
+    /// Optional Deep Blueprint metadata emitted in Aggressive / Deep Blueprint mode.
+    pub deep_blueprint: Option<&'a DeepBlueprintMeta>,
+    /// Optional raw dense semantic scores aligned 1-to-1 with `rag_chunks`.
+    pub semantic_scores: Option<&'a [Option<f32>]>,
 }
 
 /// Assembled Scenario prompt contract alongside unified `[F#]` grounding facts, citations,
@@ -346,20 +353,23 @@ impl ScenarioPromptBuilder {
             if input.exclude_evidence {
                 (String::new(), Vec::new(), Vec::new(), Vec::new())
             } else {
-                Self::render_evidence_context_with_items(
+                Self::render_evidence_context_with_diagnostics(
                     Some(input.domain.label.as_str()),
                     input.rag_chunks,
                     input.derived_facts,
                     input.hide_sources,
+                    Some(input.question),
+                    input.semantic_scores,
                 )
             };
 
-        let (system_rules, output_format) = render_system_prompt(
-            &mut body,
-            input,
-            has_verification_need,
-            lookup_verification_need,
-        );
+        let (system_rules, output_format, is_deep_blueprint, blueprint_phases) =
+            render_system_prompt(
+                &mut body,
+                input,
+                has_verification_need,
+                lookup_verification_need,
+            );
 
         let (conflict_strings, objective, prior_context) =
             render_user_prompt(&mut body, input, &context_xml);
@@ -385,6 +395,8 @@ impl ScenarioPromptBuilder {
                 objective,
                 prior_context,
                 mode_tag: "scenario".to_string(),
+                is_deep_blueprint,
+                blueprint_phases,
             },
         }
     }
@@ -439,11 +451,43 @@ impl ScenarioPromptBuilder {
         Vec<NumberedFact>,
         Vec<ScenarioEvidenceItem>,
     ) {
+        Self::render_evidence_context_with_diagnostics(
+            fallback_source_label,
+            rag_chunks,
+            derived_facts,
+            hide_sources,
+            None,
+            None,
+        )
+    }
+
+    /// Renders `<context trust="untrusted">` XML alongside unified provenance `citations`,
+    /// `[F#]` `grounding_facts`, and structured [`ScenarioEvidenceItem`] cards populated with
+    /// optional raw dense `semantic_score` and matched query terms.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub(crate) fn render_evidence_context_with_diagnostics(
+        fallback_source_label: Option<&str>,
+        rag_chunks: &[RagChunk],
+        derived_facts: Option<&[DerivedFact]>,
+        hide_sources: bool,
+        query: Option<&str>,
+        semantic_scores: Option<&[Option<f32>]>,
+    ) -> (
+        String,
+        Vec<String>,
+        Vec<NumberedFact>,
+        Vec<ScenarioEvidenceItem>,
+    ) {
         render_evidence_context_impl(
             fallback_source_label,
             rag_chunks,
             derived_facts,
             hide_sources,
+            query,
+            semantic_scores,
         )
     }
 
@@ -572,7 +616,7 @@ fn render_system_prompt(
     input: &ScenarioPromptInput<'_>,
     has_verification_need: bool,
     lookup_verification_need: bool,
-) -> (String, String) {
+) -> (String, String, bool, Option<String>) {
     let mut system_rules_buf = String::new();
     let geo_suffix = input
         .geography
@@ -588,6 +632,14 @@ fn render_system_prompt(
 
     system_rules_buf.push_str("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE\n");
     build_domain_role_and_contract(&mut system_rules_buf, input.domain, &geo_suffix);
+    let active_bp = input.deep_blueprint.filter(|bp| bp.is_deep_blueprint);
+    if let Some(bp) = active_bp {
+        let role_trimmed = bp.role.trim();
+        if !role_trimmed.is_empty() {
+            let safe_role = OryxSecuritySanitizer::escape_xml_inline_text(role_trimmed);
+            let _ = writeln!(system_rules_buf, "Blueprint Specialist Role: {safe_role}");
+        }
+    }
     if input.exclude_evidence {
         system_rules_buf.push_str(
             "Answer clearly and concisely based strictly on the provided user scenario objective \
@@ -651,6 +703,17 @@ fn render_system_prompt(
         lookup_verification_need,
     );
 
+    let (is_deep_blueprint, blueprint_phases) = if let Some(bp) = active_bp {
+        let blueprint_phases_block = format_deep_blueprint_phases_block(bp);
+        if !blueprint_phases_block.is_empty() {
+            output_format_buf.push_str(&blueprint_phases_block);
+            output_format_buf.push_str("\n\n");
+        }
+        (true, Some(blueprint_phases_block))
+    } else {
+        (false, None)
+    };
+
     body.push_str("=== SYSTEM PROMPT ===\n");
     body.push_str(&system_rules_buf);
     body.push_str(&output_format_buf);
@@ -658,6 +721,8 @@ fn render_system_prompt(
     (
         system_rules_buf.trim_end().to_string(),
         output_format_buf.trim_end().to_string(),
+        is_deep_blueprint,
+        blueprint_phases,
     )
 }
 
@@ -973,6 +1038,8 @@ fn render_evidence_context_impl(
     rag_chunks: &[RagChunk],
     derived_facts: Option<&[DerivedFact]>,
     hide_sources: bool,
+    query: Option<&str>,
+    semantic_scores: Option<&[Option<f32>]>,
 ) -> (
     String,
     Vec<String>,
@@ -994,7 +1061,9 @@ fn render_evidence_context_impl(
         if !facts.is_empty() {
             for (i, fact) in facts.iter().enumerate() {
                 let fact_id = format!("F{}", i + 1);
-                let matched_chunk = find_matching_chunk(rag_chunks, &fact.source_file, &fact.text);
+                let matched_idx =
+                    find_matching_chunk_index(rag_chunks, &fact.source_file, &fact.text);
+                let matched_chunk = matched_idx.and_then(|idx| rag_chunks.get(idx));
                 let resolved_src = if fact.source_file.trim().is_empty() {
                     matched_chunk
                         .and_then(|c| c.metadata.as_ref().map(|m| m.source_file.trim()))
@@ -1018,6 +1087,19 @@ fn render_evidence_context_impl(
                     .unwrap_or_else(|| {
                         (0.95 - (f32::from(u16::try_from(i).unwrap_or(u16::MAX)) * 0.01)).max(0.10)
                     });
+                let semantic_score = matched_idx
+                    .and_then(|idx| semantic_scores.and_then(|scores| scores.get(idx)))
+                    .copied()
+                    .flatten();
+                let matched_terms = query
+                    .map(|q| {
+                        crate::scenario::guards::extract_matched_query_terms(
+                            q,
+                            &fact.text,
+                            section_opt,
+                        )
+                    })
+                    .unwrap_or_default();
 
                 append_chunk_xml_and_metadata(
                     &mut xml,
@@ -1034,6 +1116,8 @@ fn render_evidence_context_impl(
                         raw_content: &fact.text,
                         raw_score,
                         hide_sources,
+                        semantic_score,
+                        matched_terms,
                     },
                 );
             }
@@ -1057,6 +1141,15 @@ fn render_evidence_context_impl(
         let raw_score = meta.and_then(|m| m.similarity_score).unwrap_or_else(|| {
             (0.95 - (f32::from(u16::try_from(i).unwrap_or(u16::MAX)) * 0.01)).max(0.10)
         });
+        let semantic_score = semantic_scores
+            .and_then(|scores| scores.get(i))
+            .copied()
+            .flatten();
+        let matched_terms = query
+            .map(|q| {
+                crate::scenario::guards::extract_matched_query_terms(q, &chunk.content, section_opt)
+            })
+            .unwrap_or_default();
 
         append_chunk_xml_and_metadata(
             &mut xml,
@@ -1073,6 +1166,8 @@ fn render_evidence_context_impl(
                 raw_content: &chunk.content,
                 raw_score,
                 hide_sources,
+                semantic_score,
+                matched_terms,
             },
         );
     }
@@ -1081,7 +1176,6 @@ fn render_evidence_context_impl(
     (xml, citations, grounding_facts, evidence_items)
 }
 
-#[derive(Clone, Copy)]
 struct ChunkRenderParams<'a> {
     fact_id: &'a str,
     source_file: &'a str,
@@ -1092,6 +1186,8 @@ struct ChunkRenderParams<'a> {
     raw_content: &'a str,
     raw_score: f32,
     hide_sources: bool,
+    semantic_score: Option<f32>,
+    matched_terms: Vec<String>,
 }
 
 fn clean_passage_text(raw: &str) -> String {
@@ -1150,30 +1246,30 @@ fn extract_fact_ids_from_conflict(conflict: &str) -> Vec<String> {
     ids
 }
 
-fn find_matching_chunk<'a>(
-    chunks: &'a [RagChunk],
+fn find_matching_chunk_index(
+    chunks: &[RagChunk],
     source_file: &str,
     fact_text: &str,
-) -> Option<&'a RagChunk> {
+) -> Option<usize> {
     let needle = fact_text.trim();
     if !source_file.trim().is_empty() {
-        if let Some(found) = chunks.iter().find(|c| {
+        if let Some(idx) = chunks.iter().position(|c| {
             c.metadata
                 .as_ref()
                 .is_some_and(|m| m.source_file == source_file)
                 && c.content.contains(needle)
         }) {
-            return Some(found);
+            return Some(idx);
         }
     }
     chunks
         .iter()
-        .find(|c| c.content.contains(needle))
+        .position(|c| c.content.contains(needle))
         .or_else(|| {
             if source_file.trim().is_empty() {
                 None
             } else {
-                chunks.iter().find(|c| {
+                chunks.iter().position(|c| {
                     c.metadata
                         .as_ref()
                         .is_some_and(|m| m.source_file == source_file)
@@ -1290,6 +1386,8 @@ fn append_chunk_xml_and_metadata(
         xml_chunk_anonymous,
         token_estimate,
         conflict_ids: Vec::new(),
+        semantic_score: params.semantic_score,
+        matched_terms: params.matched_terms,
     });
 }
 
@@ -1387,6 +1485,8 @@ mod tests {
             continuation: None,
             hide_sources: false,
             exclude_evidence: false,
+            deep_blueprint: None,
+            semantic_scores: None,
         });
 
         assert!(!built.output_text.contains("<metadata_gaps>"));
@@ -1471,6 +1571,8 @@ mod tests {
             continuation: Some(&dup_cont),
             hide_sources: false,
             exclude_evidence: false,
+            deep_blueprint: None,
+            semantic_scores: None,
         });
         assert!(!built.output_text.contains("PRIOR CONVERSATION CONTEXT"));
     }
@@ -1540,6 +1642,8 @@ mod tests {
             continuation: Some(&cont),
             hide_sources: false,
             exclude_evidence: false,
+            deep_blueprint: None,
+            semantic_scores: None,
         });
         assert!(built_founder.output_text.contains("Diligence Summary"));
         assert!(built_founder.output_text.contains("KPI Matrix [F#]"));
@@ -1590,6 +1694,8 @@ mod tests {
             continuation: None,
             hide_sources: false,
             exclude_evidence: false,
+            deep_blueprint: None,
+            semantic_scores: None,
         });
         assert!(built_policy
             .output_text
@@ -1676,6 +1782,8 @@ mod tests {
             continuation: None,
             hide_sources: false,
             exclude_evidence: false,
+            deep_blueprint: None,
+            semantic_scores: None,
         });
 
         assert_eq!(built.evidence_items.len(), built.grounding_facts.len());
@@ -1739,6 +1847,8 @@ mod tests {
             continuation: None,
             hide_sources: true,
             exclude_evidence: false,
+            deep_blueprint: None,
+            semantic_scores: None,
         });
         assert!(hidden.output_text.contains("<context trust=\"untrusted\">"));
         assert!(hidden.output_text.contains("<chunk id=\"F1\">"));
@@ -1775,6 +1885,8 @@ mod tests {
             continuation: None,
             hide_sources: false,
             exclude_evidence: true,
+            deep_blueprint: None,
+            semantic_scores: None,
         });
         assert!(!excluded.output_text.contains("<context"));
         assert!(!excluded.output_text.contains("<chunk"));
@@ -1783,5 +1895,94 @@ mod tests {
         assert!(excluded.citations.is_empty());
         assert!(excluded.grounding_facts.is_empty());
         assert_eq!(excluded.prompt_sections.objective, "What was Q3 revenue?");
+    }
+
+    #[test]
+    fn test_prompt_builder_diagnostics_and_deep_blueprint_sections() {
+        let reg = ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")
+            .expect("domains.json");
+        let finance = reg.get_domain("finance").expect("finance");
+
+        let chunk = RagChunk {
+            domain_tag: "finance".to_string(),
+            content: "Q3 ARR reached $4.2M with 18% EBITDA margin.".to_string(),
+            metadata: Some(ChunkMetadata {
+                source_file: "q3_report.pdf".to_string(),
+                page_number: Some(2),
+                section_title: Some("Revenue".to_string()),
+                similarity_score: Some(0.82),
+                ..Default::default()
+            }),
+        };
+
+        let bp = DeepBlueprintMeta {
+            is_deep_blueprint: true,
+            role: "Senior SaaS FP&A Strategist".to_string(),
+            phases: vec![crate::scenario::pipeline::BlueprintPhaseItem {
+                name: "Evidence Audit".to_string(),
+                objective: "Verify Q3 ARR and margin figures from [F1].".to_string(),
+            }],
+            validation_checks: vec!["Confirm [F1] citations on all metrics.".to_string()],
+            success_criteria: vec!["Zero ungrounded numbers.".to_string()],
+            clarifying_questions: vec!["Should Q4 guidance be compared?".to_string()],
+            constraints: vec!["cite all figures".to_string()],
+            compressed_objective: Some("Analyze Q3 revenue and EBITDA margin".to_string()),
+            token_original: 12,
+            token_final: 120,
+        };
+        let sem_scores = vec![Some(0.77_f32)];
+
+        let built = ScenarioPromptBuilder::build(&ScenarioPromptInput {
+            domain: finance,
+            rag_chunks: &[chunk],
+            derived_facts: None,
+            parser_summary: "",
+            gaps: &[],
+            executed_tools: &[],
+            conflicts: &[],
+            aggressive_constraints: &bp.constraints,
+            compressed_objective: None,
+            question: "What was Q3 revenue and margin?",
+            geography: None,
+            detail_override: DetailLevelOverride::Auto,
+            complexity: QueryComplexity::StandardAnalysis,
+            continuation: None,
+            hide_sources: false,
+            exclude_evidence: false,
+            deep_blueprint: Some(&bp),
+            semantic_scores: Some(&sem_scores),
+        });
+
+        // Preserves canonical Scenario markers AND injects Deep Blueprint metadata
+        assert!(built
+            .output_text
+            .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE"));
+        assert!(built
+            .output_text
+            .contains("Blueprint Specialist Role: Senior SaaS FP&amp;A Strategist"));
+        assert!(built
+            .output_text
+            .contains("# 3. TARGET RESPONSE SCHEMA CONTRACT"));
+        assert!(built.output_text.contains("### Execution Phases"));
+        assert!(built
+            .output_text
+            .contains("### Validation & Success Criteria"));
+        assert!(built.output_text.contains("### Clarifying Questions"));
+
+        assert!(built.prompt_sections.is_deep_blueprint);
+        assert!(built
+            .prompt_sections
+            .blueprint_phases
+            .as_deref()
+            .is_some_and(|p| p.contains("Evidence Audit")));
+
+        assert_eq!(built.evidence_items.len(), 1);
+        assert_eq!(built.evidence_items[0].semantic_score, Some(0.77));
+        assert!(built.evidence_items[0]
+            .matched_terms
+            .contains(&"revenue".to_string()));
+        assert!(built.evidence_items[0]
+            .matched_terms
+            .contains(&"margin".to_string()));
     }
 }

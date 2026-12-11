@@ -75,10 +75,10 @@ impl DerivedRagContext {
             .filter(|s| !s.is_empty())
             .collect();
         // FIX: G-04 — compare candidate sentence words against a HashSet of prompt words
-        // (`len >= 3`) instead of substring `prompt_lower.contains(w.as_str())`.
+        // (`len >= 3 || is_high_signal_acronym`) instead of substring `prompt_lower.contains(w.as_str())`.
         let prompt_word_set: HashSet<String> = prompt_tokens
             .iter()
-            .filter(|w| w.len() >= 3)
+            .filter(|w| w.len() >= 3 || crate::scenario::guards::is_high_signal_acronym(w))
             .cloned()
             .collect();
 
@@ -131,7 +131,7 @@ impl DerivedRagContext {
         let prompt_terms: Vec<String> = prompt_tokens
             .into_iter()
             .filter(|w| {
-                w.len() >= 4
+                (w.len() >= 4 || crate::scenario::guards::is_high_signal_acronym(w))
                     && !matches!(
                         w.as_str(),
                         "this"
@@ -191,6 +191,10 @@ impl DerivedRagContext {
         ];
         let mut seen_normalized = HashSet::new();
         let mut scored_candidates: Vec<ScoredFactCandidate> = Vec::new();
+        // ARCH: ARCHITECTURE.md §3.2 — Secondary factual-richness pool promoted ONLY when
+        // `scored_candidates.is_empty()` so semantic paraphrase chunks survive without leaking
+        // off-topic sections into lexically matched queries.
+        let mut fallback_pool: Vec<ScoredFactCandidate> = Vec::new();
 
         for candidate in raw_sentences {
             let sentence = candidate.text;
@@ -246,7 +250,7 @@ impl DerivedRagContext {
             let sent_words: Vec<String> = sentence_lower
                 .split_whitespace()
                 .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
-                .filter(|s| s.len() >= 3)
+                .filter(|s| s.len() >= 3 || crate::scenario::guards::is_high_signal_acronym(s))
                 .collect();
 
             if !sent_words.is_empty() {
@@ -254,7 +258,8 @@ impl DerivedRagContext {
                     .iter()
                     .filter(|w| prompt_word_set.contains(w.as_str()))
                     .count();
-                let overlap_ratio = overlap_count as f32 / sent_words.len() as f32;
+                let overlap_ratio = f32::from(u16::try_from(overlap_count).unwrap_or(u16::MAX))
+                    / f32::from(u16::try_from(sent_words.len()).unwrap_or(u16::MAX));
                 let has_new_quant = sentence_lower.split_whitespace().any(|raw_w| {
                     let has_digit = raw_w.chars().any(|c| c.is_ascii_digit());
                     if !has_digit {
@@ -274,14 +279,24 @@ impl DerivedRagContext {
             let mut score = 0usize;
             if !prompt_terms.is_empty() {
                 for term in &prompt_terms {
-                    let stem = if term.chars().count() > 5 {
-                        term.char_indices()
-                            .last()
-                            .map_or(term.as_str(), |(idx, _)| &term[..idx])
+                    let matched = if term.chars().count() <= 3 {
+                        // FIX: Use whole-word boundary matching for <= 3-char acronyms so "cap"
+                        // never matches "capability".
+                        crate::utils::text::OryxTextMatcher::contains_whole_word_or_phrase(
+                            &sentence_lower,
+                            term,
+                        )
                     } else {
-                        term.as_str()
+                        let stem = if term.chars().count() > 5 {
+                            term.char_indices()
+                                .last()
+                                .map_or(term.as_str(), |(idx, _)| &term[..idx])
+                        } else {
+                            term.as_str()
+                        };
+                        sentence_lower.contains(stem)
                     };
-                    if sentence_lower.contains(stem) {
+                    if matched {
                         score += 3;
                     }
                 }
@@ -292,8 +307,19 @@ impl DerivedRagContext {
                     score += 2;
                 }
 
-                // If prompt has clear search terms, drop sentences with 0 relevance to avoid cross-topic leaks
+                // If prompt has clear search terms and sentence had 0 lexical hits, stage into
+                // `fallback_pool` scored by factual richness instead of discarding immediately.
                 if score == 0 {
+                    let richness_score = score_factual_richness(&sentence, &sentence_lower);
+                    seen_normalized.insert(norm_key);
+                    fallback_pool.push(ScoredFactCandidate {
+                        score: richness_score,
+                        text: sentence,
+                        lower: sentence_lower,
+                        source_file: candidate.source_file,
+                        page_number: candidate.page_number,
+                        domain_tag: candidate.domain_tag,
+                    });
                     continue;
                 }
             } else {
@@ -318,6 +344,10 @@ impl DerivedRagContext {
                 page_number: candidate.page_number,
                 domain_tag: candidate.domain_tag,
             });
+        }
+
+        if scored_candidates.is_empty() && !fallback_pool.is_empty() {
+            scored_candidates = fallback_pool;
         }
 
         // Sort descending by relevance score so the highest-signal facts fill the token budget first
@@ -395,9 +425,42 @@ impl DerivedRagContext {
             facts: selected_facts,
             detailed_facts,
             covered_gaps,
-            tokens_added: current_tokens as u32,
+            tokens_added: u32::try_from(current_tokens).unwrap_or(u32::MAX),
         }
     }
+}
+
+/// Scores a non-boilerplate, non-injection, non-question sentence by factual richness when no
+/// lexical prompt terms matched directly (e.g. neural semantic paraphrases).
+fn score_factual_richness(sentence: &str, sentence_lower: &str) -> usize {
+    let mut score = 0usize;
+    if sentence_lower.contains('$')
+        || sentence_lower.contains('₹')
+        || sentence_lower.contains('%')
+        || sentence.chars().any(|c| c.is_ascii_digit())
+    {
+        score += 3;
+    }
+
+    let has_table_or_entity = sentence.contains('|')
+        || sentence.split_whitespace().enumerate().any(|(idx, word)| {
+            let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
+            if clean.is_empty() {
+                return false;
+            }
+            let upper_count = clean.chars().filter(char::is_ascii_uppercase).count();
+            (idx > 0 && clean.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                || upper_count >= 2
+        });
+    if has_table_or_entity {
+        score += 2;
+    }
+
+    if sentence.chars().count() >= 35 {
+        score += 1;
+    }
+
+    score
 }
 
 /// Detects generic pipe-delimited corpus/version banners and table-of-contents header lines
@@ -412,4 +475,78 @@ fn is_generic_corpus_banner_line(lower: &str) -> bool {
             && (lower.contains("reference corpus")
                 || lower.contains("draft corpus")
                 || lower.contains("corpus for retrieval")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ChunkMetadata, RagChunk};
+
+    #[test]
+    fn test_rag_context_short_acronym_boundary_and_fallback_pool() {
+        // 1. Short acronym whole-word matching: "cap" must NOT match "capability"
+        let chunks_boundary = vec![
+            RagChunk {
+                domain_tag: "legal".into(),
+                content: "Vendor capability covers multi-region deployment.".into(),
+                metadata: Some(ChunkMetadata {
+                    source_file: "cap_false.pdf".into(),
+                    page_number: Some(1),
+                    ..Default::default()
+                }),
+            },
+            RagChunk {
+                domain_tag: "legal".into(),
+                content: "Aggregate liability cap is $250,000 per contract year.".into(),
+                metadata: Some(ChunkMetadata {
+                    source_file: "msa.pdf".into(),
+                    page_number: Some(3),
+                    ..Default::default()
+                }),
+            },
+        ];
+        let derived = DerivedRagContext::derive(&chunks_boundary, "What is the cap?", 250);
+        assert_eq!(derived.facts.len(), 1);
+        assert!(derived.facts[0].contains("$250,000"));
+        assert!(!derived.facts[0].contains("capability"));
+
+        // 2. Fallback pool promotion ONLY when scored_candidates is empty (semantic paraphrase)
+        let semantic_chunks = vec![RagChunk {
+            domain_tag: "finance".into(),
+            content: concat!(
+                "Some general background prose without numbers.\n",
+                "Annual recurring revenue at Acme Corp reached $4.2M with 99.95% uptime SLA."
+            )
+            .into(),
+            metadata: Some(ChunkMetadata {
+                source_file: "summary.pdf".into(),
+                page_number: Some(2),
+                ..Default::default()
+            }),
+        }];
+        let paraphrase_derived = DerivedRagContext::derive(
+            &semantic_chunks,
+            "Explain vendor top-line performance and reliability",
+            250,
+        );
+        assert!(
+            !paraphrase_derived.facts.is_empty(),
+            "Fallback pool must promote factual richness candidates when lexical overlap is empty"
+        );
+        assert!(
+            paraphrase_derived.facts[0].contains("$4.2M"),
+            "Factual richness ($4.2M, 99.95%, Acme Corp) must rank highest: {:?}",
+            paraphrase_derived.facts
+        );
+
+        // 3. 2-char domain token "ai" is retained in prompt_terms
+        let ai_chunks = vec![RagChunk {
+            domain_tag: "tech".into(),
+            content: "EU AI Act imposes Tier-1 obligations on high-risk models.".into(),
+            metadata: None,
+        }];
+        let ai_derived = DerivedRagContext::derive(&ai_chunks, "Summarize AI rules", 250);
+        assert_eq!(ai_derived.facts.len(), 1);
+        assert!(ai_derived.facts[0].contains("EU AI Act"));
+    }
 }

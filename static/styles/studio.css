@@ -4400,3 +4400,231 @@ dialog.studio-dialog.cmd-palette-dialog {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
 }
+
+/* ── Batch 2: Query X-Ray & 3-Pane Analytical Desk UI ── */
+.query-xray-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    align-items: center;
+    padding: 0.55rem 0.75rem;
+    margin-bottom: 0.85rem;
+    border-radius: 0.6rem;
+    border: 1px solid var(--border-hairline);
+    background: var(--surface-sub);
+    font-size: 0.75rem;
+}
+
+.xray-label {
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    margin-right: 0.25rem;
+}
+
+.xray-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.18rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.73rem;
+    font-weight: 500;
+    background: var(--surface-card);
+    color: var(--body-text);
+    border: 1px solid var(--border-hairline);
+}
+
+.xray-chip--accent {
+    background: var(--accent-tint, rgba(59, 130, 246, 0.12));
+    color: var(--accent-text, #2563eb);
+    border-color: rgba(59, 130, 246, 0.28);
+}
+
+.xray-chip--warn {
+    background: rgba(217, 119, 6, 0.12);
+    color: #d97706;
+    border-color: rgba(217, 119, 6, 0.28);
+}
+
+.xray-chip--meta {
+    background: var(--surface-sub);
+    color: var(--text-muted);
+}
+
+.ask-workbench-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+}
+
+@media (min-width: 1080px) {
+    .ask-workbench-grid {
+        display: grid;
+        grid-template-columns: minmax(300px, 0.95fr) minmax(360px, 1.05fr);
+        gap: 1rem;
+        align-items: start;
+    }
+    .ask-workbench-grid .ask-prompt-card {
+        position: sticky;
+        top: 4.25rem;
+    }
+}
+
+#scenario-conflicts-list {
+    list-style: none;
+    padding-left: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+}
+
+.conflict-diff-card {
+    border-radius: 0.5rem;
+    border: 1px solid rgba(225, 29, 72, 0.3);
+    background: var(--surface-card);
+    padding: 0.6rem 0.75rem;
+    font-size: 0.78rem;
+}
+
+.conflict-diff-header {
+    font-weight: 600;
+    color: var(--danger, #e11d48);
+    margin-bottom: 0.35rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.conflict-diff-grid {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    gap: 0.5rem;
+    align-items: stretch;
+}
+
+@media (max-width: 680px) {
+    .conflict-diff-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+.conflict-diff-side {
+    background: var(--surface-sub);
+    border: 1px solid var(--border-hairline);
+    border-radius: 0.4rem;
+    padding: 0.45rem 0.6rem;
+}
+
+.conflict-diff-vs {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    text-transform: uppercase;
+}
+
+.conflict-diff-snippet {
+    font-family: monospace;
+    font-size: 0.74rem;
+    color: var(--body-text);
+    margin-bottom: 0.25rem;
+    word-break: break-word;
+}
+
+.conflict-diff-reason {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    margin-top: 0.35rem;
+    border-top: 1px dashed var(--border-hairline);
+    padding-top: 0.3rem;
+}
+
+.blueprint-checklist {
+    margin-bottom: 0.7rem;
+    padding: 0.6rem 0.75rem;
+    border-radius: 0.55rem;
+    border: 1px solid var(--accent-tint, rgba(59, 130, 246, 0.28));
+    background: var(--surface-sub);
+    font-size: 0.76rem;
+}
+
+.blueprint-checklist-header {
+    font-weight: 600;
+    color: var(--head-text);
+    margin-bottom: 0.35rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.blueprint-checklist-meta {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-bottom: 0.45rem;
+}
+
+.blueprint-phase-list {
+    list-style: none;
+    padding-left: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+}
+
+.blueprint-phase-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.2rem 0.5rem;
+    border-radius: 0.35rem;
+    background: var(--surface-card);
+    border: 1px solid var(--border-hairline);
+    font-size: 0.73rem;
+}
+
+.blueprint-savings-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.1rem 0.4rem;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    background: rgba(16, 185, 129, 0.14);
+    color: var(--success, #059669);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.evidence-semantic-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.12rem 0.45rem;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    background: var(--accent-tint, rgba(59, 130, 246, 0.12));
+    color: var(--accent-text, #2563eb);
+    border: 1px solid rgba(59, 130, 246, 0.25);
+    margin-right: 0.35rem;
+}
+
+.evidence-matched-terms {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    margin-top: 0.35rem;
+}
+
+.evidence-term-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.08rem 0.38rem;
+    border-radius: 0.25rem;
+    font-size: 0.68rem;
+    background: var(--surface-sub);
+    color: var(--text-muted);
+    border: 1px solid var(--border-hairline);
+}

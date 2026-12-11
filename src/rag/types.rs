@@ -223,6 +223,23 @@ pub struct SearchResult {
     pub document_domain: Option<String>,
 }
 
+/// Detailed RAG search result preserving raw dense cosine (`semantic_score`) and
+/// channel provenance (`in_dense`, `in_sparse`) alongside the calibrated [`SearchResult`].
+///
+/// // ARCH: ARCHITECTURE.md §3.2 — Keeps raw neural cosine separate from RRF-calibrated
+/// // `SearchResult.similarity_score` so semantic floor gates never trigger on synthetic FTS5 scores.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetailedSearchResult {
+    /// Canonical search result with calibrated `similarity_score`.
+    pub result: SearchResult,
+    /// Raw dense cosine similarity when retrieved via the dense vector channel.
+    pub semantic_score: Option<f32>,
+    /// `true` when retrieved via the dense vector channel.
+    pub in_dense: bool,
+    /// `true` when retrieved via the sparse FTS5 BM25 channel.
+    pub in_sparse: bool,
+}
+
 /// Parameters for a RAG retrieval query.
 #[derive(Debug, Clone)]
 pub struct RetrievalQuery {

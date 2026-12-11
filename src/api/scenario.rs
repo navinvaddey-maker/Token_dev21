@@ -58,6 +58,10 @@ pub struct ScenarioAskRequest {
     /// Optional pre-selected subset of chunks (max 10) bypassing retrieval for Deep Blueprint curation.
     #[serde(default)]
     pub curated_chunks: Option<Vec<crate::rag::local::LocalRetrievedChunk>>,
+    /// When `true` (or `readonly_ledger`), hydrates prior continuation context without advancing
+    /// `turn_count`, overwriting `objective`, or mutating the persisted `PromptStateLedger`.
+    #[serde(default, alias = "readonly_ledger")]
+    pub preserve_turn: Option<bool>,
 }
 
 /// Returns the available scenario domains and styles via `GET /api/scenario/registry`.
@@ -416,7 +420,16 @@ async fn persist_scenario_ledger_and_history(
     resp: &mut crate::scenario::ScenarioResponse,
     mut prepared: PreparedScenarioLedger,
 ) -> Result<(), AppError> {
-    if resp.is_empty_knowledge {
+    if prepared.preserve_turn {
+        if let Some((existing_ledger, _)) = prepared.existing_before_turn {
+            resp.ledger_id = Some(existing_ledger.ledger_id);
+            resp.continuation_turn = Some(existing_ledger.turn_count.max(1));
+        } else {
+            // FIX: High #2 — preserve_turn on lookup miss must remain immutable and emit no ledger ID.
+            resp.ledger_id = None;
+            resp.continuation_turn = None;
+        }
+    } else if resp.is_empty_knowledge {
         if let Some((existing_ledger, _)) = prepared.existing_before_turn {
             resp.ledger_id = Some(existing_ledger.ledger_id);
             resp.continuation_turn = Some(existing_ledger.turn_count.max(1));
@@ -588,6 +601,7 @@ struct PreparedScenarioLedger {
     next_ledger: crate::npae::continuation::PromptStateLedger,
     parent_raw_to_store: String,
     continuation_ctx: Option<crate::scenario::ScenarioContinuationContext>,
+    preserve_turn: bool,
 }
 
 /// Loads an existing tenant-and-user-scoped Scenario `PromptStateLedger` when `parent_id` matches
@@ -613,6 +627,8 @@ async fn prepare_scenario_ledger_turn(
         .unwrap_or("general")
         .to_string();
 
+    let preserve_turn = req.preserve_turn == Some(true);
+
     if let Some((existing_snapshot, prev_raw)) =
         crate::domain::continuation::lookup_scoped_continuation_ledger_async(
             state,
@@ -629,16 +645,49 @@ async fn prepare_scenario_ledger_turn(
 
         if domain_matches {
             let mut next_ledger = existing_snapshot.clone();
+            let prior_constraints = collect_active_ledger_constraints(&existing_snapshot);
+
+            if preserve_turn {
+                let existing_turn = existing_snapshot.turn_count.max(1);
+                // FIX: High #3 — On Turn 2+ read-only re-runs (`preserve_turn = true`), read the
+                // parent raw prompt (`prev_raw`) rather than `existing_snapshot.objective` (which
+                // already holds Turn 2's current question), and guard against near-duplication.
+                let prev_raw_trimmed = prev_raw.trim();
+                let prior_objective = if existing_turn >= 2
+                    && !prev_raw_trimmed.is_empty()
+                    && !crate::scenario::prompt_builder::is_near_duplicate_objective(
+                        prev_raw_trimmed,
+                        req.question.trim(),
+                    ) {
+                    crate::scenario::prompt_builder::truncate_word_boundary(prev_raw_trimmed, 240)
+                } else {
+                    String::new()
+                };
+                let cont = (!prior_constraints.is_empty() || !prior_objective.is_empty())
+                    .then_some(crate::scenario::ScenarioContinuationContext {
+                        turn_number: existing_turn,
+                        prior_objective,
+                        active_constraints: prior_constraints,
+                    });
+                return PreparedScenarioLedger {
+                    existing_before_turn: Some((existing_snapshot, prev_raw.clone())),
+                    next_ledger,
+                    parent_raw_to_store: prev_raw,
+                    continuation_ctx: cont,
+                    preserve_turn: true,
+                };
+            }
+
             let raw_prior = if existing_snapshot.objective.trim().is_empty() {
                 prev_raw.trim()
             } else {
                 existing_snapshot.objective.trim()
             };
+
             // ARCH: Bound prior_objective on a word boundary (<= 240 chars) and store only the
             // clean latest turn objective to prevent Turn 1 | Turn 2 | Turn 3 snowballing.
             let prior_objective =
                 crate::scenario::prompt_builder::truncate_word_boundary(raw_prior, 240);
-            let prior_constraints = collect_active_ledger_constraints(&existing_snapshot);
             let next_turn = next_ledger.advance_turn();
 
             apply_question_constraints_to_ledger(&mut next_ledger, &req.question);
@@ -659,6 +708,7 @@ async fn prepare_scenario_ledger_turn(
                 next_ledger,
                 parent_raw_to_store: prev_raw,
                 continuation_ctx: Some(cont),
+                preserve_turn: false,
             };
         }
     }
@@ -680,6 +730,9 @@ async fn prepare_scenario_ledger_turn(
         next_ledger: fresh,
         parent_raw_to_store: req.question.clone(),
         continuation_ctx: None,
+        // FIX: High #2 — Preserve read-only immutability on lookup miss so
+        // `persist_scenario_ledger_and_history` never allocates or persists a new ledger.
+        preserve_turn,
     }
 }
 
@@ -704,6 +757,7 @@ mod tests {
             hide_sources: None,
             exclude_evidence: None,
             curated_chunks: None,
+            preserve_turn: None,
         }
     }
 
@@ -854,5 +908,265 @@ mod tests {
             "curated_evidence",
         );
         assert!(valid_mapped.is_ok());
+    }
+
+    #[test]
+    fn test_preserve_turn_and_readonly_ledger_deserialization() {
+        let with_preserve: ScenarioAskRequest = serde_json::from_str(
+            r#"{"app_mode":"scenario","domain":"legal","question":"Check notice","preserve_turn":true}"#,
+        )
+        .expect("preserve_turn deserializes");
+        assert_eq!(with_preserve.preserve_turn, Some(true));
+
+        let with_alias: ScenarioAskRequest = serde_json::from_str(
+            r#"{"app_mode":"scenario","domain":"legal","question":"Check notice","readonly_ledger":true}"#,
+        )
+        .expect("readonly_ledger alias deserializes");
+        assert_eq!(with_alias.preserve_turn, Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_preserve_turn_hydrates_without_mutating_persisted_ledger() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email, tenant_id) VALUES ('u_pres', 'u_pres', 'x', 'pres@t.local', 't_pres')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+
+        let config_handle = Arc::new(crate::npae::aggressive::config::ConfigHandle::new(
+            crate::npae::aggressive::config::UnifiedConfig::default(),
+        ));
+        let ory_engine = Arc::new(tokio::sync::Mutex::new(crate::npae::ory::OryEngine::new()));
+        let priors = Arc::new(dashmap::DashMap::new());
+        let pipeline = Arc::new(
+            crate::pipeline::orchestrator::PipelineOrchestrator::build_with_pool(
+                priors,
+                config_handle.clone(),
+                ory_engine.clone(),
+                Some(pool.clone()),
+            ),
+        );
+        let scenario_router = Arc::new(crate::scenario::ScenarioModeRouter::new(
+            Arc::new(
+                crate::scenario::ScenarioDomainRegistry::load_from_file(
+                    "config/scenario/domains.json",
+                )
+                .expect("domains.json"),
+            ),
+            Arc::new(
+                crate::scenario::ScenarioStyleRegistry::load_from_file(
+                    "config/scenario/styles.json",
+                    "prompts/styles",
+                )
+                .expect("styles.json"),
+            ),
+            Arc::new(
+                crate::scenario::ScenarioEgressGuard::load_from_file("config/scenario/egress.json")
+                    .expect("egress.json"),
+            ),
+            "prompts/styles".to_string(),
+        ));
+        let state = AppState {
+            pool: pool.clone(),
+            learning_pool: Arc::new(learning_engine::TenantLearningPool::new(pool.clone(), 16)),
+            pipeline,
+            npae_config: config_handle,
+            ory_engine,
+            rag_store: Arc::new(crate::rag::store::RagStore::new(pool.clone())),
+            sessions: Arc::new(dashmap::DashMap::new()),
+            prompt_ledgers: Arc::new(dashmap::DashMap::new()),
+            embedding_engine: Arc::new(crate::rag::embeddings::EmbeddingEngine::new()),
+            scenario_router,
+            pdf_ingest_sem: Arc::new(Semaphore::new(2)),
+            aggressive_sem: Arc::new(Semaphore::new(4)),
+            compress_sem: Arc::new(Semaphore::new(4)),
+        };
+
+        // Seed Turn 2 ledger where `ledger.objective` already holds Turn 2's current question,
+        // while `parent_raw` preserves Turn 1's original objective.
+        let mut ledger = crate::npae::continuation::PromptStateLedger::new("ledg_1".to_string());
+        ledger.advance_turn();
+        ledger.advance_turn();
+        ledger.objective = "Re-run with curated evidence only, no liability cap".to_string();
+        ledger.locked_axis = Some(crate::npae::continuation::LockedAxis {
+            domain: "legal".to_string(),
+            perspective: "practitioner".to_string(),
+            intent: "analyze".to_string(),
+            confidence: 1.0,
+        });
+        ledger.apply_constraint_ops(&[crate::npae::continuation::ConstraintOp::AddExclusion {
+            text: "no indemnity waiver".to_string(),
+        }]);
+        crate::domain::continuation::store_scoped_continuation_ledger_async(
+            &state,
+            "t_pres",
+            "u_pres",
+            ledger,
+            "Original Turn 1 objective about indemnity".to_string(),
+        )
+        .await;
+
+        let mut req = base_req(None);
+        req.parent_id = Some("ledg_1".to_string());
+        req.question = "Re-run with curated evidence only, no liability cap".to_string();
+        req.preserve_turn = Some(true);
+
+        let prepared = prepare_scenario_ledger_turn(&state, "t_pres", "u_pres", &req).await;
+        assert!(prepared.preserve_turn);
+        let ctx = prepared.continuation_ctx.as_ref().expect("hydrated ctx");
+        assert_eq!(ctx.turn_number, 2);
+        assert_eq!(
+            ctx.prior_objective,
+            "Original Turn 1 objective about indemnity"
+        );
+        assert_eq!(
+            ctx.active_constraints,
+            vec!["no indemnity waiver".to_string()]
+        );
+
+        let auth = AuthContext {
+            user_id: "u_pres".to_string(),
+            tenant_id: "t_pres".to_string(),
+            role: "user".to_string(),
+        };
+        let mut resp = crate::scenario::ScenarioResponse {
+            mode: "Scenario".to_string(),
+            selection: "legal".to_string(),
+            output_text: "Mock".to_string(),
+            citations: vec!["[F1]: doc.pdf (Page 1)".to_string()],
+            searched_namespaces: vec!["legal_docs".to_string()],
+            source_badge: "Source: internal knowledge base only".to_string(),
+            is_empty_knowledge: false,
+            warnings: vec![],
+            grounding_facts: vec![crate::npae::grounding::verifier::NumberedFact {
+                id: "F1".to_string(),
+                text: "New fact should not register in ledger".to_string(),
+            }],
+            complexity_tier: "direct_lookup".to_string(),
+            conflicts: vec![],
+            ledger_id: None,
+            continuation_turn: None,
+            recommended_model_tier: None,
+            model_tier_rationale: None,
+            executed_tools: vec![],
+            disclaimer: None,
+            evidence_items: vec![],
+            prompt_sections: None,
+            query_diagnostics: None,
+        };
+        persist_scenario_ledger_and_history(&state, &auth, &req, &mut resp, prepared)
+            .await
+            .expect("persist succeeds");
+
+        assert_eq!(resp.ledger_id.as_deref(), Some("ledg_1"));
+        assert_eq!(resp.continuation_turn, Some(2));
+
+        let (after, _) = crate::domain::continuation::lookup_scoped_continuation_ledger_async(
+            &state,
+            "t_pres",
+            "u_pres",
+            Some("ledg_1"),
+        )
+        .await
+        .expect("ledger still exists");
+        assert_eq!(after.turn_count, 2, "turn_count must remain 2");
+        assert_eq!(
+            after.objective, "Re-run with curated evidence only, no liability cap",
+            "objective must not be overwritten"
+        );
+        assert_eq!(
+            after.active_exclusions().len(),
+            1,
+            "new constraints must not be persisted when preserve_turn = true"
+        );
+        assert!(
+            after.facts.is_empty(),
+            "facts must not mutate ledger when preserve_turn = true"
+        );
+
+        // Near-duplicate `prev_raw` on Turn 2 preserve_turn = true must not inject Turn 2 text as Prior Turn 1
+        let mut dup_req = base_req(None);
+        dup_req.parent_id = Some("ledg_1".to_string());
+        dup_req.question = "Original Turn 1 objective about indemnity".to_string();
+        dup_req.preserve_turn = Some(true);
+        let dup_prepared = prepare_scenario_ledger_turn(&state, "t_pres", "u_pres", &dup_req).await;
+        assert!(dup_prepared.preserve_turn);
+        assert_eq!(
+            dup_prepared
+                .continuation_ctx
+                .as_ref()
+                .map(|c| c.prior_objective.as_str()),
+            Some(""),
+            "near-duplicate prev_raw must be suppressed from prior_objective"
+        );
+
+        // Miss immutability: absent, nonexistent, cross-tenant, and domain-mismatched preserve_turn calls
+        // must never allocate or persist a ledger, and must return ledger_id = None, continuation_turn = None.
+        let count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prompt_ledgers")
+            .fetch_one(&pool)
+            .await
+            .expect("count before");
+
+        let miss_cases = [
+            (None, Some("legal"), "t_pres", "u_pres"),
+            (Some("does-not-exist"), Some("legal"), "t_pres", "u_pres"),
+            (Some("ledg_1"), Some("legal"), "other_tenant", "u_pres"),
+            (Some("ledg_1"), Some("finance"), "t_pres", "u_pres"),
+        ];
+        for (pid, dom, tid, uid) in miss_cases {
+            let mut miss_req = base_req(None);
+            miss_req.parent_id = pid.map(str::to_string);
+            miss_req.domain = dom.map(str::to_string);
+            miss_req.question = "Re-run on missing or mismatched ledger".to_string();
+            miss_req.preserve_turn = Some(true);
+
+            let miss_prepared = prepare_scenario_ledger_turn(&state, tid, uid, &miss_req).await;
+            assert!(
+                miss_prepared.preserve_turn,
+                "preserve_turn must remain true on lookup miss"
+            );
+            assert!(miss_prepared.existing_before_turn.is_none());
+            assert!(miss_prepared.continuation_ctx.is_none());
+
+            if tid == "t_pres" && uid == "u_pres" {
+                let mut miss_resp = resp.clone();
+                miss_resp.ledger_id = Some("stale_id".to_string());
+                miss_resp.continuation_turn = Some(99);
+                persist_scenario_ledger_and_history(
+                    &state,
+                    &auth,
+                    &miss_req,
+                    &mut miss_resp,
+                    miss_prepared,
+                )
+                .await
+                .expect("persist on miss succeeds");
+                assert_eq!(miss_resp.ledger_id, None);
+                assert_eq!(miss_resp.continuation_turn, None);
+            }
+        }
+
+        let count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prompt_ledgers")
+            .fetch_one(&pool)
+            .await
+            .expect("count after");
+        assert_eq!(
+            count_after, count_before,
+            "preserve_turn miss must never allocate or persist a new prompt_ledgers row"
+        );
     }
 }

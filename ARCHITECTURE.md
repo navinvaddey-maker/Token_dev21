@@ -5,8 +5,8 @@ Project      : token_compress_engine
 Stack        : Rust | Axum | SQLite → PostgreSQL (GAP-15 migration path)
 Scale        : Monolithic service, designed for millions of records
 Owner        : navinvaddey
-Version      : 3.13.1 (Lean LLM-Ready Scenario RAG Prompt Contract & Multi-Section PDF Retrieval)
-Last updated : 2026-12-04 by Antigravity
+Version      : 3.14.0 (Unified AskMyDocs Deep Blueprint, Query X-Ray Analytical Desk & Multi-Hop Gap-Closing Agent)
+Last updated : 2026-12-11 by Antigravity
 Status       : Single Canonical Source of Truth (consolidated from v1, v2, v3, and recent implementations)
 ```
 
@@ -678,4 +678,10 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
 [2026-12-04] [Antigravity] ARCHITECTURE.md
   Interactive Dual-Persona About Us Page (`static/{about.html,styles/about.css,about.js}`, `src/main.rs`):
     - Added `/about` (`ServeFile::new("static/about.html")`) and Studio `#about-link` presenting real `PipelineOrchestrator`, Cloud/Own Data RAG, and `verify_grounding` `[F#]` capabilities across Everyday Mode and Builder Mode under strict CSP and `prefers-reduced-motion` safeguards.
+
+[2026-12-11] [Antigravity] ARCHITECTURE.md
+  Unified AskMyDocs Deep Blueprint, Query X-Ray Analytical Desk & Multi-Hop Gap-Closing Agent (v3.14.0):
+    - Batch 1 (Deep Blueprint Unification & RAG Accuracy Core): Unified `DeepBlueprintMeta` + `DerivedRagContext::derive` (with 2–3 char acronym retention & factual fallback pool) across Scenario and Regular modes; split dense/sparse hybrid retrieval (`DetailedSearchResult`, `STRONG_DENSE_SEMANTIC_THRESHOLD = 0.62` neural-only floor, calibrated dense+RRF scoring, single-document `max_per_doc = None`, top-4 `±1` sibling stitching); `preserve_turn` (`readonly_ledger`) immutability on `/api/scenario/ask` and UTF-8 curated chunk clamping.
+    - Batch 2 (Query X-Ray & 3-Pane Analytical Desk UI): Added `QueryDiagnostics` (`BlueprintSummary`, `count_document_lifecycle_scoped`) and `ScenarioEvidenceItem.{semantic_score, matched_terms}`; upgraded AskMyDocs UI (`static/{index.html,app.js,styles/studio.css}`) with `#scenario-query-xray`, `.ask-workbench-grid`, auto-expanded Visual Conflict Diff Cards, `#scenario-blueprint-checklist`, and honest evidence match badges.
+    - Batch 3 (Multi-Hop Gap Retrieval, Deterministic Tools & Verify→Repair Loop): Added bounded Hop-2 gap-closing retrieval (`retrieval_hops`, `gaps_closed`) in Cloud Scenario mode, deterministic `NumericReconcilerTool` & `TemporalTimelineTool` surfaced in Deep Blueprint validation checks, model-aware Claude XML vs Standard Markdown handoff (`formatScenarioPromptForProvider`), and 1-click Verify → Grounded Repair Prompt loop in `#verify-modal`.
 ```

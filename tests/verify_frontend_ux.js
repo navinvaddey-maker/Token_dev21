@@ -3758,7 +3758,7 @@ async function runTestSuite() {
             'Suite 18: Rapid/repeated card check/uncheck updates classes, summary, and prompt in place without recreating card DOM nodes'
         );
 
-        // 18.14 Detected Cross-Document Conflicts starts collapsed with count and toggles via #toggle-scenario-conflicts-btn
+        // 18.14 Detected Cross-Document Conflicts auto-expands with Visual Conflict Diff Cards and toggles via #toggle-scenario-conflicts-btn
         composer.reset();
         win.renderScenarioResult(mockEvidenceResp, { mode: 'standard' });
         const confBoxEl = doc.getElementById('scenario-conflicts-box');
@@ -3766,18 +3766,15 @@ async function runTestSuite() {
         const confToggleBtn = doc.getElementById('toggle-scenario-conflicts-btn');
         const confListEl = doc.getElementById('scenario-conflicts-list');
 
-        const startsCollapsed = confBoxEl?.style.display === 'block' &&
+        const autoExpanded = composer.conflictsExpanded === true &&
+            confBoxEl?.style.display === 'block' &&
             confTitleEl?.textContent === 'Detected Cross-Document Conflicts (1)' &&
-            confToggleBtn?.getAttribute('aria-expanded') === 'false' &&
-            confToggleBtn?.textContent === 'Show' &&
-            confListEl?.style.display === 'none';
-
-        confToggleBtn?.click();
-        const afterExpand = composer.conflictsExpanded === true &&
             confToggleBtn?.getAttribute('aria-expanded') === 'true' &&
             confToggleBtn?.textContent === 'Hide' &&
             confListEl?.style.display !== 'none' &&
-            confListEl?.textContent?.includes('[F1] vs [F2]: Cap variance detected');
+            confListEl?.querySelector('.conflict-diff-card') !== null &&
+            confListEl?.querySelector('.conflict-diff-header')?.textContent?.includes('[F1] vs [F2]: Cap variance detected') &&
+            confListEl?.querySelectorAll('.conflict-diff-side').length === 2;
 
         confToggleBtn?.click();
         const afterCollapse = composer.conflictsExpanded === false &&
@@ -3785,9 +3782,15 @@ async function runTestSuite() {
             confToggleBtn?.textContent === 'Show' &&
             confListEl?.style.display === 'none';
 
+        confToggleBtn?.click();
+        const afterReExpand = composer.conflictsExpanded === true &&
+            confToggleBtn?.getAttribute('aria-expanded') === 'true' &&
+            confToggleBtn?.textContent === 'Hide' &&
+            confListEl?.style.display !== 'none';
+
         assert(
-            startsCollapsed && afterExpand && afterCollapse,
-            'Suite 18: Detected Cross-Document Conflicts starts collapsed with count in title and expands/collapses on button click'
+            autoExpanded && afterCollapse && afterReExpand,
+            'Suite 18: Detected Cross-Document Conflicts auto-expands with Visual Conflict Diff Cards and collapses/re-expands on toggle click'
         );
 
         const promptText18 = doc.getElementById('scenario-result-output')?.textContent || '';
@@ -3969,6 +3972,389 @@ async function runTestSuite() {
             Array.isArray(lastDeepSyncPayload.curated_chunks) &&
             lastDeepSyncPayload.curated_chunks.length === 2,
             'Suite 18: Rapid card checks in Deep Blueprint update _standardSelectedIds and fire one debounced Deep Blueprint refresh'
+        );
+
+        // 18.16 Wave B2: Query X-Ray, Blueprint Structure Checklist, Deep Blueprint preserve_turn + byte clamping, and Evidence match breakdown
+        composer.reset();
+        const xrayEl18 = doc.getElementById('scenario-query-xray');
+        const bpChecklistEl18 = doc.getElementById('scenario-blueprint-checklist');
+        const prevLedgerId18 = win._lastScenarioLedgerId;
+
+        // (a) Standard mode with query_diagnostics hides checklist and renders escaped X-Ray chips
+        const diagResp = {
+            ...mockEvidenceResp,
+            evidence_items: [
+                {
+                    ...mockEvidenceResp.evidence_items[0],
+                    semantic_score: 0.88,
+                    matched_terms: ['indemnity', '<script>xss</script>'],
+                },
+                {
+                    ...mockEvidenceResp.evidence_items[1],
+                    semantic_score: null,
+                    matched_terms: [],
+                },
+            ],
+            query_diagnostics: {
+                intent_label: 'comparative_audit',
+                extracted_terms: ['t1', 't2', 't3', 't4', 't5', 't6', 't7_overflow'],
+                detected_periods: ['Q3 2025', 'FY2026'],
+                subqueries: ['Check cap', 'Check revenue'],
+                retrieval_engine: 'hybrid_neural_fts5_reranked',
+                active_doc_count: 4,
+                superseded_doc_count: 1,
+                latency_ms: 37,
+                blueprint_summary: null,
+            },
+        };
+        win.renderScenarioResult(diagResp, { mode: 'standard' });
+        const xrayRenderedOk = xrayEl18 &&
+            xrayEl18.style.display !== 'none' &&
+            xrayEl18.textContent.includes('Intent: comparative_audit') &&
+            xrayEl18.textContent.includes('t6') &&
+            !xrayEl18.textContent.includes('t7_overflow') &&
+            xrayEl18.textContent.includes('Q3 2025, FY2026') &&
+            xrayEl18.textContent.includes('Sub-queries: 2') &&
+            xrayEl18.textContent.includes('4 active (1 superseded)') &&
+            xrayEl18.textContent.includes('hybrid_neural_fts5_reranked') &&
+            xrayEl18.textContent.includes('37ms') &&
+            bpChecklistEl18 && bpChecklistEl18.style.display === 'none';
+
+        const cardsB2 = cardsWrap.querySelectorAll('.evidence-card');
+        const evidenceBreakdownOk = cardsB2.length === 2 &&
+            cardsB2[0].querySelector('.evidence-semantic-pill')?.textContent === 'Semantic 88%' &&
+            cardsB2[1].querySelector('.evidence-semantic-pill') === null &&
+            cardsB2[0].querySelectorAll('.evidence-term-chip').length === 2 &&
+            cardsB2[0].querySelector('.evidence-matched-terms')?.querySelector('script') === null &&
+            cardsB2[0].innerHTML.includes('&lt;script&gt;xss&lt;/script&gt;');
+
+        // Hides X-Ray when query_diagnostics is absent
+        win.renderScenarioResult({ ...mockEvidenceResp, query_diagnostics: undefined }, { mode: 'standard' });
+        const xrayHiddenWhenAbsent = xrayEl18 && xrayEl18.style.display === 'none';
+        assert(
+            xrayRenderedOk && evidenceBreakdownOk && xrayHiddenWhenAbsent,
+            'Suite 18.16a: #scenario-query-xray renders diagnostics chips, hides when absent, and evidence cards render escaped Semantic XX% + matched_terms'
+        );
+
+        // (b) Deep Blueprint checklist + assemblePrompt compressed matrix & blueprint_phases
+        const deepB2Resp = {
+            ...mockEvidenceResp,
+            evidence_items: [mockEvidenceResp.evidence_items[0]],
+            grounding_facts: [mockEvidenceResp.grounding_facts[0]],
+            prompt_sections: {
+                system_rules: '# 1. SYSTEM DIRECTIVE\nUse [F#] only.',
+                output_format: '# 2. SCHEMA\nCite [F#].',
+                objective: 'Audit liability cap.',
+                prior_context: null,
+                mode_tag: 'scenario',
+                is_deep_blueprint: true,
+                blueprint_phases: '### Execution Phases\n1. **Cap Verification**: Verify fee multiple.',
+            },
+            query_diagnostics: {
+                ...diagResp.query_diagnostics,
+                blueprint_summary: {
+                    role: 'M&A Legal Counsel',
+                    phase_count: 2,
+                    phases: ['Cap Verification', 'Cross-Check'],
+                    constraint_count: 3,
+                    token_delta_pct: 42,
+                },
+            },
+        };
+        win.renderScenarioResult(deepB2Resp, { mode: 'deep_blueprint' });
+        const bpChecklistVisibleOk = bpChecklistEl18 &&
+            bpChecklistEl18.style.display !== 'none' &&
+            bpChecklistEl18.textContent.includes('M&A Legal Counsel') &&
+            bpChecklistEl18.textContent.includes('2 Phases') &&
+            bpChecklistEl18.textContent.includes('1 Locked [F#] Fact') &&
+            bpChecklistEl18.textContent.includes('3 Constraints') &&
+            bpChecklistEl18.textContent.includes('42% saved') &&
+            bpChecklistEl18.querySelectorAll('.blueprint-phase-chip').length === 2;
+
+        // Structured fallback when token_delta_pct <= 0
+        win.renderScenarioBlueprintChecklist({
+            ...deepB2Resp,
+            query_diagnostics: {
+                ...deepB2Resp.query_diagnostics,
+                blueprint_summary: { ...deepB2Resp.query_diagnostics.blueprint_summary, token_delta_pct: -10 },
+            },
+        }, 'deep_blueprint');
+        const bpStructuredFallbackOk = bpChecklistEl18.textContent.includes('Structured');
+
+        // assemblePrompt checks for Scenario (with include_rules off) and Regular deep blueprint
+        const prevIncludeRules18 = composer.options.include_rules;
+        composer.options.include_rules = false;
+        const scenarioDeepAssembled = composer.assemblePrompt(deepB2Resp);
+        composer.options.include_rules = prevIncludeRules18;
+        const regularDeepAssembled = composer.assemblePrompt({
+            ...deepB2Resp,
+            prompt_sections: { ...deepB2Resp.prompt_sections, mode_tag: 'regular' },
+        });
+        assert(
+            bpChecklistVisibleOk &&
+            bpStructuredFallbackOk &&
+            scenarioDeepAssembled.includes('### Execution Phases') &&
+            scenarioDeepAssembled.includes('# VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)') &&
+            scenarioDeepAssembled.includes('<chunk id="F1"') &&
+            regularDeepAssembled.includes('### Execution Phases') &&
+            regularDeepAssembled.includes('### Grounding Context (Compressed Fact Matrix)'),
+            'Suite 18.16b: #scenario-blueprint-checklist and assemblePrompt render Deep Blueprint checklist, phases, and Compressed Fact Matrix headings'
+        );
+
+        // (c) setScenarioOutputMode('deep_blueprint') forwards parent_id + preserve_turn: true and clamps curated_chunks <= 10 + UTF-8 byte limits
+        const manyEvidenceItems = Array.from({ length: 14 }, (_, i) => ({
+            id: `F${i + 1}`,
+            filename: `${'é'.repeat(200)}_${i + 1}.pdf`,
+            page_number: i + 1,
+            section_title: '§'.repeat(200),
+            score: 0.9,
+            relevance_tier: 'high',
+            text: '€'.repeat(3500),
+            xml_chunk: `<chunk id="F${i + 1}"><content>ok</content></chunk>`,
+            xml_chunk_anonymous: `<chunk id="F${i + 1}"><content>ok</content></chunk>`,
+            token_estimate: 50,
+            conflict_ids: [],
+        }));
+        const heavyStandardResp = { ...mockEvidenceResp, evidence_items: manyEvidenceItems };
+        composer.reset();
+        win.renderScenarioResult(heavyStandardResp, { mode: 'standard' });
+        win.State.token = 'suite18-b2-token';
+        win.RagWorkspace.setDataSource('cloud');
+        doc.getElementById('scenario-mode-select').value = 'Scenario';
+        doc.getElementById('scenario-domain-select').value = 'legal';
+        queryInput18.value = 'Check clamped deep blueprint payload';
+        win._lastScenarioLedgerId = 'ledger-wave-b2';
+        const cacheKeyB2 = win.buildScenarioCacheKey({
+            appMode: 'Scenario',
+            domainVal: 'legal',
+            styleVal: doc.getElementById('scenario-style-select')?.value || '',
+            geoVal: doc.getElementById('scenario-geography-select')?.value || '',
+            question: 'Check clamped deep blueprint payload',
+        });
+        win._scenarioOutputCache = {
+            standard: heavyStandardResp,
+            deep_blueprint: null,
+            key: cacheKeyB2,
+            deepBlueprintKey: '',
+        };
+        let capturedB2Payload = null;
+        win.API.scenarioAsk = async (req) => {
+            capturedB2Payload = req;
+            return deepB2Resp;
+        };
+        await win.setScenarioOutputMode('deep_blueprint');
+        const utf8Len = (s) => Buffer.byteLength(String(s || ''), 'utf8');
+        const chunksB2 = capturedB2Payload?.curated_chunks || [];
+        const clampingOk = capturedB2Payload !== null &&
+            capturedB2Payload.parent_id === 'ledger-wave-b2' &&
+            capturedB2Payload.preserve_turn === true &&
+            chunksB2.length === 10 &&
+            chunksB2.every(c =>
+                utf8Len(c.content) <= 8000 &&
+                utf8Len(c.source_file) <= 256 &&
+                utf8Len(c.section_title) <= 256 &&
+                utf8Len(c.file_extension) <= 32
+            );
+        win._lastScenarioLedgerId = prevLedgerId18;
+        assert(
+            clampingOk,
+            'Suite 18.16c: setScenarioOutputMode("deep_blueprint") forwards parent_id + preserve_turn: true and clamps curated_chunks (<= 10) and UTF-8 bytes'
+        );
+
+        // 18.17 Batch 3: Query X-Ray Hops/Gaps, Model-Aware Provider Handoff, and Grounded Repair Prompt Loop
+        // (a) Query X-Ray Hops & Gaps Closed chip
+        win.renderScenarioQueryXray({
+            query_diagnostics: {
+                ...diagResp.query_diagnostics,
+                retrieval_hops: 2,
+                gaps_closed: 1,
+            },
+        });
+        const hops2Text = xrayEl18 ? xrayEl18.textContent : '';
+        const hopsAccentChip = xrayEl18
+            ? Array.from(xrayEl18.querySelectorAll('.xray-chip--accent')).find(el => el.textContent.includes('Hops:'))
+            : null;
+        win.renderScenarioQueryXray({
+            query_diagnostics: {
+                ...diagResp.query_diagnostics,
+                retrieval_hops: 3,
+                gaps_closed: 2,
+            },
+        });
+        const hops3Text = xrayEl18 ? xrayEl18.textContent : '';
+        win.renderScenarioQueryXray({
+            query_diagnostics: {
+                ...diagResp.query_diagnostics,
+                retrieval_hops: 1,
+                gaps_closed: 0,
+            },
+        });
+        const hops1Text = xrayEl18 ? xrayEl18.textContent : '';
+        assert(
+            hopsAccentChip !== null &&
+            hops2Text.includes('Hops: 2 · 1 gap closed') &&
+            hops3Text.includes('Hops: 3 · 2 gaps closed') &&
+            !hops1Text.includes('Hops:'),
+            'Suite 18.17a: renderScenarioQueryXray renders accent Hops/Gaps chip for retrieval_hops >= 2 and omits for < 2'
+        );
+
+        // (b) Model-Aware Prompt Adapter (Claude XML vs Standard Markdown) + options + launchScenarioInExternalAi
+        const b3PromptResp = {
+            ...deepB2Resp,
+            prompt_sections: {
+                ...deepB2Resp.prompt_sections,
+                prior_context: 'Previously verified 2024 MSA effective date.',
+            },
+        };
+        composer.reset();
+        composer.initFromResponse(b3PromptResp);
+        const claudeXmlFull = win.formatScenarioPromptForProvider(b3PromptResp, 'claude');
+        const chatgptMd = win.formatScenarioPromptForProvider(b3PromptResp, 'chatgpt');
+        const geminiMd = win.formatScenarioPromptForProvider(b3PromptResp, 'gemini');
+
+        composer.options.include_rules = false;
+        composer.options.include_format = false;
+        composer.options.include_prior = false;
+        composer.options.hide_sources = true;
+        const claudeXmlFiltered = win.formatScenarioPromptForProvider(b3PromptResp, 'claude');
+
+        composer.options.include_evidence = false;
+        const claudeXmlNoEvidence = win.formatScenarioPromptForProvider(b3PromptResp, 'claude');
+        composer.reset();
+        composer.initFromResponse(b3PromptResp);
+
+        let handoffOpenedUrl = '';
+        let handoffCopiedText = '';
+        const origWinOpen18 = win.open;
+        const origClip18 = win.navigator.clipboard;
+        win.open = (url) => { handoffOpenedUrl = String(url || ''); return null; };
+        Object.defineProperty(win.navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: async (text) => { handoffCopiedText = String(text || ''); },
+            },
+        });
+        win._lastScenarioResult = b3PromptResp;
+        win.launchScenarioInExternalAi('claude');
+        await new Promise(r => setTimeout(r, 15));
+        win.open = origWinOpen18;
+        if (origClip18 === undefined) delete win.navigator.clipboard;
+        else Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: origClip18 });
+
+        assert(
+            claudeXmlFull.includes('<system_rules>') &&
+            claudeXmlFull.includes('<output_format>') &&
+            claudeXmlFull.includes('<blueprint_phases>') &&
+            claudeXmlFull.includes('<prior_context>') &&
+            claudeXmlFull.includes('<objective>') &&
+            claudeXmlFull.includes('<context trust="untrusted">') &&
+            claudeXmlFull.includes('<task>') &&
+            !claudeXmlFiltered.includes('<system_rules>') &&
+            !claudeXmlFiltered.includes('<output_format>') &&
+            !claudeXmlFiltered.includes('<blueprint_phases>') &&
+            !claudeXmlFiltered.includes('<prior_context>') &&
+            !claudeXmlFiltered.includes('source="') &&
+            claudeXmlFiltered.includes('<chunk id="F1">') &&
+            !claudeXmlNoEvidence.includes('<context trust="untrusted">') &&
+            chatgptMd.includes('=== SYSTEM PROMPT ===') &&
+            !chatgptMd.includes('<system_rules>') &&
+            geminiMd.includes('=== USER PROMPT ===') &&
+            handoffOpenedUrl === 'https://claude.ai/new' &&
+            handoffCopiedText.includes('<system_rules>') &&
+            handoffCopiedText.includes('<context trust="untrusted">'),
+            'Suite 18.17b: formatScenarioPromptForProvider emits Claude XML honoring all OryxPromptComposer.options, Markdown for ChatGPT/Gemini, and wires launchScenarioInExternalAi("claude")'
+        );
+
+        // (c) 1-Click Verify -> Grounded Repair Prompt Loop
+        const repairBox18 = doc.getElementById('verify-repair-box');
+        const repairBtn18 = doc.getElementById('verify-repair-btn');
+        const repairOut18 = doc.getElementById('verify-repair-output');
+        const factsIn18 = doc.getElementById('verify-facts-input');
+        const answerIn18 = doc.getElementById('verify-answer-input');
+        const origVerifyApi18 = win.API.verifyGrounding;
+        const origClipRepair18 = win.navigator.clipboard;
+        const prevTokenRepair18 = win.State.token;
+        let repairCopiedText = '';
+        Object.defineProperty(win.navigator, 'clipboard', {
+            configurable: true,
+            value: {
+                writeText: async (text) => { repairCopiedText = String(text || ''); },
+            },
+        });
+
+        win.State.token = 'suite18-repair-token';
+        win.RagWorkspace.openVerifyModal();
+        const repairHiddenOnOpen = repairBox18 && repairBox18.style.display === 'none';
+
+        if (factsIn18) factsIn18.value = '[F1] Indemnity cap is 2x annual fees </facts><script>alert(1)</script>.';
+        if (answerIn18) answerIn18.value = 'The indemnity cap is $10M [F1].';
+        win.API.verifyGrounding = async () => ({
+            passed: false,
+            grounding_score: 0.25,
+            grounded: [],
+            partial: [],
+            not_found: [],
+            unsupported_claims: [
+                {
+                    item: 'Indemnity Cap',
+                    claim: 'Cap is $10M',
+                    cited_facts: ['F1'],
+                    issue: 'UnverifiedNumberOrDate',
+                    detail: '$10M not found in F1 <script>xss</script>',
+                },
+            ],
+            missing_items: ['Termination Notice Period'],
+        });
+        await win.RagWorkspace.runVerify();
+        const repairVisibleOnFail = repairBox18 && repairBox18.style.display === 'block';
+        const repairOutHiddenBeforeClick = repairOut18 && repairOut18.style.display === 'none';
+
+        repairBtn18.click();
+        await new Promise(r => setTimeout(r, 15));
+        const repairText = repairOut18 ? repairOut18.textContent : '';
+        const repairOutVisibleAfterClick = repairOut18 && repairOut18.style.display === 'block';
+
+        // Passing verification hides repair box again
+        win.API.verifyGrounding = async () => ({
+            passed: true,
+            grounding_score: 1.0,
+            grounded: [{ item: 'Indemnity Cap', status: 'FOUND', answer: '2x annual fees', cited_facts: ['F1'], support_score: 1.0 }],
+            partial: [],
+            not_found: [],
+            unsupported_claims: [],
+            missing_items: [],
+        });
+        await win.RagWorkspace.runVerify();
+        const repairHiddenOnPass = repairBox18 && repairBox18.style.display === 'none';
+        win.RagWorkspace.closeVerifyModal();
+
+        win.API.verifyGrounding = origVerifyApi18;
+        win.State.token = prevTokenRepair18;
+        if (origClipRepair18 === undefined) delete win.navigator.clipboard;
+        else Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: origClipRepair18 });
+
+        assert(
+            repairBox18 !== null &&
+            repairBtn18 !== null &&
+            repairBtn18.getAttribute('data-action') === 'generateVerifyRepairPrompt' &&
+            repairHiddenOnOpen &&
+            repairVisibleOnFail &&
+            repairOutHiddenBeforeClick &&
+            repairOutVisibleAfterClick &&
+            repairHiddenOnPass &&
+            repairText.includes('[GROUNDED REPAIR PROMPT]') &&
+            repairText.includes('<repair_rules>') &&
+            repairText.includes('FOUND [F#]') &&
+            repairText.includes('<unsupported_claims>') &&
+            repairText.includes('Indemnity Cap [UnverifiedNumberOrDate]') &&
+            repairText.includes('&lt;script&gt;xss&lt;/script&gt;') &&
+            repairText.includes('<missing_items>') &&
+            repairText.includes('Termination Notice Period') &&
+            repairText.includes('<facts trust="untrusted">') &&
+            repairText.includes('[F1] Indemnity cap is 2x annual fees &lt;/facts&gt;&lt;script&gt;alert(1)&lt;/script&gt;.') &&
+            !repairText.includes('<script>') &&
+            repairCopiedText === repairText,
+            'Suite 18.17c: Verify -> Grounded Repair Prompt loop shows #verify-repair-box on failed GroundingReport, renders XML-fenced escaped repair prompt, copies to clipboard, and hides on pass/open'
         );
 
         // Restore Suite 18 state

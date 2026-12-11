@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use super::prompt_builder::{
     classify_query_complexity, DetailLevelOverride, ExecutedToolResult, GapFinding,
@@ -25,6 +26,103 @@ use crate::rag::types::{SourceReliability, VerificationStatus};
 use crate::types::RagChunk;
 use crate::utils::security::OryxSecuritySanitizer;
 use crate::utils::text::OryxTextMatcher;
+
+/// Single execution phase inside a Deep Blueprint (`Aggressive`) synthesis plan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlueprintPhaseItem {
+    /// Short phase title (e.g. `"Evidence Audit & Grounding"`).
+    pub name: String,
+    /// Actionable objective for this execution phase.
+    pub objective: String,
+}
+
+/// Deep Blueprint (`Aggressive`) structured plan metadata extracted from `PipelineOrchestrator`.
+///
+/// // ARCH: ARCHITECTURE.md §1.3, §1.4 — Carries specialist role, execution phases,
+/// // validation checks, success criteria, clarifying questions, constraints, and token stats
+/// // into Scenario and Regular prompt composition.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeepBlueprintMeta {
+    /// `true` when produced by an active Deep Blueprint / Aggressive run.
+    pub is_deep_blueprint: bool,
+    /// Specialized primary role synthesized by the NPAE Structurer.
+    pub role: String,
+    /// Ordered execution phases (always >= 1 when `is_deep_blueprint == true`).
+    #[serde(default)]
+    pub phases: Vec<BlueprintPhaseItem>,
+    /// Deterministic validation checks enforced on the output.
+    #[serde(default)]
+    pub validation_checks: Vec<String>,
+    /// Measurable success criteria for downstream evaluation.
+    #[serde(default)]
+    pub success_criteria: Vec<String>,
+    /// Targeted clarifying questions surfaced when ambiguity gaps are detected.
+    #[serde(default)]
+    pub clarifying_questions: Vec<String>,
+    /// Hard operational constraints extracted from the compressed prompt.
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    /// Distilled primary objective from NPAE `StructuredPrompt.objective`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressed_objective: Option<String>,
+    /// Original raw prompt token estimate recorded by NPAE.
+    pub token_original: u32,
+    /// Final NPAE prompt token estimate.
+    pub token_final: u32,
+}
+
+/// Compact Deep Blueprint telemetry surfaced inside [`QueryDiagnostics`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlueprintSummary {
+    /// Specialist role synthesized by Deep Blueprint.
+    pub role: String,
+    /// Total execution phases generated.
+    pub phase_count: usize,
+    /// Ordered list of phase titles.
+    pub phases: Vec<String>,
+    /// Count of active hard constraints preserved.
+    pub constraint_count: usize,
+    /// Signed percentage token delta across raw `question + chunks` vs rendered output.
+    pub token_delta_pct: i32,
+}
+
+const fn default_retrieval_hops() -> u8 {
+    1
+}
+
+/// End-to-end query analysis, retrieval engine, document lifecycle, and Deep Blueprint diagnostics
+/// attached to [`ScenarioResponse`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueryDiagnostics {
+    /// Resolved query complexity / intent label.
+    pub intent_label: String,
+    /// Deduplicated non-stopword query terms extracted for retrieval and highlighting.
+    #[serde(default)]
+    pub extracted_terms: Vec<String>,
+    /// Explicit fiscal/calendar periods detected in the user query (e.g. `"Q3 2025"`, `"FY2026"`).
+    #[serde(default)]
+    pub detected_periods: Vec<String>,
+    /// Comparison subqueries decomposed from the prompt, if any.
+    #[serde(default)]
+    pub subqueries: Vec<String>,
+    /// Active retrieval backend tag (e.g. `"hybrid_neural_fts5"`, `"local_hybrid"`).
+    pub retrieval_engine: String,
+    /// Count of active (non-superseded) ready documents in scope.
+    pub active_doc_count: usize,
+    /// Count of ready documents in scope superseded by a newer document (`0019`).
+    pub superseded_doc_count: usize,
+    /// End-to-end Ask RAG execution latency in milliseconds.
+    pub latency_ms: u64,
+    /// Compact Deep Blueprint telemetry when Deep Blueprint mode was executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blueprint_summary: Option<BlueprintSummary>,
+    /// Number of Cloud retrieval hops executed (`1` default, `2` when Hop-2 gap closing ran).
+    #[serde(default = "default_retrieval_hops")]
+    pub retrieval_hops: u8,
+    /// Number of `High` or `Medium` gap findings closed by Hop-2 gap-closing retrieval.
+    #[serde(default)]
+    pub gaps_closed: usize,
+}
 
 /// Structured RAG evidence card item aligned 1-to-1 with `[F1]..[Fn]` grounding facts.
 ///
@@ -57,6 +155,12 @@ pub struct ScenarioEvidenceItem {
     /// Other `[F#]` fact identifiers that contradict this item.
     #[serde(default)]
     pub conflict_ids: Vec<String>,
+    /// Raw dense cosine semantic similarity score when retrieved via the dense vector channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_score: Option<f32>,
+    /// Deduplicated query terms or financial synonyms matched in this passage, in query order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_terms: Vec<String>,
 }
 
 /// Decomposed prompt contract sections surfaced for the Live Prompt Builder UI.
@@ -76,6 +180,12 @@ pub struct ScenarioPromptSections {
     pub prior_context: Option<String>,
     /// Execution mode tag (`"scenario"` or `"regular"`).
     pub mode_tag: String,
+    /// `true` when Deep Blueprint execution phases & validation checks are active.
+    #[serde(default)]
+    pub is_deep_blueprint: bool,
+    /// Formatted Deep Blueprint execution phases, validation checks, and clarifying questions block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blueprint_phases: Option<String>,
 }
 
 /// Unified response contract returned by Scenario and Regular Ask RAG pipelines.
@@ -130,6 +240,9 @@ pub struct ScenarioResponse {
     /// Decomposed prompt sections for the Live Prompt Builder UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_sections: Option<ScenarioPromptSections>,
+    /// End-to-end query diagnostics, retrieval engine telemetry, and Deep Blueprint summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_diagnostics: Option<QueryDiagnostics>,
 }
 
 /// Deterministic query token analyzer for Scenario intake.
@@ -659,6 +772,772 @@ impl ScenarioToolExecutor for MetricExtractorTool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ReconcilerUnit {
+    Currency(char),
+    Percent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ReconcilerScale {
+    None,
+    Thousand,
+    Million,
+    Billion,
+    Lakh,
+    Crore,
+}
+
+impl ReconcilerScale {
+    const fn from_token(raw: Option<&str>) -> Self {
+        let Some(tok) = raw else {
+            return Self::None;
+        };
+        if tok.eq_ignore_ascii_case("k") || tok.eq_ignore_ascii_case("thousand") {
+            Self::Thousand
+        } else if tok.eq_ignore_ascii_case("m")
+            || tok.eq_ignore_ascii_case("mn")
+            || tok.eq_ignore_ascii_case("million")
+        {
+            Self::Million
+        } else if tok.eq_ignore_ascii_case("b")
+            || tok.eq_ignore_ascii_case("bn")
+            || tok.eq_ignore_ascii_case("billion")
+        {
+            Self::Billion
+        } else if tok.eq_ignore_ascii_case("l")
+            || tok.eq_ignore_ascii_case("lakh")
+            || tok.eq_ignore_ascii_case("lakhs")
+        {
+            Self::Lakh
+        } else if tok.eq_ignore_ascii_case("cr")
+            || tok.eq_ignore_ascii_case("crore")
+            || tok.eq_ignore_ascii_case("crores")
+        {
+            Self::Crore
+        } else {
+            Self::None
+        }
+    }
+
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Thousand => "K",
+            Self::Million => "M",
+            Self::Billion => "B",
+            Self::Lakh => "L",
+            Self::Crore => "Cr",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExtractedNumericFigure {
+    chunk_idx: usize,
+    value: f64,
+    labels: HashSet<String>,
+}
+
+static RECONCILER_CURRENCY_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)([-+]?)\s*([$₹€£])\s*([-+]?\d+(?:\.\d+)?)(?:\s*(thousand|million|billion|crores?|lakhs?|mn|bn|cr|[kmb])\b)?",
+    )
+    .ok()
+});
+
+static RECONCILER_PERCENT_RE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"([-+]?\d+(?:\.\d+)?)\s*%").ok());
+
+/// Removes digit-grouping commas (`10,000` -> `10000`) while leaving prose punctuation intact.
+fn strip_digit_grouping_commas_for_reconciler(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ','
+            && out.chars().last().is_some_and(|p| p.is_ascii_digit())
+            && chars.peek().is_some_and(char::is_ascii_digit)
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_metric_label_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "from"
+            | "that"
+            | "this"
+            | "was"
+            | "were"
+            | "are"
+            | "been"
+            | "has"
+            | "have"
+            | "had"
+            | "will"
+            | "would"
+            | "could"
+            | "should"
+            | "reached"
+            | "reported"
+            | "total"
+            | "about"
+            | "per"
+            | "vs"
+            | "versus"
+            | "compared"
+            | "prior"
+            | "current"
+            | "last"
+            | "next"
+            | "year"
+            | "quarter"
+            | "month"
+            | "only"
+            | "over"
+            | "under"
+            | "between"
+            | "into"
+            | "than"
+            | "then"
+            | "q1"
+            | "q2"
+            | "q3"
+            | "q4"
+    )
+}
+
+fn add_canonical_metric_synonyms(labels: &mut HashSet<String>, token: &str) {
+    match token {
+        "arr" | "mrr" | "sales" | "turnover" | "revenues" => {
+            labels.insert("revenue".to_string());
+        }
+        "ebitda" | "earnings" | "profit" | "profits" | "margins" => {
+            labels.insert("margin".to_string());
+        }
+        "costs" | "expense" | "expenses" | "opex" | "cogs" | "burn" => {
+            labels.insert("cost".to_string());
+        }
+        "ceiling" | "limit" | "maximum" => {
+            labels.insert("cap".to_string());
+        }
+        _ => {}
+    }
+}
+
+fn floor_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Extracts normalized metric/label tokens from the local clause surrounding `(start..end)`.
+fn extract_nearby_metric_labels(text: &str, start: usize, end: usize) -> HashSet<String> {
+    let mut labels = HashSet::new();
+    let raw_left = floor_char_boundary_idx(text, start.saturating_sub(64));
+    let raw_right = ceil_char_boundary_idx(text, end.saturating_add(48));
+
+    let left_slice = text.get(raw_left..start).unwrap_or("");
+    let left_bound = left_slice
+        .rfind(['\n', ';', '.'])
+        .map_or(left_slice, |pos| &left_slice[pos + 1..]);
+
+    let right_slice = text.get(end..raw_right).unwrap_or("");
+    let right_bound = right_slice
+        .find(['\n', ';', '.'])
+        .map_or(right_slice, |pos| &right_slice[..pos]);
+
+    let left_tokens: Vec<&str> = left_bound
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let right_tokens: Vec<&str> = right_bound
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    for raw in left_tokens
+        .iter()
+        .rev()
+        .take(5)
+        .chain(right_tokens.iter().take(4))
+    {
+        let lower = raw.to_ascii_lowercase();
+        if lower.len() < 3
+            || lower.chars().all(|c| c.is_ascii_digit())
+            || lower.starts_with("fy")
+            || is_metric_label_stopword(&lower)
+        {
+            continue;
+        }
+        add_canonical_metric_synonyms(&mut labels, &lower);
+        labels.insert(lower);
+    }
+    labels
+}
+
+fn format_reconciler_currency(
+    sym: char,
+    val: f64,
+    scale: ReconcilerScale,
+    use_two_dec: bool,
+) -> String {
+    let suf = scale.suffix();
+    let sign = if val < 0.0 { "-" } else { "" };
+    let abs_val = val.abs();
+    if scale == ReconcilerScale::None {
+        if use_two_dec {
+            format!("{sign}{sym}{abs_val:.2}")
+        } else {
+            format!("{sign}{sym}{abs_val:.0}")
+        }
+    } else {
+        format!("{sign}{sym}{abs_val:.1}{suf}")
+    }
+}
+
+fn format_reconciler_highlight(
+    unit: ReconcilerUnit,
+    scale: ReconcilerScale,
+    first: f64,
+    second: f64,
+) -> Option<String> {
+    if !first.is_finite() || !second.is_finite() || first.abs() <= 1e-9 {
+        return None;
+    }
+    let delta = second - first;
+    let pct_variance = (delta / first) * 100.0;
+    if !delta.is_finite() || !pct_variance.is_finite() {
+        return None;
+    }
+
+    match unit {
+        ReconcilerUnit::Currency(sym) => {
+            let use_two_dec = scale == ReconcilerScale::None
+                && (first.fract().abs() > 1e-6 || second.fract().abs() > 1e-6);
+            let left = format_reconciler_currency(sym, first, scale, use_two_dec);
+            let right = format_reconciler_currency(sym, second, scale, use_two_dec);
+            let suf = scale.suffix();
+            let delta_str = if scale == ReconcilerScale::None {
+                if use_two_dec {
+                    format!("{delta:+.2}")
+                } else {
+                    format!("{delta:+.0}")
+                }
+            } else {
+                format!("{delta:+.1}{suf}")
+            };
+            Some(format!(
+                "{left} vs {right} (delta {delta_str}, {pct_variance:+.1}%)"
+            ))
+        }
+        ReconcilerUnit::Percent => {
+            let left = if first.fract().abs() > 1e-6 {
+                format!("{first:.1}%")
+            } else {
+                format!("{first:.0}%")
+            };
+            let right = if second.fract().abs() > 1e-6 {
+                format!("{second:.1}%")
+            } else {
+                format!("{second:.0}%")
+            };
+            Some(format!(
+                "{left} vs {right} (delta {delta:+.1}pp, {pct_variance:+.1}%)"
+            ))
+        }
+    }
+}
+
+type ReconcilerBucketMap = BTreeMap<(ReconcilerUnit, ReconcilerScale), Vec<ExtractedNumericFigure>>;
+
+fn collect_reconciler_buckets(
+    chunks: &[RagChunk],
+    currency_re: &regex::Regex,
+    percent_re: &regex::Regex,
+) -> ReconcilerBucketMap {
+    let mut buckets: ReconcilerBucketMap = BTreeMap::new();
+
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let normalized = strip_digit_grouping_commas_for_reconciler(&chunk.content);
+        for caps in currency_re.captures_iter(&normalized) {
+            let Some(full_match) = caps.get(0) else {
+                continue;
+            };
+            let pre_sign = caps.get(1).map_or("", |m| m.as_str());
+            let Some(sym) = caps.get(2).and_then(|m| m.as_str().chars().next()) else {
+                continue;
+            };
+            let Some(num_str) = caps.get(3).map(|m| m.as_str()) else {
+                continue;
+            };
+            let Ok(mut val) = num_str.parse::<f64>() else {
+                continue;
+            };
+            if pre_sign == "-" && val > 0.0 {
+                val = -val;
+            }
+            if !val.is_finite() {
+                continue;
+            }
+            let scale = match caps.get(4) {
+                Some(scale_m) if normalized[scale_m.end()..].starts_with('-') => {
+                    ReconcilerScale::None
+                }
+                Some(scale_m) => ReconcilerScale::from_token(Some(scale_m.as_str())),
+                None => ReconcilerScale::None,
+            };
+            let labels =
+                extract_nearby_metric_labels(&normalized, full_match.start(), full_match.end());
+            buckets
+                .entry((ReconcilerUnit::Currency(sym), scale))
+                .or_default()
+                .push(ExtractedNumericFigure {
+                    chunk_idx,
+                    value: val,
+                    labels,
+                });
+        }
+
+        for caps in percent_re.captures_iter(&normalized) {
+            let Some(full_match) = caps.get(0) else {
+                continue;
+            };
+            let Some(num_str) = caps.get(1).map(|m| m.as_str()) else {
+                continue;
+            };
+            let Ok(val) = num_str.parse::<f64>() else {
+                continue;
+            };
+            if !val.is_finite() {
+                continue;
+            }
+            let labels =
+                extract_nearby_metric_labels(&normalized, full_match.start(), full_match.end());
+            buckets
+                .entry((ReconcilerUnit::Percent, ReconcilerScale::None))
+                .or_default()
+                .push(ExtractedNumericFigure {
+                    chunk_idx,
+                    value: val,
+                    labels,
+                });
+        }
+    }
+
+    buckets
+}
+
+fn reconcile_bucket_pairs(
+    unit: ReconcilerUnit,
+    scale: ReconcilerScale,
+    figures: &[ExtractedNumericFigure],
+    highlights: &mut Vec<String>,
+    seen_highlights: &mut HashSet<String>,
+) {
+    let mut label_pairs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut fallback_pairs: Vec<(usize, usize, usize)> = Vec::new();
+
+    for i in 0..figures.len() {
+        for j in (i + 1)..figures.len() {
+            let a = &figures[i];
+            let b = &figures[j];
+            if (a.value - b.value).abs() <= 1e-6 || a.value.abs() <= 1e-9 {
+                continue;
+            }
+            let shared = a.labels.intersection(&b.labels).count();
+            let cross_chunk = usize::from(a.chunk_idx != b.chunk_idx);
+            if shared > 0 {
+                label_pairs.push((shared, cross_chunk, i * figures.len() + j));
+            } else if a.labels.is_empty() || b.labels.is_empty() || cross_chunk == 1 {
+                fallback_pairs.push((0, cross_chunk, i * figures.len() + j));
+            }
+        }
+    }
+
+    let candidates = if label_pairs.is_empty() {
+        fallback_pairs.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.2.cmp(&y.2)));
+        fallback_pairs
+    } else {
+        label_pairs.sort_by(|x, y| {
+            y.0.cmp(&x.0)
+                .then_with(|| y.1.cmp(&x.1))
+                .then_with(|| x.2.cmp(&y.2))
+        });
+        label_pairs
+    };
+
+    let mut used_indices: HashSet<usize> = HashSet::new();
+    for (_, _, encoded_pair) in candidates {
+        if highlights.len() >= 4 {
+            break;
+        }
+        let i = encoded_pair / figures.len();
+        let j = encoded_pair % figures.len();
+        if used_indices.contains(&i) || used_indices.contains(&j) {
+            continue;
+        }
+        if let Some(formatted) =
+            format_reconciler_highlight(unit, scale, figures[i].value, figures[j].value)
+        {
+            if seen_highlights.insert(formatted.clone()) {
+                used_indices.insert(i);
+                used_indices.insert(j);
+                highlights.push(formatted);
+            }
+        }
+    }
+}
+
+/// Deterministic offline numeric reconciliation tool computing absolute deltas and percentage
+/// variances across comparable currency (`$`, `₹`, `€`, `£`) and percentage figures in chunks.
+///
+/// // ARCH: ARCHITECTURE.md §2.1 — Executes offline without network calls or filename exposure
+/// // (`hide_sources` safe).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NumericReconcilerTool;
+
+impl ScenarioToolExecutor for NumericReconcilerTool {
+    fn name(&self) -> &'static str {
+        "internal_numeric_reconciler"
+    }
+
+    fn execute(
+        &self,
+        _domain: &ScenarioDomainConfig,
+        _query: &str,
+        chunks: &[RagChunk],
+    ) -> Option<String> {
+        if chunks.is_empty() {
+            return None;
+        }
+        let currency_re = RECONCILER_CURRENCY_RE.as_ref()?;
+        let percent_re = RECONCILER_PERCENT_RE.as_ref()?;
+        let buckets = collect_reconciler_buckets(chunks, currency_re, percent_re);
+
+        let mut highlights: Vec<String> = Vec::new();
+        let mut seen_highlights: HashSet<String> = HashSet::new();
+
+        for ((unit, scale), figures) in buckets {
+            if highlights.len() >= 4 || figures.len() < 2 {
+                continue;
+            }
+            reconcile_bucket_pairs(unit, scale, &figures, &mut highlights, &mut seen_highlights);
+        }
+
+        if highlights.is_empty() {
+            None
+        } else {
+            Some(format!("Reconciled variance: {}", highlights.join("; ")))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TemporalMarker {
+    category_rank: u8,
+    year: u16,
+    month: u8,
+    day: u8,
+    sub_rank: u8,
+    approx_days: u32,
+    label: String,
+}
+
+static TIMELINE_ISO_DATE_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r"\b(199\d|20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b").ok()
+});
+
+static TIMELINE_QUARTER_FIRST_RE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\bQ([1-4])[\s\-]+(199\d|20\d{2})\b").ok());
+
+static TIMELINE_YEAR_FIRST_QUARTER_RE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\b(199\d|20\d{2})[\s\-]+Q([1-4])\b").ok());
+
+static TIMELINE_FY_RE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\bFY\s*(\d{2,4})\b").ok());
+
+static TIMELINE_YEAR_RE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"\b(199\d|20\d{2})\b").ok());
+
+static TIMELINE_DURATION_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\b(\d{1,4})\s+(business\s+)?(days?|weeks?|months?)\b").ok()
+});
+
+fn spans_overlap(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    spans.iter().any(|&(s, e)| start < e && end > s)
+}
+
+fn insert_quarter_marker(markers_by_key: &mut HashMap<String, TemporalMarker>, year: u16, q: u8) {
+    let label = format!("Q{q} {year}");
+    let month = q.saturating_sub(1).saturating_mul(3).saturating_add(1);
+    markers_by_key
+        .entry(label.to_ascii_lowercase())
+        .or_insert(TemporalMarker {
+            category_rank: 0,
+            year,
+            month,
+            day: 0,
+            sub_rank: 1,
+            approx_days: 0,
+            label,
+        });
+}
+
+fn extract_iso_and_quarter_markers(
+    text: &str,
+    consumed: &mut Vec<(usize, usize)>,
+    markers_by_key: &mut HashMap<String, TemporalMarker>,
+) {
+    if let Some(iso_re) = TIMELINE_ISO_DATE_RE.as_ref() {
+        for caps in iso_re.captures_iter(text) {
+            let (Some(full), Some(y), Some(m), Some(d)) =
+                (caps.get(0), caps.get(1), caps.get(2), caps.get(3))
+            else {
+                continue;
+            };
+            if let (Ok(year), Ok(month), Ok(day)) = (
+                y.as_str().parse::<u16>(),
+                m.as_str().parse::<u8>(),
+                d.as_str().parse::<u8>(),
+            ) {
+                consumed.push((full.start(), full.end()));
+                let label = format!("{year:04}-{month:02}-{day:02}");
+                markers_by_key
+                    .entry(label.to_ascii_lowercase())
+                    .or_insert(TemporalMarker {
+                        category_rank: 0,
+                        year,
+                        month,
+                        day,
+                        sub_rank: 2,
+                        approx_days: 0,
+                        label,
+                    });
+            }
+        }
+    }
+
+    if let Some(q_first_re) = TIMELINE_QUARTER_FIRST_RE.as_ref() {
+        for caps in q_first_re.captures_iter(text) {
+            let (Some(full), Some(q_m), Some(y_m)) = (caps.get(0), caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            if !spans_overlap(consumed, full.start(), full.end()) {
+                if let (Ok(q), Ok(year)) = (q_m.as_str().parse::<u8>(), y_m.as_str().parse::<u16>())
+                {
+                    consumed.push((full.start(), full.end()));
+                    insert_quarter_marker(markers_by_key, year, q);
+                }
+            }
+        }
+    }
+
+    if let Some(y_first_q_re) = TIMELINE_YEAR_FIRST_QUARTER_RE.as_ref() {
+        for caps in y_first_q_re.captures_iter(text) {
+            let (Some(full), Some(y_m), Some(q_m)) = (caps.get(0), caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            if !spans_overlap(consumed, full.start(), full.end()) {
+                if let (Ok(year), Ok(q)) = (y_m.as_str().parse::<u16>(), q_m.as_str().parse::<u8>())
+                {
+                    consumed.push((full.start(), full.end()));
+                    insert_quarter_marker(markers_by_key, year, q);
+                }
+            }
+        }
+    }
+}
+
+fn extract_year_and_duration_markers(
+    text: &str,
+    consumed: &mut Vec<(usize, usize)>,
+    markers_by_key: &mut HashMap<String, TemporalMarker>,
+) {
+    if let Some(fy_re) = TIMELINE_FY_RE.as_ref() {
+        for caps in fy_re.captures_iter(text) {
+            let (Some(full), Some(digits_m)) = (caps.get(0), caps.get(1)) else {
+                continue;
+            };
+            if spans_overlap(consumed, full.start(), full.end()) {
+                continue;
+            }
+            let digits = digits_m.as_str();
+            let year = if digits.len() == 2 {
+                let Ok(yy) = digits.parse::<u16>() else {
+                    continue;
+                };
+                if yy >= 90 {
+                    1900 + yy
+                } else {
+                    2000 + yy
+                }
+            } else if digits.len() == 4 {
+                let Ok(yyyy) = digits.parse::<u16>() else {
+                    continue;
+                };
+                if !(1990..=2099).contains(&yyyy) {
+                    continue;
+                }
+                yyyy
+            } else {
+                continue;
+            };
+            consumed.push((full.start(), full.end()));
+            let label = format!("FY{digits}");
+            markers_by_key
+                .entry(label.to_ascii_lowercase())
+                .or_insert(TemporalMarker {
+                    category_rank: 0,
+                    year,
+                    month: 0,
+                    day: 0,
+                    sub_rank: 1,
+                    approx_days: 0,
+                    label,
+                });
+        }
+    }
+
+    if let Some(year_re) = TIMELINE_YEAR_RE.as_ref() {
+        for caps in year_re.captures_iter(text) {
+            let (Some(full), Some(y_m)) = (caps.get(0), caps.get(1)) else {
+                continue;
+            };
+            if !spans_overlap(consumed, full.start(), full.end()) {
+                if let Ok(year) = y_m.as_str().parse::<u16>() {
+                    if (1990..=2099).contains(&year) {
+                        consumed.push((full.start(), full.end()));
+                        let label = year.to_string();
+                        markers_by_key
+                            .entry(label.clone())
+                            .or_insert(TemporalMarker {
+                                category_rank: 0,
+                                year,
+                                month: 0,
+                                day: 0,
+                                sub_rank: 0,
+                                approx_days: 0,
+                                label,
+                            });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(duration_re) = TIMELINE_DURATION_RE.as_ref() {
+        for caps in duration_re.captures_iter(text) {
+            let (Some(full), Some(n_m), Some(u_m)) = (caps.get(0), caps.get(1), caps.get(3)) else {
+                continue;
+            };
+            if spans_overlap(consumed, full.start(), full.end()) {
+                continue;
+            }
+            let Ok(n) = n_m.as_str().parse::<u32>() else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let unit_lower = u_m.as_str().to_ascii_lowercase();
+            let approx_days = if unit_lower.starts_with("day") {
+                n
+            } else if unit_lower.starts_with("week") {
+                n.saturating_mul(7)
+            } else {
+                n.saturating_mul(30)
+            };
+            let biz_prefix = if caps.get(2).is_some() {
+                "business "
+            } else {
+                ""
+            };
+            let label = format!("{n} {biz_prefix}{unit_lower}");
+            consumed.push((full.start(), full.end()));
+            markers_by_key
+                .entry(label.clone())
+                .or_insert(TemporalMarker {
+                    category_rank: 1,
+                    year: 0,
+                    month: 0,
+                    day: 0,
+                    sub_rank: 0,
+                    approx_days,
+                    label,
+                });
+        }
+    }
+}
+
+fn extract_temporal_markers_from_text(
+    text: &str,
+    markers_by_key: &mut HashMap<String, TemporalMarker>,
+) {
+    let mut consumed: Vec<(usize, usize)> = Vec::new();
+    extract_iso_and_quarter_markers(text, &mut consumed, markers_by_key);
+    extract_year_and_duration_markers(text, &mut consumed, markers_by_key);
+}
+
+/// Deterministic offline chronological timeline builder extracting dates, fiscal quarters,
+/// fiscal years, calendar years, and notice/deadline durations across chunks.
+///
+/// // ARCH: ARCHITECTURE.md §2.1 — Executes offline without network calls or filename exposure
+/// // (`hide_sources` safe).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TemporalTimelineTool;
+
+impl ScenarioToolExecutor for TemporalTimelineTool {
+    fn name(&self) -> &'static str {
+        "internal_temporal_timeline"
+    }
+
+    fn execute(
+        &self,
+        _domain: &ScenarioDomainConfig,
+        _query: &str,
+        chunks: &[RagChunk],
+    ) -> Option<String> {
+        if chunks.is_empty() {
+            return None;
+        }
+
+        let mut markers_by_key: HashMap<String, TemporalMarker> = HashMap::new();
+        for chunk in chunks {
+            extract_temporal_markers_from_text(&chunk.content, &mut markers_by_key);
+        }
+
+        if markers_by_key.len() < 2 {
+            return None;
+        }
+
+        let mut sorted: Vec<TemporalMarker> = markers_by_key.into_values().collect();
+        sorted.sort();
+        sorted.truncate(8);
+
+        let labels: Vec<String> = sorted.into_iter().map(|m| m.label).collect();
+        Some(format!("Chronological markers: {}", labels.join(" -> ")))
+    }
+}
+
 /// Deterministic offline tool router executing allowlisted executors against retrieved evidence.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScenarioToolRouter;
@@ -677,6 +1556,8 @@ impl ScenarioToolRouter {
     ) -> Vec<ExecutedToolResult> {
         let citation_tool = CitationIndexerTool;
         let metric_tool = MetricExtractorTool;
+        let numeric_reconciler_tool = NumericReconcilerTool;
+        let temporal_timeline_tool = TemporalTimelineTool;
         let mut executed_names: HashSet<&'static str> = HashSet::new();
         let mut results = Vec::new();
 
@@ -688,6 +1569,8 @@ impl ScenarioToolRouter {
                 "internal_metric_extractor"
                 | "internal_metrics_lookup"
                 | "internal_ledger_lookup" => Some(&metric_tool),
+                "internal_numeric_reconciler" => Some(&numeric_reconciler_tool),
+                "internal_temporal_timeline" => Some(&temporal_timeline_tool),
                 _ => None,
             };
 
@@ -701,6 +1584,43 @@ impl ScenarioToolRouter {
                         summary,
                     });
                 }
+            }
+        }
+
+        let domain_lower = domain.key.to_ascii_lowercase();
+        let run_numeric_reconciler = matches!(
+            domain_lower.as_str(),
+            "finance" | "founder_dataroom" | "business" | "legal"
+        ) || domain.tool_allowlist.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "internal_metric_extractor" | "internal_metrics_lookup" | "internal_ledger_lookup"
+            )
+        });
+        if run_numeric_reconciler && executed_names.insert(numeric_reconciler_tool.name()) {
+            if let Some(summary) = numeric_reconciler_tool.execute(domain, query, chunks) {
+                results.push(ExecutedToolResult {
+                    tool_name: numeric_reconciler_tool.name().to_string(),
+                    summary,
+                });
+            }
+        }
+
+        let run_temporal_timeline = matches!(
+            domain_lower.as_str(),
+            "legal" | "policy_legislative" | "finance" | "founder_dataroom" | "business"
+        ) || domain.tool_allowlist.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "internal_citation_indexer" | "internal_statute_lookup" | "internal_clause_indexer"
+            )
+        });
+        if run_temporal_timeline && executed_names.insert(temporal_timeline_tool.name()) {
+            if let Some(summary) = temporal_timeline_tool.execute(domain, query, chunks) {
+                results.push(ExecutedToolResult {
+                    tool_name: temporal_timeline_tool.name().to_string(),
+                    summary,
+                });
             }
         }
 
@@ -880,6 +1800,7 @@ impl ScenarioOutputComposer {
                 disclaimer: None,
                 evidence_items: vec![],
                 prompt_sections: None,
+                query_diagnostics: None,
             };
         }
 
@@ -904,6 +1825,7 @@ impl ScenarioOutputComposer {
             disclaimer: (!built.disclaimer.is_empty()).then_some(built.disclaimer),
             evidence_items: built.evidence_items,
             prompt_sections: Some(built.prompt_sections),
+            query_diagnostics: None,
         }
     }
 
@@ -989,6 +1911,8 @@ impl ScenarioOutputComposer {
                 continuation: None,
                 hide_sources: false,
                 exclude_evidence: false,
+                deep_blueprint: None,
+                semantic_scores: None,
             },
             searched_namespace,
             vec![],
@@ -1102,6 +2026,46 @@ impl ScenarioRegularPipeline {
         hide_sources: bool,
         exclude_evidence: bool,
     ) -> ScenarioResponse {
+        Self::run_with_blueprint_options(
+            question,
+            style,
+            prompts_dir,
+            rag_chunks,
+            searched_namespaces,
+            compression_mode,
+            style_instructions,
+            compressed_objective,
+            hide_sources,
+            exclude_evidence,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Runs Regular mode prompt generation with full Interactive Evidence Card Picker controls,
+    /// optional compressed fact matrix (`derived_facts`), Deep Blueprint metadata, and dense
+    /// semantic scores.
+    ///
+    /// # Panics
+    /// Never.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn run_with_blueprint_options(
+        question: &str,
+        style: &ScenarioStyleConfig,
+        prompts_dir: &str,
+        rag_chunks: &[RagChunk],
+        searched_namespaces: Vec<String>,
+        compression_mode: Option<&str>,
+        style_instructions: Option<&str>,
+        compressed_objective: Option<&str>,
+        hide_sources: bool,
+        exclude_evidence: bool,
+        derived_facts: Option<&[DerivedFact]>,
+        deep_blueprint: Option<&DeepBlueprintMeta>,
+        semantic_scores: Option<&[Option<f32>]>,
+    ) -> ScenarioResponse {
         let q_lower = question.to_ascii_lowercase();
         let is_web_request = q_lower.contains("search the web")
             || q_lower.contains("online info")
@@ -1140,6 +2104,7 @@ impl ScenarioRegularPipeline {
                 disclaimer: None,
                 evidence_items: vec![],
                 prompt_sections: None,
+                query_diagnostics: None,
             };
         }
 
@@ -1155,10 +2120,11 @@ impl ScenarioRegularPipeline {
         } else {
             classify_query_complexity(question, rag_chunks, &[], DetailLevelOverride::Auto)
         };
+        let active_derived_facts = derived_facts.filter(|f| !f.is_empty());
         let conflicts = if exclude_evidence {
             Vec::new()
         } else {
-            detect_scenario_conflicts(rag_chunks, None)
+            detect_scenario_conflicts(rag_chunks, active_derived_facts)
         };
 
         use std::fmt::Write as _;
@@ -1182,8 +2148,37 @@ impl ScenarioRegularPipeline {
             );
         }
 
+        let mut is_deep_blueprint = false;
+        let mut blueprint_phases_opt: Option<String> = None;
+        let mut output_format = String::new();
+
+        if let Some(bp) = deep_blueprint.filter(|b| b.is_deep_blueprint) {
+            is_deep_blueprint = true;
+            if !bp.role.trim().is_empty() {
+                let safe_role = OryxSecuritySanitizer::escape_xml_inline_text(bp.role.trim());
+                let _ = writeln!(system_rules, "**Blueprint Specialist Role**: {safe_role}\n");
+            }
+            if !bp.constraints.is_empty() {
+                system_rules.push_str("### Operational Constraints\n");
+                for lock in &bp.constraints {
+                    let safe_lock = OryxSecuritySanitizer::escape_xml_inline_text(lock);
+                    if !safe_lock.is_empty() {
+                        let _ = writeln!(system_rules, "- {safe_lock}");
+                    }
+                }
+                system_rules.push('\n');
+            }
+            let phases_block = format_deep_blueprint_phases_block(bp);
+            output_format = phases_block.clone();
+            blueprint_phases_opt = Some(phases_block);
+        }
+
         let mut body = String::new();
         body.push_str(&system_rules);
+        if let Some(ref phases_block) = blueprint_phases_opt {
+            body.push_str(phases_block);
+            body.push_str("\n\n");
+        }
 
         let objective_raw = compressed_objective
             .map(str::trim)
@@ -1197,15 +2192,25 @@ impl ScenarioRegularPipeline {
         let (citations, grounding_facts, evidence_items, conflict_strings) = if exclude_evidence {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
-            render_regular_evidence_section(&mut body, rag_chunks, &conflicts, hide_sources)
+            render_regular_evidence_section(
+                &mut body,
+                rag_chunks,
+                active_derived_facts,
+                &conflicts,
+                hide_sources,
+                question,
+                semantic_scores,
+            )
         };
 
         let prompt_sections = ScenarioPromptSections {
             system_rules: system_rules.trim_end().to_string(),
-            output_format: String::new(),
+            output_format,
             objective: safe_objective,
             prior_context: None,
             mode_tag: "regular".to_string(),
+            is_deep_blueprint,
+            blueprint_phases: blueprint_phases_opt,
         };
 
         ScenarioResponse {
@@ -1228,15 +2233,70 @@ impl ScenarioRegularPipeline {
             disclaimer: None,
             evidence_items,
             prompt_sections: Some(prompt_sections),
+            query_diagnostics: None,
         }
     }
+}
+
+/// Formats the Deep Blueprint execution phases, validation & success criteria, and optional
+/// clarifying questions into an XML-safe Markdown block shared by Scenario and Regular builders.
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub(crate) fn format_deep_blueprint_phases_block(bp: &DeepBlueprintMeta) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if !bp.phases.is_empty() {
+        out.push_str("### Execution Phases\n");
+        for (idx, phase) in bp.phases.iter().enumerate() {
+            let safe_name = OryxSecuritySanitizer::escape_xml_inline_text(phase.name.trim());
+            let safe_obj = OryxSecuritySanitizer::escape_xml_inline_text(phase.objective.trim());
+            let _ = writeln!(out, "{}. **{safe_name}**: {safe_obj}", idx + 1);
+        }
+        out.push('\n');
+    }
+
+    if !bp.validation_checks.is_empty() || !bp.success_criteria.is_empty() {
+        out.push_str("### Validation & Success Criteria\n");
+        for chk in &bp.validation_checks {
+            let safe_chk = OryxSecuritySanitizer::escape_xml_inline_text(chk.trim());
+            if !safe_chk.is_empty() {
+                let _ = writeln!(out, "- [Validation] {safe_chk}");
+            }
+        }
+        for crit in &bp.success_criteria {
+            let safe_crit = OryxSecuritySanitizer::escape_xml_inline_text(crit.trim());
+            if !safe_crit.is_empty() {
+                let _ = writeln!(out, "- [Success] {safe_crit}");
+            }
+        }
+        out.push('\n');
+    }
+
+    if !bp.clarifying_questions.is_empty() {
+        out.push_str("### Clarifying Questions\n");
+        for q in &bp.clarifying_questions {
+            let safe_q = OryxSecuritySanitizer::escape_xml_inline_text(q.trim());
+            if !safe_q.is_empty() {
+                let _ = writeln!(out, "- {safe_q}");
+            }
+        }
+        out.push('\n');
+    }
+
+    out.trim_end().to_string()
 }
 
 fn render_regular_evidence_section(
     body: &mut String,
     rag_chunks: &[RagChunk],
+    derived_facts: Option<&[DerivedFact]>,
     conflicts: &[EvidenceConflict],
     hide_sources: bool,
+    question: &str,
+    semantic_scores: Option<&[Option<f32>]>,
 ) -> (
     Vec<String>,
     Vec<NumberedFact>,
@@ -1245,12 +2305,18 @@ fn render_regular_evidence_section(
 ) {
     use std::fmt::Write as _;
 
+    if derived_facts.is_some_and(|f| !f.is_empty()) {
+        body.push_str("### Grounding Context (Compressed Fact Matrix)\n");
+    }
+
     let (context_xml, citations, grounding_facts, mut evidence_items) =
-        ScenarioPromptBuilder::render_evidence_context_with_items(
+        ScenarioPromptBuilder::render_evidence_context_with_diagnostics(
             None,
             rag_chunks,
-            None,
+            derived_facts,
             hide_sources,
+            Some(question),
+            semantic_scores,
         );
     body.push_str(&context_xml);
     body.push_str("\n\n");
@@ -1272,4 +2338,163 @@ fn render_regular_evidence_section(
     }
 
     (citations, grounding_facts, evidence_items, conflict_strings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ChunkMetadata;
+
+    fn sample_domain(key: &str, tool_allowlist: Vec<&str>) -> ScenarioDomainConfig {
+        ScenarioDomainConfig {
+            key: key.to_string(),
+            label: key.to_string(),
+            schema_class: "Test".to_string(),
+            parser: "test_parser".to_string(),
+            gap_check_rules: vec![],
+            rag_namespace: "general".to_string(),
+            min_similarity: None,
+            tool_allowlist: tool_allowlist.into_iter().map(str::to_string).collect(),
+            output_contract: "adaptive_general".to_string(),
+            disclaimer_text: String::new(),
+            document_domain_aliases: vec![],
+            gap_rule_specs: vec![],
+        }
+    }
+
+    fn make_chunk(content: &str, source_file: &str) -> RagChunk {
+        RagChunk {
+            domain_tag: "finance".to_string(),
+            content: content.to_string(),
+            metadata: Some(ChunkMetadata {
+                source_file: source_file.to_string(),
+                page_number: Some(1),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn test_numeric_reconciler_tool_delta_and_percentage() {
+        let tool = NumericReconcilerTool;
+        let domain = sample_domain("finance", vec![]);
+        let chunks = vec![
+            make_chunk(
+                "Q3 2025 enterprise ARR reached $18.0M with 22% EBITDA margin.",
+                "secret_q3.pdf",
+            ),
+            make_chunk(
+                "Q2 2025 enterprise ARR was $15.0M with 18% EBITDA margin.",
+                "secret_q2.pdf",
+            ),
+        ];
+
+        let out = tool
+            .execute(&domain, "Compare Q3 vs Q2 ARR and margin", &chunks)
+            .expect("expected numeric reconciliation");
+        assert!(out.starts_with("Reconciled variance: "), "got: {out}");
+        assert!(
+            out.contains("$18.0M vs $15.0M (delta -3.0M, -16.7%)"),
+            "missing ARR variance in: {out}"
+        );
+        assert!(
+            out.contains("22% vs 18% (delta -4.0pp, -18.2%)"),
+            "missing margin variance in: {out}"
+        );
+        // Must preserve hide_sources safety by never emitting filenames
+        assert!(!out.contains("secret_q3.pdf"));
+        assert!(!out.contains("secret_q2.pdf"));
+    }
+
+    #[test]
+    fn test_numeric_reconciler_tool_empty_fallback() {
+        let tool = NumericReconcilerTool;
+        let domain = sample_domain("finance", vec![]);
+
+        assert!(tool.execute(&domain, "Check ARR", &[]).is_none());
+
+        let single_chunk = vec![make_chunk("Enterprise ARR is $18.0M.", "a.pdf")];
+        assert!(tool.execute(&domain, "Check ARR", &single_chunk).is_none());
+
+        // Different currencies/scales must not be falsely compared
+        let incomparable = vec![
+            make_chunk("US revenue was $18.0M.", "a.pdf"),
+            make_chunk("India revenue was ₹500Cr.", "b.pdf"),
+        ];
+        assert!(tool
+            .execute(&domain, "Compare revenue", &incomparable)
+            .is_none());
+    }
+
+    #[test]
+    fn test_temporal_timeline_tool_ordering_and_cap() {
+        let tool = TemporalTimelineTool;
+        let domain = sample_domain("legal", vec![]);
+        let chunks = vec![
+            make_chunk(
+                "Renewal takes effect in 2026 after Q4 2025 review and 90 days notice.",
+                "secret_contract.pdf",
+            ),
+            make_chunk(
+                "Initial agreement signed in 2024 with Q3 2025 milestone and 30 days cure period.",
+                "secret_amendment.pdf",
+            ),
+        ];
+
+        let out = tool
+            .execute(&domain, "Summarize timeline", &chunks)
+            .expect("expected timeline");
+        assert_eq!(
+            out,
+            "Chronological markers: 2024 -> Q3 2025 -> Q4 2025 -> 2026 -> 30 days -> 90 days"
+        );
+        assert!(!out.contains("secret_contract.pdf"));
+        assert!(!out.contains("secret_amendment.pdf"));
+
+        // ISO dates and FY markers
+        let iso_chunks = vec![
+            make_chunk("Effective 2025-09-15 through FY2026.", "doc1.pdf"),
+            make_chunk("Baseline started 2024-01-10 in 2024.", "doc2.pdf"),
+        ];
+        let iso_out = tool
+            .execute(&domain, "Dates", &iso_chunks)
+            .expect("expected iso timeline");
+        assert_eq!(
+            iso_out,
+            "Chronological markers: 2024 -> 2024-01-10 -> 2025-09-15 -> FY2026"
+        );
+    }
+
+    #[test]
+    fn test_temporal_timeline_tool_empty_fallback() {
+        let tool = TemporalTimelineTool;
+        let domain = sample_domain("legal", vec![]);
+
+        assert!(tool.execute(&domain, "Dates", &[]).is_none());
+
+        let single_marker = vec![make_chunk("Agreement signed in 2025.", "a.pdf")];
+        assert!(tool.execute(&domain, "Dates", &single_marker).is_none());
+    }
+
+    #[test]
+    fn test_scenario_tool_router_wires_reconciler_and_timeline() {
+        let domain = sample_domain("finance", vec!["internal_citation_indexer"]);
+        let chunks = vec![
+            make_chunk("Q3 2025 ARR was $18.0M.", "a.pdf"),
+            make_chunk("Q4 2025 ARR was $21.0M.", "b.pdf"),
+        ];
+        let results = ScenarioToolRouter::execute_registered_tools(&domain, "Compare ARR", &chunks);
+        let names: Vec<&str> = results.iter().map(|r| r.tool_name.as_str()).collect();
+        assert!(names.contains(&"internal_citation_indexer"));
+        assert!(names.contains(&"internal_numeric_reconciler"));
+        assert!(names.contains(&"internal_temporal_timeline"));
+
+        // Allowlist trigger on a custom domain key
+        let custom_domain = sample_domain("custom_ops", vec!["internal_ledger_lookup"]);
+        let custom_results =
+            ScenarioToolRouter::execute_registered_tools(&custom_domain, "Compare", &chunks);
+        assert!(custom_results
+            .iter()
+            .any(|r| r.tool_name == "internal_numeric_reconciler"));
+    }
 }

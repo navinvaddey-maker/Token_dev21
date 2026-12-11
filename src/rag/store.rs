@@ -573,6 +573,100 @@ impl RagStore {
         Ok(ids)
     }
 
+    /// Counts `(active_count, superseded_count)` among ready documents owned by `(tenant_id, user_id)`,
+    /// optionally scoped to `document_ids`.
+    ///
+    /// A ready document is classified as superseded when another ready document in the same
+    /// `(tenant_id, user_id)` scope references it via `supersedes_document_id` (migration `0019`).
+    /// Served by `idx_rag_documents_tenant_user (tenant_id, user_id)`.
+    ///
+    /// # Arguments
+    /// * `tenant_id` - Owning tenant identifier.
+    /// * `user_id` - Owning user identifier.
+    /// * `document_ids` - Optional allowlist restricting which document IDs are counted.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on database query failure.
+    ///
+    /// # Panics
+    /// Never.
+    pub async fn count_document_lifecycle_scoped(
+        &self,
+        tenant_id: &str,
+        user_id: &str,
+        document_ids: Option<&[String]>,
+    ) -> Result<(usize, usize), sqlx::Error> {
+        // ARCH: ARCHITECTURE.md §3.2 — Tenant-and-user-scoped document lifecycle metrics.
+        if let Some(doc_ids) = document_ids {
+            if doc_ids.is_empty() {
+                return Ok((0, 0));
+            }
+            let placeholders: Vec<String> =
+                (0..doc_ids.len()).map(|i| format!("${}", i + 3)).collect();
+            let in_clause = placeholders.join(", ");
+            let query_str = format!(
+                "SELECT
+                     COALESCE(SUM(CASE WHEN NOT EXISTS (
+                         SELECT 1 FROM rag_documents newer
+                         WHERE newer.tenant_id = d.tenant_id
+                           AND newer.user_id = d.user_id
+                           AND newer.status = 'ready'
+                           AND newer.supersedes_document_id = d.id
+                     ) THEN 1 ELSE 0 END), 0) AS active_count,
+                     COALESCE(SUM(CASE WHEN EXISTS (
+                         SELECT 1 FROM rag_documents newer
+                         WHERE newer.tenant_id = d.tenant_id
+                           AND newer.user_id = d.user_id
+                           AND newer.status = 'ready'
+                           AND newer.supersedes_document_id = d.id
+                     ) THEN 1 ELSE 0 END), 0) AS superseded_count
+                 FROM rag_documents d
+                 WHERE d.tenant_id = $1 AND d.user_id = $2 AND d.status = 'ready'
+                   AND d.id IN ({in_clause})"
+            );
+            let mut q = sqlx::query_as::<_, (i64, i64)>(&query_str)
+                .bind(tenant_id)
+                .bind(user_id);
+            for id in doc_ids {
+                q = q.bind(id);
+            }
+            let (active, superseded) = q.fetch_one(&self.pool).await?;
+            return Ok((
+                usize::try_from(active.max(0)).unwrap_or(0),
+                usize::try_from(superseded.max(0)).unwrap_or(0),
+            ));
+        }
+
+        let (active, superseded): (i64, i64) = sqlx::query_as(
+            "SELECT
+                 COALESCE(SUM(CASE WHEN NOT EXISTS (
+                     SELECT 1 FROM rag_documents newer
+                     WHERE newer.tenant_id = d.tenant_id
+                       AND newer.user_id = d.user_id
+                       AND newer.status = 'ready'
+                       AND newer.supersedes_document_id = d.id
+                 ) THEN 1 ELSE 0 END), 0) AS active_count,
+                 COALESCE(SUM(CASE WHEN EXISTS (
+                     SELECT 1 FROM rag_documents newer
+                     WHERE newer.tenant_id = d.tenant_id
+                       AND newer.user_id = d.user_id
+                       AND newer.status = 'ready'
+                       AND newer.supersedes_document_id = d.id
+                 ) THEN 1 ELSE 0 END), 0) AS superseded_count
+             FROM rag_documents d
+             WHERE d.tenant_id = $1 AND d.user_id = $2 AND d.status = 'ready'",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok((
+            usize::try_from(active.max(0)).unwrap_or(0),
+            usize::try_from(superseded.max(0)).unwrap_or(0),
+        ))
+    }
+
     // ── Chunk CRUD ─────────────────────────────────────────────────────────
 
     /// Insert a batch of chunks for a document inside a single SQLite transaction.
@@ -981,7 +1075,7 @@ impl RagStore {
                 .bind(user_id)
                 .bind(tenant_id)
                 .bind(&match_expr)
-                .bind(limit.clamp(1, 200) as i64);
+                .bind(i64::try_from(limit.clamp(1, 200)).unwrap_or(200));
             for id in doc_ids {
                 q = q.bind(id);
             }
@@ -1006,7 +1100,7 @@ impl RagStore {
                 .bind(user_id)
                 .bind(tenant_id)
                 .bind(&match_expr)
-                .bind(limit.clamp(1, 200) as i64)
+                .bind(i64::try_from(limit.clamp(1, 200)).unwrap_or(200))
                 .fetch_all(&self.pool)
                 .await
             {
@@ -1028,7 +1122,8 @@ impl RagStore {
                     .and_then(|m| serde_json::from_str(m).ok());
 
                 // Normalize rank score into an estimated similarity pseudo-score in [0.5, 0.95]
-                let score = (0.95 - (rank as f32 * 0.05)).max(0.50);
+                let score =
+                    (0.95 - (f32::from(u16::try_from(rank).unwrap_or(u16::MAX)) * 0.05)).max(0.50);
 
                 SearchResult {
                     chunk: RagChunk {
@@ -1151,6 +1246,53 @@ impl RagStore {
     }
 
     /// Hybrid (dense + BM25, RRF) search scoped to `(tenant_id, user_id)` and filtered on the
+    /// dense side by `(embedding_model, model_version)`, applying separate `dense_filter` and
+    /// `sparse_filter` predicates and returning channel provenance + raw dense cosine scores.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on database failure.
+    ///
+    /// # Panics
+    /// Never.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_hybrid_split_filtered_scoped_for_model<FDense, FSparse>(
+        &self,
+        tenant_id: &str,
+        query_text: &str,
+        query_embedding: &[f32],
+        user_id: &str,
+        document_ids: Option<&[String]>,
+        top_k: usize,
+        min_similarity: f32,
+        embedding_model: &str,
+        model_version: &str,
+        dense_filter: &FDense,
+        sparse_filter: &FSparse,
+    ) -> Result<Vec<DetailedSearchResult>, sqlx::Error>
+    where
+        FDense: Fn(&SearchResult) -> bool + Sync,
+        FSparse: Fn(&SearchResult) -> bool + Sync,
+    {
+        /// Sparse over-fetch multiplier when a filter is active.
+        const SPARSE_FILTER_OVERFETCH: usize = 10;
+        self.hybrid_inner_scoped_detailed(
+            tenant_id,
+            query_text,
+            query_embedding,
+            user_id,
+            document_ids,
+            top_k,
+            min_similarity,
+            top_k.saturating_mul(SPARSE_FILTER_OVERFETCH),
+            embedding_model,
+            model_version,
+            dense_filter,
+            sparse_filter,
+        )
+        .await
+    }
+
+    /// Hybrid (dense + BM25, RRF) search scoped to `(tenant_id, user_id)` and filtered on the
     /// dense side by `(embedding_model, model_version)`.
     ///
     /// # Errors
@@ -1172,23 +1314,22 @@ impl RagStore {
     where
         F: Fn(&SearchResult) -> bool + Sync,
     {
-        /// Sparse over-fetch multiplier when a filter is active. UNVERIFIED: not tuned;
-        /// chosen as a bounded cost (50 rows at top_k = 5) pending P4 golden-set evaluation.
-        const SPARSE_FILTER_OVERFETCH: usize = 10;
-        self.hybrid_inner_scoped(
-            tenant_id,
-            query_text,
-            query_embedding,
-            user_id,
-            document_ids,
-            top_k,
-            min_similarity,
-            top_k.saturating_mul(SPARSE_FILTER_OVERFETCH),
-            embedding_model,
-            model_version,
-            filter,
-        )
-        .await
+        let detailed = self
+            .search_hybrid_split_filtered_scoped_for_model(
+                tenant_id,
+                query_text,
+                query_embedding,
+                user_id,
+                document_ids,
+                top_k,
+                min_similarity,
+                embedding_model,
+                model_version,
+                filter,
+                filter,
+            )
+            .await?;
+        Ok(detailed.into_iter().map(|d| d.result).collect())
     }
 
     /// Shared RRF implementation for filtered and unfiltered hybrid search.
@@ -1207,25 +1348,29 @@ impl RagStore {
     where
         F: Fn(&SearchResult) -> bool + Sync,
     {
-        self.hybrid_inner_scoped(
-            "default",
-            query_text,
-            query_embedding,
-            user_id,
-            document_ids,
-            top_k,
-            min_similarity,
-            sparse_fetch_limit,
-            DEFAULT_EMBEDDING_MODEL,
-            DEFAULT_MODEL_VERSION,
-            filter,
-        )
-        .await
+        let detailed = self
+            .hybrid_inner_scoped_detailed(
+                "default",
+                query_text,
+                query_embedding,
+                user_id,
+                document_ids,
+                top_k,
+                min_similarity,
+                sparse_fetch_limit,
+                DEFAULT_EMBEDDING_MODEL,
+                DEFAULT_MODEL_VERSION,
+                filter,
+                filter,
+            )
+            .await?;
+        Ok(detailed.into_iter().map(|d| d.result).collect())
     }
 
-    /// Scoped RRF implementation for tenant-isolated hybrid search.
+    /// Scoped RRF implementation for tenant-isolated hybrid search with separate dense/sparse
+    /// filters, single-document cap relaxation, and calibrated RRF + dense cosine scoring.
     #[allow(clippy::too_many_arguments)]
-    async fn hybrid_inner_scoped<F>(
+    async fn hybrid_inner_scoped_detailed<FDense, FSparse>(
         &self,
         tenant_id: &str,
         query_text: &str,
@@ -1237,10 +1382,12 @@ impl RagStore {
         sparse_fetch_limit: usize,
         embedding_model: &str,
         model_version: &str,
-        filter: &F,
-    ) -> Result<Vec<SearchResult>, sqlx::Error>
+        dense_filter: &FDense,
+        sparse_filter: &FSparse,
+    ) -> Result<Vec<DetailedSearchResult>, sqlx::Error>
     where
-        F: Fn(&SearchResult) -> bool + Sync,
+        FDense: Fn(&SearchResult) -> bool + Sync,
+        FSparse: Fn(&SearchResult) -> bool + Sync,
     {
         let dense_results = self
             .search_filtered_scoped_for_model(
@@ -1252,7 +1399,7 @@ impl RagStore {
                 min_similarity,
                 embedding_model,
                 model_version,
-                filter,
+                dense_filter,
             )
             .await?;
         // UNVERIFIED/pre-existing: sparse errors are downgraded to "no sparse hits" here and in
@@ -1268,42 +1415,75 @@ impl RagStore {
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|r| filter(r))
+            .filter(|r| sparse_filter(r))
             .take(top_k.saturating_mul(2))
             .collect();
 
         let has_dense_hits = !dense_results.is_empty();
         if sparse_results.is_empty() {
-            let max_per_doc = Some(top_k.div_ceil(2).max(2));
+            let distinct_docs: std::collections::HashSet<&str> = dense_results
+                .iter()
+                .map(|r| r.chunk.document_id.as_str())
+                .collect();
+            let max_per_doc = resolve_max_per_doc(document_ids, distinct_docs.len(), top_k);
+            let detailed_dense: Vec<DetailedSearchResult> = dense_results
+                .into_iter()
+                .map(|r| {
+                    let cos = r.similarity_score;
+                    DetailedSearchResult {
+                        result: r,
+                        semantic_score: Some(cos),
+                        in_dense: true,
+                        in_sparse: false,
+                    }
+                })
+                .collect();
             return Ok(
                 crate::utils::chunker::OryxTextChunker::deduplicate_and_diversify(
-                    dense_results,
+                    detailed_dense,
                     top_k,
                     0.78,
                     0.25,
                     max_per_doc,
-                    |r| &r.chunk.content,
-                    |r| &r.chunk.document_id,
-                    |r| r.similarity_score,
+                    |d| &d.result.chunk.content,
+                    |d| &d.result.chunk.document_id,
+                    |d| d.result.similarity_score,
                 ),
             );
         }
 
+        struct RrfCandidate {
+            rrf_score: f32,
+            dense_cosine: Option<f32>,
+            in_sparse: bool,
+            result: SearchResult,
+        }
+
         // Reciprocal Rank Fusion (RRF) with smoothing constant k = 60.0
         let k = crate::utils::math::OryxVectorMath::RRF_SMOOTHING_K;
-        let mut scores: std::collections::HashMap<String, (f32, SearchResult)> =
+        let mut scores: std::collections::HashMap<String, RrfCandidate> =
             std::collections::HashMap::new();
 
         for (rank, item) in dense_results.into_iter().enumerate() {
-            let rrf = 1.0 / (k + (rank as f32) + 1.0);
-            scores.insert(item.chunk.id.clone(), (rrf, item));
+            let rrf = 1.0 / (k + f32::from(u16::try_from(rank).unwrap_or(u16::MAX)) + 1.0);
+            let dense_cosine = item.similarity_score;
+            scores.insert(
+                item.chunk.id.clone(),
+                RrfCandidate {
+                    rrf_score: rrf,
+                    dense_cosine: Some(dense_cosine),
+                    in_sparse: false,
+                    result: item,
+                },
+            );
         }
 
         let meaningful_terms = extract_meaningful_sparse_guard_terms(query_text);
         for (rank, item) in sparse_results.into_iter().enumerate() {
-            let rrf = 1.0 / (k + (rank as f32) + 1.0);
-            if let Some((score, _)) = scores.get_mut(&item.chunk.id) {
-                *score += rrf;
+            let rrf = 1.0 / (k + f32::from(u16::try_from(rank).unwrap_or(u16::MAX)) + 1.0);
+            if let Some(entry) = scores.get_mut(&item.chunk.id) {
+                entry.rrf_score += rrf;
+                entry.in_sparse = true;
             } else {
                 // Quality guard: when dense hits exist, prevent noisy single-word FTS5 OR matches
                 // from bypassing semantic relevance unless they satisfy multi-term lexical overlap.
@@ -1319,26 +1499,49 @@ impl RagStore {
                 {
                     continue;
                 }
-                scores.insert(item.chunk.id.clone(), (rrf, item));
+                scores.insert(
+                    item.chunk.id.clone(),
+                    RrfCandidate {
+                        rrf_score: rrf,
+                        dense_cosine: None,
+                        in_sparse: true,
+                        result: item,
+                    },
+                );
             }
         }
 
-        let mut fused: Vec<SearchResult> = scores
+        let mut fused: Vec<DetailedSearchResult> = scores
             .into_values()
-            .map(|(score, mut res)| {
-                // Scale RRF score consistently with local.rs: (vec_rrf + lex_rrf) * (k * 0.5)
-                res.similarity_score = (score * (k * 0.5)).min(1.0);
-                res
+            .map(|mut entry| {
+                // ARCH: ARCHITECTURE.md §3.2 — Calibrate similarity score so genuine high-cosine
+                // dense hits retain at least their cosine score alongside scaled RRF fusion.
+                let rrf_scaled = (entry.rrf_score * (k * 0.5)).clamp(0.0, 1.0);
+                entry.result.similarity_score = match entry.dense_cosine {
+                    Some(cos) => cos.max(rrf_scaled).clamp(0.0, 1.0),
+                    None => rrf_scaled.clamp(0.0, 1.0),
+                };
+                DetailedSearchResult {
+                    result: entry.result,
+                    semantic_score: entry.dense_cosine,
+                    in_dense: entry.dense_cosine.is_some(),
+                    in_sparse: entry.in_sparse,
+                }
             })
             .collect();
         fused.sort_by(|a, b| {
-            b.similarity_score
-                .total_cmp(&a.similarity_score)
-                .then_with(|| a.chunk.document_id.cmp(&b.chunk.document_id))
-                .then_with(|| a.chunk.chunk_index.cmp(&b.chunk.chunk_index))
+            b.result
+                .similarity_score
+                .total_cmp(&a.result.similarity_score)
+                .then_with(|| a.result.chunk.document_id.cmp(&b.result.chunk.document_id))
+                .then_with(|| a.result.chunk.chunk_index.cmp(&b.result.chunk.chunk_index))
         });
 
-        let max_per_doc = Some(top_k.div_ceil(2).max(2));
+        let distinct_docs: std::collections::HashSet<&str> = fused
+            .iter()
+            .map(|d| d.result.chunk.document_id.as_str())
+            .collect();
+        let max_per_doc = resolve_max_per_doc(document_ids, distinct_docs.len(), top_k);
         Ok(
             crate::utils::chunker::OryxTextChunker::deduplicate_and_diversify(
                 fused,
@@ -1346,9 +1549,9 @@ impl RagStore {
                 0.78,
                 0.25,
                 max_per_doc,
-                |r| &r.chunk.content,
-                |r| &r.chunk.document_id,
-                |r| r.similarity_score,
+                |d| &d.result.chunk.content,
+                |d| &d.result.chunk.document_id,
+                |d| d.result.similarity_score,
             ),
         )
     }
@@ -1570,6 +1773,20 @@ struct AdjacentChunkRow {
     created_at: chrono::DateTime<chrono::Utc>,
     embedding_model: String,
     model_version: String,
+}
+
+/// Relaxes the per-document diversity cap when searching a single document (`document_ids`
+/// length == 1 or distinct candidate documents <= 1) so single-PDF queries use the full `top_k`.
+fn resolve_max_per_doc(
+    document_ids: Option<&[String]>,
+    distinct_doc_count: usize,
+    top_k: usize,
+) -> Option<usize> {
+    if document_ids.is_some_and(|ids| ids.len() == 1) || distinct_doc_count <= 1 {
+        None
+    } else {
+        Some(top_k.div_ceil(2).max(2))
+    }
 }
 
 /// Extracts meaningful alphanumeric query terms (`len >= 3`, excluding common glue words
@@ -2013,5 +2230,186 @@ mod tests {
             .expect("d2 still exists");
         assert_eq!(d2_after.collection_id, None);
         assert_eq!(d2_after.effective_date.as_deref(), Some("2026-06-01"));
+    }
+
+    #[tokio::test]
+    async fn test_split_hybrid_single_doc_cap_score_calibration_and_lifecycle_counts() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email, tenant_id) VALUES
+             ('u_w', 'u_w', 'x', 'uw@t.local', 't1'),
+             ('u_other', 'u_other', 'x', 'uo@t.local', 't2')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert users");
+
+        let store = RagStore::new(pool);
+        let now = chrono::Utc::now();
+
+        // Insert d_old (superseded by d_new), d_new (active), d_failed (ignored), and cross-tenant d_t2
+        for (id, user, tenant, status, supersedes) in [
+            ("d_old", "u_w", "t1", DocumentStatus::Ready, None),
+            ("d_new", "u_w", "t1", DocumentStatus::Ready, Some("d_old")),
+            ("d_fail", "u_w", "t1", DocumentStatus::Failed, Some("d_new")),
+            (
+                "d_t2",
+                "u_other",
+                "t2",
+                DocumentStatus::Ready,
+                Some("d_new"),
+            ),
+        ] {
+            store
+                .insert_document_with_tenant(
+                    &RagDocument {
+                        id: id.to_string(),
+                        user_id: user.to_string(),
+                        filename: format!("{id}.pdf"),
+                        domain: Some("finance".to_string()),
+                        content_hash: format!("hash_{id}"),
+                        page_count: Some(5),
+                        chunk_count: Some(5),
+                        status,
+                        created_at: now,
+                        updated_at: now,
+                        collection_id: None,
+                        effective_date: None,
+                        version_label: None,
+                        supersedes_document_id: supersedes.map(str::to_string),
+                    },
+                    tenant,
+                )
+                .await
+                .expect("insert doc");
+        }
+
+        // Lifecycle counts: d_old is superseded by ready d_new; d_fail and d_t2 do not affect t1/u_w
+        assert_eq!(
+            store
+                .count_document_lifecycle_scoped("t1", "u_w", None)
+                .await
+                .expect("lifecycle all"),
+            (1, 1)
+        );
+        assert_eq!(
+            store
+                .count_document_lifecycle_scoped("t1", "u_w", Some(&["d_new".to_string()]))
+                .await
+                .expect("lifecycle d_new"),
+            (1, 0)
+        );
+        assert_eq!(
+            store
+                .count_document_lifecycle_scoped("t1", "u_w", Some(&[]))
+                .await
+                .expect("lifecycle empty"),
+            (0, 0)
+        );
+
+        // Insert 5 distinct chunks into single document d_new and verify single-doc cap is disabled
+        let query_vec = {
+            let mut v = vec![0.0_f32; EMBEDDING_DIM];
+            v[0] = 1.0;
+            v
+        };
+        let high_cos_vec = {
+            let mut v = vec![0.0_f32; EMBEDDING_DIM];
+            v[0] = 0.85;
+            v[1] = (1.0_f32 - 0.85 * 0.85).sqrt();
+            v
+        };
+        let topics = [
+            "Alpha segment recurring subscription revenue expanded 28 percent across North America.",
+            "Beta enterprise operating margin reached 24 percent after cloud infrastructure optimization.",
+            "Gamma customer retention metrics achieved 118 percent net dollar retention in Q3.",
+            "Delta cash flow runway covers 36 months with zero convertible debt covenants.",
+            "Epsilon gross margin profile improved 420 basis points from automated support tooling.",
+        ];
+        let mut chunks = Vec::new();
+        for (idx, topic) in topics.iter().enumerate() {
+            let idx_i64 = i64::try_from(idx).unwrap_or(0);
+            chunks.push(RagChunk {
+                id: format!("c_{idx}"),
+                document_id: "d_new".to_string(),
+                chunk_index: idx_i64,
+                content: (*topic).to_string(),
+                embedding: Some(high_cos_vec.clone()),
+                metadata: Some(ChunkMetadata {
+                    page_number: Some(idx_i64 + 1),
+                    section_title: Some(format!("Section {idx}")),
+                    ..Default::default()
+                }),
+                token_count: Some(15),
+                created_at: now,
+                embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
+                model_version: DEFAULT_MODEL_VERSION.to_string(),
+            });
+        }
+        store.insert_chunks(&chunks).await.expect("insert chunks");
+
+        // Single-doc scope (document_ids len == 1) with top_k = 5 must return all 5 chunks (no 3-chunk cap)
+        let doc_scope = vec!["d_new".to_string()];
+        let hits = store
+            .search_hybrid_split_filtered_scoped_for_model(
+                "t1",
+                "revenue margin retention runway",
+                &query_vec,
+                "u_w",
+                Some(&doc_scope),
+                5,
+                0.2,
+                DEFAULT_EMBEDDING_MODEL,
+                DEFAULT_MODEL_VERSION,
+                &|_| true,
+                &|_| true,
+            )
+            .await
+            .expect("single doc split hybrid");
+        assert_eq!(
+            hits.len(),
+            5,
+            "Single-doc query must relax max_per_doc cap and return all 5 chunks"
+        );
+        for hit in &hits {
+            assert!(hit.in_dense);
+            let sem = hit.semantic_score.expect("dense semantic_score present");
+            assert!((sem - 0.85).abs() < 1e-3);
+            assert!(
+                hit.result.similarity_score >= sem - 1e-4,
+                "Calibrated similarity_score ({}) must be >= dense cosine ({sem})",
+                hit.result.similarity_score
+            );
+        }
+
+        // Split filter: reject dense channel, allow sparse channel -> in_dense = false, in_sparse = true, semantic_score = None
+        let sparse_only = store
+            .search_hybrid_split_filtered_scoped_for_model(
+                "t1",
+                "revenue margin retention",
+                &query_vec,
+                "u_w",
+                Some(&doc_scope),
+                3,
+                0.2,
+                DEFAULT_EMBEDDING_MODEL,
+                DEFAULT_MODEL_VERSION,
+                &|_| false,
+                &|_| true,
+            )
+            .await
+            .expect("sparse-only via split filter");
+        assert!(!sparse_only.is_empty());
+        assert!(sparse_only
+            .iter()
+            .all(|h| !h.in_dense && h.in_sparse && h.semantic_score.is_none()));
     }
 }

@@ -957,11 +957,16 @@ async fn test_10_near_duplicate_prior_objective_suppressed_in_scenario_and_regul
         })
         .await
         .expect("regular duplicate cont");
-    assert!(!regular_dup.output_text.contains("[Prior Turn"));
+    assert!(!regular_dup.output_text.contains("Prior Turn"));
+    assert!(regular_dup
+        .prompt_sections
+        .as_ref()
+        .and_then(|s| s.prior_context.as_ref())
+        .is_none());
 
     let distinct_cont = token_compress_engine::scenario::ScenarioContinuationContext {
         turn_number: 2,
-        prior_objective: "Summarize FY25 cash burn and runway".into(),
+        prior_objective: "Summarize FY25 cash burn and runway <script>x</script>".into(),
         active_constraints: vec![],
     };
     let regular_distinct = router
@@ -986,9 +991,18 @@ async fn test_10_near_duplicate_prior_objective_suppressed_in_scenario_and_regul
         })
         .await
         .expect("regular distinct cont");
-    assert!(regular_distinct
+    let regular_sections = regular_distinct
+        .prompt_sections
+        .as_ref()
+        .expect("regular prompt_sections");
+    assert_eq!(
+        regular_sections.prior_context.as_deref(),
+        Some("Prior Turn 1: Summarize FY25 cash burn and runway &lt;script&gt;x&lt;/script&gt;")
+    );
+    assert!(!regular_sections.objective.contains("Prior Turn"));
+    assert!(!regular_distinct
         .output_text
-        .contains("[Prior Turn 1 Context: Summarize FY25 cash burn and runway]"));
+        .contains("[Prior Turn 1 Context:"));
 }
 
 // 11. Multi-section single-PDF retrieval across Cloud RAG and LocalIndexStore

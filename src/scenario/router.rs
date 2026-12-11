@@ -5,24 +5,29 @@
 //! // domains, strips untrusted `<context>` tags before parsing directives, and delegates prompt
 //! // composition to `ScenarioOutputComposer` / `ScenarioPromptBuilder`.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 use tracing::info;
 
 use crate::rag::retriever::DocumentRetriever;
 use crate::rag::types::RetrievalQuery;
 use crate::utils::chunker::OryxTextChunker;
 use crate::utils::security::OryxSecuritySanitizer;
+use crate::utils::tokens::estimate_tokens;
 
-use super::guards::{ScenarioEgressGuard, ScenarioNamespaceGuard};
+use super::guards::{extract_query_terms, ScenarioEgressGuard, ScenarioNamespaceGuard};
 use super::pipeline::{
-    detect_scenario_conflicts, ScenarioGapCheck, ScenarioOutputComposer, ScenarioOutputValidator,
+    detect_scenario_conflicts, BlueprintPhaseItem, BlueprintSummary, DeepBlueprintMeta,
+    QueryDiagnostics, ScenarioGapCheck, ScenarioOutputComposer, ScenarioOutputValidator,
     ScenarioParser, ScenarioRegularPipeline, ScenarioResponse, ScenarioToolRouter,
 };
 use super::prompt_builder::{
-    classify_query_complexity, is_near_duplicate_objective, DetailLevelOverride, QueryComplexity,
-    ScenarioContinuationContext, ScenarioPromptInput,
+    classify_query_complexity, is_near_duplicate_objective, DetailLevelOverride,
+    ExecutedToolResult, GapFinding, QueryComplexity, ScenarioContinuationContext,
+    ScenarioPromptInput,
 };
-use super::registry::{ScenarioDomainRegistry, ScenarioStyleRegistry};
+use super::registry::{GapSeverity, ScenarioDomainRegistry, ScenarioStyleRegistry};
 
 static CONTEXT_BLOCK_RE: std::sync::LazyLock<Option<regex::Regex>> =
     std::sync::LazyLock::new(|| {
@@ -361,6 +366,7 @@ impl ScenarioModeRouter {
         input: ScenarioAskInput<'_>,
         options: ScenarioAskOptions,
     ) -> Result<ScenarioResponse, String> {
+        let started_at = Instant::now();
         let ScenarioAskInput {
             tenant_id,
             app_mode,
@@ -438,87 +444,81 @@ impl ScenarioModeRouter {
                 let curated_non_empty = options.curated_chunks.filter(|c| !c.is_empty());
                 let is_curated = !options.exclude_evidence && curated_non_empty.is_some();
                 let used_curated_cloud = is_curated && !is_own_data;
-                let (filtered_chunks, base_namespace) = if options.exclude_evidence {
-                    (
-                        Vec::new(),
-                        if is_own_data {
-                            "local_own_data".to_string()
-                        } else {
-                            cloud_namespace
-                        },
-                    )
-                } else if let Some(curated) = curated_non_empty {
-                    // ARCH: Interactive Evidence Card Picker — bypasses RAG retrieval and sends
-                    // only the user's selected subset of chunks into prompt composition.
-                    (
-                        curated,
-                        if is_own_data {
-                            "local_own_data".to_string()
-                        } else {
-                            cloud_namespace
-                        },
-                    )
-                } else {
-                    match data_source {
-                        ScenarioDataSource::Own { local_chunks } => {
-                            // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely,
-                            // while applying the same deduplication/diversity/topical guards as Cloud RAG.
-                            (
-                                prepare_own_local_chunks(question, local_chunks),
-                                "local_own_data".to_string(),
-                            )
-                        }
-                        ScenarioDataSource::Cloud => {
-                            let mut permitted_ns = ScenarioNamespaceGuard::get_permitted_namespaces(
-                                "scenario",
-                                Some(&cloud_namespace),
-                                user_business_type,
-                            );
-                            // FIX: D6 — accept documents whose ingested `domain` is one of this scenario
-                            // domain's declared aliases (e.g. `legal` for `legal_docs`). Exact-match only, so
-                            // other domains (e.g. a `legal` doc in a Finance scenario) stay isolated.
-                            // ARCH: §1.4 — scenario domains isolate retrieval by namespace.
-                            permitted_ns.extend(domain_cfg.document_domain_aliases.iter().cloned());
-
-                            // RAG Retrieval restricted to domain namespace with pre-truncation filtering (D2)
-                            let min_sim = domain_cfg.min_similarity.unwrap_or(0.40);
-                            let query = RetrievalQuery {
-                                query_text: question.to_string(),
-                                user_id: user_id.to_string(),
-                                document_ids: document_ids.map(<[String]>::to_vec),
-                                top_k: adaptive_top_k,
-                                min_similarity: min_sim,
-                            };
-
-                            let filter_fn = |res: &crate::rag::types::SearchResult| {
-                                ScenarioNamespaceGuard::is_chunk_permitted(
-                                    res.document_domain.as_deref(),
-                                    Some(&res.document_filename),
-                                    &permitted_ns,
-                                ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
-                                    question,
-                                    &res.chunk.content,
-                                    res.chunk
-                                        .metadata
-                                        .as_ref()
-                                        .and_then(|m| m.section_title.as_deref()),
+                let neural_active = retriever.is_neural_active();
+                let reranker_active = retriever.is_reranker_active();
+                let (mut filtered_chunks, base_namespace, mut semantic_scores_opt, cloud_hop2_ctx) =
+                    if options.exclude_evidence {
+                        (
+                            Vec::new(),
+                            if is_own_data {
+                                "local_own_data".to_string()
+                            } else {
+                                cloud_namespace
+                            },
+                            None,
+                            None,
+                        )
+                    } else if let Some(curated) = curated_non_empty {
+                        // ARCH: Interactive Evidence Card Picker — bypasses RAG retrieval and sends
+                        // only the user's selected subset of chunks into prompt composition.
+                        (
+                            curated,
+                            if is_own_data {
+                                "local_own_data".to_string()
+                            } else {
+                                cloud_namespace
+                            },
+                            None,
+                            None,
+                        )
+                    } else {
+                        match data_source {
+                            ScenarioDataSource::Own { local_chunks } => {
+                                // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely,
+                                // while applying the same deduplication/diversity/topical guards as Cloud RAG.
+                                (
+                                    prepare_own_local_chunks(question, local_chunks),
+                                    "local_own_data".to_string(),
+                                    None,
+                                    None,
                                 )
-                            };
+                            }
+                            ScenarioDataSource::Cloud => {
+                                let mut permitted_ns =
+                                    ScenarioNamespaceGuard::get_permitted_namespaces(
+                                        "scenario",
+                                        Some(&cloud_namespace),
+                                        user_business_type,
+                                    );
+                                // FIX: D6 — accept documents whose ingested `domain` is one of this scenario
+                                // domain's declared aliases (e.g. `legal` for `legal_docs`). Exact-match only, so
+                                // other domains (e.g. a `legal` doc in a Finance scenario) stay isolated.
+                                // ARCH: §1.4 — scenario domains isolate retrieval by namespace.
+                                permitted_ns
+                                    .extend(domain_cfg.document_domain_aliases.iter().cloned());
 
-                            // FIX: D3 — propagate retrieval errors rather than masking as empty knowledge
-                            let fetched_hits = retriever
-                                .retrieve_filtered_scoped(tenant_id, &query, None, &filter_fn)
-                                .await
-                                .map_err(|e| format!("Retrieval Error: {e}"))?;
-
-                            let chunks: Vec<crate::types::RagChunk> = fetched_hits
-                                .into_iter()
-                                .map(crate::types::RagChunk::from)
-                                .collect();
-                            (chunks, cloud_namespace)
+                                let min_sim = domain_cfg.min_similarity.unwrap_or(0.40);
+                                let (chunks, semantic_scores) = retrieve_cloud_chunks(
+                                    retriever,
+                                    tenant_id,
+                                    user_id,
+                                    question,
+                                    document_ids,
+                                    adaptive_top_k,
+                                    min_sim,
+                                    &permitted_ns,
+                                    neural_active,
+                                )
+                                .await?;
+                                (
+                                    chunks,
+                                    cloud_namespace,
+                                    Some(semantic_scores),
+                                    Some((permitted_ns, min_sim)),
+                                )
+                            }
                         }
-                    }
-                };
+                    };
 
                 let prelim_complexity =
                     classify_query_complexity(question, &filtered_chunks, &[], detail_override);
@@ -529,7 +529,7 @@ impl ScenarioModeRouter {
                     &filtered_chunks,
                     prelim_complexity,
                 );
-                let complexity = classify_query_complexity(
+                let mut complexity = classify_query_complexity(
                     question,
                     &filtered_chunks,
                     &gap_findings,
@@ -550,6 +550,79 @@ impl ScenarioModeRouter {
                     gap_findings = escalated_gaps;
                 }
 
+                // ARCH: §2.1 & §3.2 — Bounded Multi-Hop Gap-Closing Retrieval (Cloud Scenario mode):
+                // When Hop-1 retrieval leaves High or Medium gap findings, synthesize a single
+                // targeted Hop-2 query (<= 256 chars, top_k = 3) under identical tenant/user/
+                // namespace/document_ids isolation and re-evaluate gap coverage.
+                let mut retrieval_hops: u8 = 1;
+                let mut gaps_closed: usize = 0;
+                let mut hop2_followup_query: Option<String> = None;
+                let has_actionable_gap = gap_findings
+                    .iter()
+                    .any(|g| matches!(g.severity, GapSeverity::High | GapSeverity::Medium));
+                if !options.exclude_evidence
+                    && !is_curated
+                    && !is_own_data
+                    && !filtered_chunks.is_empty()
+                    && has_actionable_gap
+                {
+                    if let Some((ref permitted_ns, min_sim)) = cloud_hop2_ctx {
+                        let followup_query = build_gap_followup_query(question, &gap_findings);
+                        if !followup_query.is_empty() {
+                            match retrieve_cloud_chunks(
+                                retriever,
+                                tenant_id,
+                                user_id,
+                                &followup_query,
+                                document_ids,
+                                3,
+                                min_sim,
+                                permitted_ns,
+                                neural_active,
+                            )
+                            .await
+                            {
+                                Ok((hop2_chunks, hop2_scores)) => {
+                                    let initial_gap_count = gap_findings.len();
+                                    merge_hop2_chunks(
+                                        &mut filtered_chunks,
+                                        semantic_scores_opt.as_mut(),
+                                        hop2_chunks,
+                                        &hop2_scores,
+                                        adaptive_top_k.saturating_add(2),
+                                    );
+                                    let (_ok_hop2, hop2_gaps) =
+                                        ScenarioGapCheck::evaluate_contextual(
+                                            question,
+                                            domain_cfg,
+                                            geography,
+                                            &filtered_chunks,
+                                            complexity,
+                                        );
+                                    gap_findings = hop2_gaps;
+                                    gaps_closed =
+                                        initial_gap_count.saturating_sub(gap_findings.len());
+                                    retrieval_hops = 2;
+                                    hop2_followup_query = Some(followup_query);
+                                    complexity = classify_query_complexity(
+                                        question,
+                                        &filtered_chunks,
+                                        &gap_findings,
+                                        detail_override,
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "Hop-2 gap-closing retrieval failed; retaining Hop-1 chunks"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut deep_blueprint_opt: Option<DeepBlueprintMeta> = None;
                 let mut resp = if filtered_chunks.is_empty() && !options.exclude_evidence {
                     ScenarioOutputComposer::compose_scenario_result_v2(
                         &ScenarioPromptInput {
@@ -569,6 +642,8 @@ impl ScenarioModeRouter {
                             continuation,
                             hide_sources: options.hide_sources,
                             exclude_evidence: false,
+                            deep_blueprint: None,
+                            semantic_scores: None,
                         },
                         base_namespace,
                         vec![],
@@ -608,32 +683,41 @@ impl ScenarioModeRouter {
                             .await
                         {
                             Ok(comp_res) => {
-                                let compressed_prompt = match comp_res {
-                                    crate::types::OrchestratorResponse::Aggressive(r) => {
-                                        r.optimized_prompt
-                                    }
-                                    crate::types::OrchestratorResponse::Legacy(r) => r.response,
-                                };
-
                                 if crate::domain::is_aggressive_mode_name(cm) {
-                                    aggressive_constraints =
-                                        extract_aggressive_constraints(&compressed_prompt);
+                                    let mut bp = extract_deep_blueprint_meta(&comp_res, question);
+                                    append_deterministic_tool_findings_to_blueprint(
+                                        &mut bp,
+                                        &executed_tools,
+                                    );
+                                    aggressive_constraints = bp.constraints.clone();
+                                    deep_blueprint_opt = bp.is_deep_blueprint.then_some(bp);
                                     if !options.exclude_evidence {
                                         let budget = curated_derived_rag_budget(
                                             filtered_chunks.len(),
                                             is_curated,
                                         );
+                                        let derive_query = hop2_followup_query
+                                            .as_ref()
+                                            .map(|fq| format!("{question} {fq}"));
                                         derived_rag_opt = Some(
                                             crate::npae::aggressive::rag_context::DerivedRagContext::derive(
                                                 &filtered_chunks,
-                                                question,
+                                                derive_query.as_deref().unwrap_or(question),
                                                 budget,
                                             ),
                                         );
                                     }
                                 } else {
+                                    let compressed_prompt = match &comp_res {
+                                        crate::types::OrchestratorResponse::Aggressive(r) => {
+                                            r.optimized_prompt.as_str()
+                                        }
+                                        crate::types::OrchestratorResponse::Legacy(r) => {
+                                            r.response.as_str()
+                                        }
+                                    };
                                     let balanced =
-                                        extract_balanced_prompt_parts(&compressed_prompt, question);
+                                        extract_balanced_prompt_parts(compressed_prompt, question);
                                     compressed_objective = balanced.objective;
                                     aggressive_constraints = balanced.constraints;
                                 }
@@ -676,6 +760,8 @@ impl ScenarioModeRouter {
                             continuation,
                             hide_sources: options.hide_sources,
                             exclude_evidence: options.exclude_evidence,
+                            deep_blueprint: deep_blueprint_opt.as_ref(),
+                            semantic_scores: semantic_scores_opt.as_deref(),
                         },
                         base_namespace,
                         vec![],
@@ -688,6 +774,34 @@ impl ScenarioModeRouter {
                 } else if used_curated_cloud {
                     resp.source_badge = "Source: curated evidence selection".to_string();
                 }
+
+                let (active_doc_count, superseded_doc_count) = resolve_lifecycle_counts(
+                    retriever,
+                    tenant_id,
+                    user_id,
+                    document_ids,
+                    is_own_data,
+                    options.exclude_evidence,
+                    &filtered_chunks,
+                )
+                .await;
+                resp.query_diagnostics = Some(build_query_diagnostics(
+                    question,
+                    &resp.complexity_tier,
+                    &resp.output_text,
+                    &filtered_chunks,
+                    options.exclude_evidence,
+                    is_curated,
+                    is_own_data,
+                    neural_active,
+                    reranker_active,
+                    active_doc_count,
+                    superseded_doc_count,
+                    started_at,
+                    deep_blueprint_opt.as_ref(),
+                    retrieval_hops,
+                    gaps_closed,
+                ));
 
                 if !options.exclude_evidence {
                     ScenarioOutputValidator::validate(
@@ -718,81 +832,69 @@ impl ScenarioModeRouter {
 
                 let is_own_data = matches!(data_source, ScenarioDataSource::Own { .. });
                 let curated_non_empty = options.curated_chunks.filter(|c| !c.is_empty());
-                let used_curated_cloud =
-                    !options.exclude_evidence && !is_own_data && curated_non_empty.is_some();
-                let (filtered_chunks, searched_ns) = if options.exclude_evidence {
-                    (
-                        Vec::new(),
-                        if is_own_data {
-                            vec!["local_own_data".to_string()]
-                        } else {
-                            vec!["evidence_excluded".to_string()]
-                        },
-                    )
-                } else if let Some(curated) = curated_non_empty {
-                    (
-                        curated,
-                        if is_own_data {
-                            vec!["local_own_data".to_string()]
-                        } else {
-                            vec!["curated_evidence".to_string()]
-                        },
-                    )
-                } else {
-                    match data_source {
-                        ScenarioDataSource::Own { local_chunks } => {
-                            // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely.
-                            (
-                                prepare_own_local_chunks(question, local_chunks),
-                                vec!["local_own_data".to_string()],
-                            )
-                        }
-                        ScenarioDataSource::Cloud => {
-                            let permitted_ns = ScenarioNamespaceGuard::get_permitted_namespaces(
-                                "regular",
-                                None,
-                                user_business_type,
-                            );
-
-                            let query = RetrievalQuery {
-                                query_text: question.to_string(),
-                                user_id: user_id.to_string(),
-                                document_ids: document_ids.map(<[String]>::to_vec),
-                                top_k: 5,
-                                min_similarity: 0.20,
-                            };
-
-                            let filter_fn = |res: &crate::rag::types::SearchResult| {
-                                ScenarioNamespaceGuard::is_chunk_permitted(
-                                    res.document_domain.as_deref(),
-                                    Some(&res.document_filename),
-                                    &permitted_ns,
-                                ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
-                                    question,
-                                    &res.chunk.content,
-                                    res.chunk
-                                        .metadata
-                                        .as_ref()
-                                        .and_then(|m| m.section_title.as_deref()),
+                let is_curated = !options.exclude_evidence && curated_non_empty.is_some();
+                let used_curated_cloud = !is_own_data && is_curated;
+                let neural_active = retriever.is_neural_active();
+                let reranker_active = retriever.is_reranker_active();
+                let (filtered_chunks, searched_ns, semantic_scores_opt) =
+                    if options.exclude_evidence {
+                        (
+                            Vec::new(),
+                            if is_own_data {
+                                vec!["local_own_data".to_string()]
+                            } else {
+                                vec!["evidence_excluded".to_string()]
+                            },
+                            None,
+                        )
+                    } else if let Some(curated) = curated_non_empty {
+                        (
+                            curated,
+                            if is_own_data {
+                                vec!["local_own_data".to_string()]
+                            } else {
+                                vec!["curated_evidence".to_string()]
+                            },
+                            None,
+                        )
+                    } else {
+                        match data_source {
+                            ScenarioDataSource::Own { local_chunks } => {
+                                // ARCH: §2.1 — Own Data mode bypasses server-side DocumentRetriever completely.
+                                (
+                                    prepare_own_local_chunks(question, local_chunks),
+                                    vec!["local_own_data".to_string()],
+                                    None,
                                 )
-                            };
-
-                            // FIX: D3 — propagate retrieval errors rather than masking as empty knowledge
-                            let fetched_hits = retriever
-                                .retrieve_filtered_scoped(tenant_id, &query, None, &filter_fn)
-                                .await
-                                .map_err(|e| format!("Retrieval Error: {e}"))?;
-
-                            let chunks: Vec<crate::types::RagChunk> = fetched_hits
-                                .into_iter()
-                                .map(crate::types::RagChunk::from)
-                                .collect();
-                            (chunks, permitted_ns)
+                            }
+                            ScenarioDataSource::Cloud => {
+                                let permitted_ns = ScenarioNamespaceGuard::get_permitted_namespaces(
+                                    "regular",
+                                    None,
+                                    user_business_type,
+                                );
+                                let (chunks, semantic_scores) = retrieve_cloud_chunks(
+                                    retriever,
+                                    tenant_id,
+                                    user_id,
+                                    question,
+                                    document_ids,
+                                    5,
+                                    0.20,
+                                    &permitted_ns,
+                                    neural_active,
+                                )
+                                .await?;
+                                (chunks, permitted_ns, Some(semantic_scores))
+                            }
                         }
-                    }
-                };
+                    };
 
                 let mut compressed_objective: Option<String> = None;
+                let mut derived_rag_opt: Option<
+                    crate::npae::aggressive::rag_context::DerivedRagContext,
+                > = None;
+                let mut deep_blueprint_opt: Option<DeepBlueprintMeta> = None;
                 if let (Some(cm), Some(orch)) = (compression_mode, orchestrator) {
                     if !filtered_chunks.is_empty() || options.exclude_evidence {
                         let mut session = crate::session::SessionHistory::new(5);
@@ -801,14 +903,37 @@ impl ScenarioModeRouter {
                             .await
                         {
                             Ok(comp_res) => {
-                                let compressed_prompt = match comp_res {
-                                    crate::types::OrchestratorResponse::Aggressive(r) => {
-                                        r.optimized_prompt
+                                if crate::domain::is_aggressive_mode_name(cm) {
+                                    let bp = extract_deep_blueprint_meta(&comp_res, question);
+                                    if let Some(ref obj) = bp.compressed_objective {
+                                        compressed_objective = Some(obj.clone());
                                     }
-                                    crate::types::OrchestratorResponse::Legacy(r) => r.response,
-                                };
-                                compressed_objective =
-                                    extract_concise_objective(&compressed_prompt, question);
+                                    deep_blueprint_opt = bp.is_deep_blueprint.then_some(bp);
+                                    if !options.exclude_evidence {
+                                        let budget = curated_derived_rag_budget(
+                                            filtered_chunks.len(),
+                                            is_curated,
+                                        );
+                                        derived_rag_opt = Some(
+                                            crate::npae::aggressive::rag_context::DerivedRagContext::derive(
+                                                &filtered_chunks,
+                                                question,
+                                                budget,
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    let compressed_prompt = match &comp_res {
+                                        crate::types::OrchestratorResponse::Aggressive(r) => {
+                                            r.optimized_prompt.as_str()
+                                        }
+                                        crate::types::OrchestratorResponse::Legacy(r) => {
+                                            r.response.as_str()
+                                        }
+                                    };
+                                    compressed_objective =
+                                        extract_concise_objective(compressed_prompt, question);
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -822,75 +947,49 @@ impl ScenarioModeRouter {
                 }
 
                 let mut regular_prior_context: Option<String> = None;
-                let effective_regular_objective =
-                    match (compressed_objective.as_deref(), continuation) {
-                        (Some(obj), Some(cont))
-                            if !cont.prior_objective.trim().is_empty()
-                                && !is_near_duplicate_objective(&cont.prior_objective, obj) =>
+                let base_regular_objective = compressed_objective.as_deref();
+                let current_regular_objective =
+                    base_regular_objective.unwrap_or_else(|| question.trim());
+                let effective_regular_objective = match continuation {
+                    Some(cont) => {
+                        let prior_trimmed = cont.prior_objective.trim();
+                        if !prior_trimmed.is_empty()
+                            && !is_near_duplicate_objective(
+                                prior_trimmed,
+                                current_regular_objective,
+                            )
                         {
-                            regular_prior_context = Some(format!(
-                                "Prior Turn {}: {}",
-                                cont.turn_number.saturating_sub(1).max(1),
-                                cont.prior_objective.trim()
-                            ));
-                            let mut parts = vec![format!(
-                                "[Prior Turn {} Context: {}]",
-                                cont.turn_number.saturating_sub(1).max(1),
-                                cont.prior_objective.trim()
-                            )];
-                            if !cont.active_constraints.is_empty() {
-                                parts.push(format!(
-                                    "[Prior Constraints: {}]",
-                                    cont.active_constraints.join("; ")
+                            // FIX: Escape untrusted prior turn text before populating
+                            // `sections.prior_context` and keep it out of `objective` so
+                            // `OryxPromptComposer` renders Prior Turn once and respects its toggle.
+                            let safe_prior =
+                                OryxSecuritySanitizer::escape_xml_inline_text(prior_trimmed);
+                            if !safe_prior.is_empty() {
+                                regular_prior_context = Some(format!(
+                                    "Prior Turn {}: {safe_prior}",
+                                    cont.turn_number.saturating_sub(1).max(1)
                                 ));
                             }
-                            parts.push(obj.to_string());
-                            Some(parts.join(" "))
                         }
-                        (None, Some(cont))
-                            if !cont.prior_objective.trim().is_empty()
-                                && !is_near_duplicate_objective(
-                                    &cont.prior_objective,
-                                    question.trim(),
-                                ) =>
-                        {
-                            regular_prior_context = Some(format!(
-                                "Prior Turn {}: {}",
-                                cont.turn_number.saturating_sub(1).max(1),
-                                cont.prior_objective.trim()
-                            ));
-                            let mut parts = vec![format!(
-                                "[Prior Turn {} Context: {}]",
-                                cont.turn_number.saturating_sub(1).max(1),
-                                cont.prior_objective.trim()
-                            )];
-                            if !cont.active_constraints.is_empty() {
-                                parts.push(format!(
-                                    "[Prior Constraints: {}]",
-                                    cont.active_constraints.join("; ")
-                                ));
-                            }
-                            parts.push(question.trim().to_string());
-                            Some(parts.join(" "))
-                        }
-                        (Some(obj), Some(cont)) if !cont.active_constraints.is_empty() => {
+                        if cont.active_constraints.is_empty() {
+                            base_regular_objective.map(str::to_string)
+                        } else {
                             Some(format!(
-                                "[Prior Constraints: {}] {obj}",
+                                "[Prior Constraints: {}] {current_regular_objective}",
                                 cont.active_constraints.join("; ")
                             ))
                         }
-                        (None, Some(cont)) if !cont.active_constraints.is_empty() => Some(format!(
-                            "[Prior Constraints: {}] {}",
-                            cont.active_constraints.join("; "),
-                            question.trim()
-                        )),
-                        (Some(obj), _) => Some(obj.to_string()),
-                        (None, _) => None,
-                    };
+                    }
+                    None => base_regular_objective.map(str::to_string),
+                };
 
                 let cached_style = (!style_cfg.prompt_content.is_empty())
                     .then_some(style_cfg.prompt_content.as_str());
-                let mut resp = ScenarioRegularPipeline::run_with_picker_options(
+                let derived_facts_slice = derived_rag_opt
+                    .as_ref()
+                    .map(|d| d.detailed_facts.as_slice())
+                    .filter(|s| !s.is_empty());
+                let mut resp = ScenarioRegularPipeline::run_with_blueprint_options(
                     question,
                     style_cfg,
                     &self.prompts_dir,
@@ -901,6 +1000,9 @@ impl ScenarioModeRouter {
                     effective_regular_objective.as_deref(),
                     options.hide_sources,
                     options.exclude_evidence,
+                    derived_facts_slice,
+                    deep_blueprint_opt.as_ref(),
+                    semantic_scores_opt.as_deref(),
                 );
                 if let Some(ref mut sections) = resp.prompt_sections {
                     sections.prior_context = regular_prior_context;
@@ -911,6 +1013,34 @@ impl ScenarioModeRouter {
                 } else if used_curated_cloud {
                     resp.source_badge = "Source: curated evidence selection".to_string();
                 }
+
+                let (active_doc_count, superseded_doc_count) = resolve_lifecycle_counts(
+                    retriever,
+                    tenant_id,
+                    user_id,
+                    document_ids,
+                    is_own_data,
+                    options.exclude_evidence,
+                    &filtered_chunks,
+                )
+                .await;
+                resp.query_diagnostics = Some(build_query_diagnostics(
+                    question,
+                    &resp.complexity_tier,
+                    &resp.output_text,
+                    &filtered_chunks,
+                    options.exclude_evidence,
+                    is_curated,
+                    is_own_data,
+                    neural_active,
+                    reranker_active,
+                    active_doc_count,
+                    superseded_doc_count,
+                    started_at,
+                    deep_blueprint_opt.as_ref(),
+                    1,
+                    0,
+                ));
 
                 if !options.exclude_evidence {
                     ScenarioOutputValidator::validate(
@@ -926,6 +1056,544 @@ impl ScenarioModeRouter {
                 app_mode
             )),
         }
+    }
+}
+
+static PERIOD_DETECT_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)\b(?:Q[1-4](?:[\s\-']?(?:FY\s?)?(?:20)?\d{2})?|FY\s?(?:20)?\d{2}|H[12](?:[\s\-']?(?:20)?\d{2})?|(?:19|20)\d{2}(?:-\d{2}-\d{2})?|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(?:19|20)\d{2})\b",
+    )
+    .ok()
+});
+
+/// Detects explicit fiscal quarters, half-years, fiscal years, calendar years, and month-year
+/// mentions in `question`, deduplicated in original order.
+///
+/// # Panics
+/// Never.
+#[must_use]
+fn detect_query_periods(question: &str) -> Vec<String> {
+    let Some(re) = PERIOD_DETECT_RE.as_ref() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut periods = Vec::new();
+    for mat in re.find_iter(question) {
+        let token = mat.as_str().trim().to_string();
+        let key = token.to_ascii_lowercase();
+        if !token.is_empty() && seen.insert(key) {
+            periods.push(token);
+        }
+    }
+    periods
+}
+
+/// Extracts structured Deep Blueprint metadata from an [`crate::types::OrchestratorResponse`].
+///
+/// When `OrchestratorResponse::Aggressive(r)` has empty `execution_phases`, synthesizes 3 canonical
+/// analytical phases (`Evidence Audit & Grounding`, `Structured Analysis & Synthesis`, and
+/// `Verification & Gap Check`) so Deep Blueprint responses always surface structured phases.
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub fn extract_deep_blueprint_meta(
+    comp_res: &crate::types::OrchestratorResponse,
+    _question: &str,
+) -> DeepBlueprintMeta {
+    let crate::types::OrchestratorResponse::Aggressive(r) = comp_res else {
+        return DeepBlueprintMeta::default();
+    };
+
+    let primary_role = r.structured_prompt.role.primary.trim();
+    let role = match r
+        .structured_prompt
+        .role
+        .secondary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sec)
+            if !primary_role.is_empty()
+                && !primary_role
+                    .to_ascii_lowercase()
+                    .contains(&sec.to_ascii_lowercase()) =>
+        {
+            format!("{primary_role} ({sec})")
+        }
+        _ => primary_role.to_string(),
+    };
+
+    let mut phases: Vec<BlueprintPhaseItem> = r
+        .structured_prompt
+        .execution_phases
+        .iter()
+        .filter_map(|p| {
+            let name = p.name.trim();
+            let obj = p.description.trim();
+            if name.is_empty() && obj.is_empty() {
+                None
+            } else {
+                Some(BlueprintPhaseItem {
+                    name: if name.is_empty() {
+                        format!("Phase {}", p.phase_number)
+                    } else {
+                        name.to_string()
+                    },
+                    objective: if obj.is_empty() {
+                        name.to_string()
+                    } else {
+                        obj.to_string()
+                    },
+                })
+            }
+        })
+        .collect();
+
+    if phases.is_empty() {
+        phases = vec![
+            BlueprintPhaseItem {
+                name: "Evidence Audit & Grounding".to_string(),
+                objective: "Inventory cited [F#] sources, quantitative figures, dates, and provenance reliability.".to_string(),
+            },
+            BlueprintPhaseItem {
+                name: "Structured Analysis & Synthesis".to_string(),
+                objective: "Synthesize findings against the user objective, reconciling conflicts and scope constraints.".to_string(),
+            },
+            BlueprintPhaseItem {
+                name: "Verification & Gap Check".to_string(),
+                objective: "Validate every claim against [F#] citations and flag missing or unverified items.".to_string(),
+            },
+        ];
+    }
+
+    let mut validation_checks: Vec<String> = r
+        .structured_prompt
+        .validation_steps
+        .iter()
+        .filter_map(|v| {
+            let name = v.name.trim();
+            let crit = v.criteria.trim();
+            match (name.is_empty(), crit.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(name.to_string()),
+                (true, false) => Some(crit.to_string()),
+                (false, false) => Some(format!("{name}: {crit}")),
+            }
+        })
+        .collect();
+    if validation_checks.is_empty() {
+        validation_checks.push(
+            "Verify every metric, date, and obligation cites a valid [F#] source.".to_string(),
+        );
+        validation_checks.push(
+            "Flag any contradiction, missing assumption, or PendingVerification item explicitly."
+                .to_string(),
+        );
+    }
+
+    let success_criteria: Vec<String> = r
+        .structured_prompt
+        .success_criteria
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let clarifying_questions: Vec<String> = r
+        .clarifying_questions
+        .iter()
+        .map(|q| q.question.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let constraints = extract_aggressive_constraints(&r.optimized_prompt);
+    let compressed_objective = r
+        .structured_prompt
+        .objective
+        .as_ref()
+        .map(|o| o.primary_task.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    DeepBlueprintMeta {
+        is_deep_blueprint: true,
+        role,
+        phases,
+        validation_checks,
+        success_criteria,
+        clarifying_questions,
+        constraints,
+        compressed_objective,
+        token_original: r.token_original,
+        token_final: r.token_final,
+    }
+}
+
+/// Shared split-filter Cloud RAG retrieval helper for Scenario and Regular modes.
+///
+/// Only genuine neural dense hits (`neural_active && score >= 0.62`) may bypass the lexical veto;
+/// sparse FTS5 synthetic rank scores always run [`ScenarioNamespaceGuard::is_chunk_relevant_with_metadata`].
+#[allow(clippy::too_many_arguments)]
+async fn retrieve_cloud_chunks(
+    retriever: &DocumentRetriever,
+    tenant_id: &str,
+    user_id: &str,
+    question: &str,
+    document_ids: Option<&[String]>,
+    top_k: usize,
+    min_similarity: f32,
+    permitted_ns: &[String],
+    neural_active: bool,
+) -> Result<(Vec<crate::types::RagChunk>, Vec<Option<f32>>), String> {
+    let query = RetrievalQuery {
+        query_text: question.to_string(),
+        user_id: user_id.to_string(),
+        document_ids: document_ids.map(<[String]>::to_vec),
+        top_k,
+        min_similarity,
+    };
+
+    let dense_filter = |res: &crate::rag::types::SearchResult| {
+        let dense_score = neural_active.then_some(res.similarity_score);
+        ScenarioNamespaceGuard::is_chunk_permitted(
+            res.document_domain.as_deref(),
+            Some(&res.document_filename),
+            permitted_ns,
+        ) && ScenarioNamespaceGuard::is_chunk_relevant_with_semantic_floor(
+            question,
+            &res.chunk.content,
+            res.chunk
+                .metadata
+                .as_ref()
+                .and_then(|m| m.section_title.as_deref()),
+            dense_score,
+        )
+    };
+    let sparse_filter = |res: &crate::rag::types::SearchResult| {
+        ScenarioNamespaceGuard::is_chunk_permitted(
+            res.document_domain.as_deref(),
+            Some(&res.document_filename),
+            permitted_ns,
+        ) && ScenarioNamespaceGuard::is_chunk_relevant_with_metadata(
+            question,
+            &res.chunk.content,
+            res.chunk
+                .metadata
+                .as_ref()
+                .and_then(|m| m.section_title.as_deref()),
+        )
+    };
+
+    // FIX: D3 — propagate retrieval errors rather than masking as empty knowledge
+    let fetched_hits = retriever
+        .retrieve_split_filtered_scoped(tenant_id, &query, None, &dense_filter, &sparse_filter)
+        .await
+        .map_err(|e| format!("Retrieval Error: {e}"))?;
+
+    let semantic_scores: Vec<Option<f32>> = fetched_hits.iter().map(|h| h.semantic_score).collect();
+    let chunks: Vec<crate::types::RagChunk> = fetched_hits
+        .into_iter()
+        .map(|h| crate::types::RagChunk::from(h.result))
+        .collect();
+    Ok((chunks, semantic_scores))
+}
+
+async fn resolve_lifecycle_counts(
+    retriever: &DocumentRetriever,
+    tenant_id: &str,
+    user_id: &str,
+    document_ids: Option<&[String]>,
+    is_own_data: bool,
+    exclude_evidence: bool,
+    filtered_chunks: &[crate::types::RagChunk],
+) -> (usize, usize) {
+    if exclude_evidence {
+        return (0, 0);
+    }
+    if is_own_data {
+        let distinct_local: HashSet<&str> = filtered_chunks
+            .iter()
+            .filter_map(|c| c.metadata.as_ref().map(|m| m.source_file.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        return (distinct_local.len(), 0);
+    }
+    match retriever
+        .store()
+        .count_document_lifecycle_scoped(tenant_id, user_id, document_ids)
+        .await
+    {
+        Ok(counts) => counts,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Failed to count document lifecycle; defaulting to (0, 0)"
+            );
+            (0, 0)
+        }
+    }
+}
+
+/// Synthesizes a bounded (`<= 256` chars) Hop-2 follow-up query combining core question terms
+/// with keywords from the first 1–2 `High` or `Medium` gap findings.
+///
+/// # Panics
+/// Never.
+#[must_use]
+fn build_gap_followup_query(question: &str, gap_findings: &[GapFinding]) -> String {
+    let mut terms: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for term in extract_query_terms(question).into_iter().take(5) {
+        let key = term.to_ascii_lowercase();
+        if seen.insert(key) {
+            terms.push(term);
+        }
+    }
+
+    let prioritized: Vec<&GapFinding> = gap_findings
+        .iter()
+        .filter(|g| g.severity == GapSeverity::High)
+        .chain(
+            gap_findings
+                .iter()
+                .filter(|g| g.severity == GapSeverity::Medium),
+        )
+        .take(2)
+        .collect();
+
+    for gap in prioritized {
+        for raw_tok in gap
+            .rule_id
+            .split('_')
+            .chain(gap.message.split(|c: char| !c.is_alphanumeric()))
+        {
+            let lower = raw_tok.to_ascii_lowercase();
+            if lower.len() < 3
+                || matches!(
+                    lower.as_str(),
+                    "check"
+                        | "not"
+                        | "may"
+                        | "lack"
+                        | "for"
+                        | "and"
+                        | "specified"
+                        | "parameter"
+                        | "parameters"
+                        | "incomplete"
+                        | "required"
+                        | "scenario"
+                        | "details"
+                        | "detail"
+                        | "analysis"
+                )
+            {
+                continue;
+            }
+            if seen.insert(lower.clone()) {
+                terms.push(lower);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for term in terms {
+        let sep_len = usize::from(!out.is_empty());
+        if out.chars().count() + sep_len + term.chars().count() > 256 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&term);
+    }
+    out
+}
+
+fn normalized_chunk_prefix(content: &str) -> String {
+    let mut out = String::with_capacity(160);
+    let mut prev_space = true;
+    for ch in content.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+        if out.chars().count() >= 160 {
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Merges non-duplicate Hop-2 chunks (deduplicating by normalized content prefix and
+/// `(source_file, chunk_index)`) into `filtered_chunks` and parallel `semantic_scores`,
+/// capped at `max_chunks`.
+fn merge_hop2_chunks(
+    filtered_chunks: &mut Vec<crate::types::RagChunk>,
+    mut semantic_scores: Option<&mut Vec<Option<f32>>>,
+    hop2_chunks: Vec<crate::types::RagChunk>,
+    hop2_scores: &[Option<f32>],
+    max_chunks: usize,
+) {
+    let mut seen_loc: HashSet<(String, i64)> = HashSet::new();
+    let mut seen_prefix: HashSet<String> = HashSet::new();
+
+    for chunk in filtered_chunks.iter() {
+        if let Some(meta) = chunk.metadata.as_ref() {
+            let src = meta.source_file.trim().to_ascii_lowercase();
+            if !src.is_empty() {
+                if let Some(idx) = meta.chunk_index {
+                    seen_loc.insert((src, idx));
+                }
+            }
+        }
+        let prefix = normalized_chunk_prefix(&chunk.content);
+        if !prefix.is_empty() {
+            seen_prefix.insert(prefix);
+        }
+    }
+
+    for (idx, chunk) in hop2_chunks.into_iter().enumerate() {
+        if filtered_chunks.len() >= max_chunks {
+            break;
+        }
+        let loc_key = chunk.metadata.as_ref().and_then(|meta| {
+            let src = meta.source_file.trim().to_ascii_lowercase();
+            (!src.is_empty())
+                .then_some(meta.chunk_index)
+                .flatten()
+                .map(|cidx| (src, cidx))
+        });
+        let prefix = normalized_chunk_prefix(&chunk.content);
+
+        if loc_key.as_ref().is_some_and(|k| seen_loc.contains(k))
+            || (!prefix.is_empty() && seen_prefix.contains(&prefix))
+        {
+            continue;
+        }
+
+        if let Some(k) = loc_key {
+            seen_loc.insert(k);
+        }
+        if !prefix.is_empty() {
+            seen_prefix.insert(prefix);
+        }
+        filtered_chunks.push(chunk);
+        if let Some(scores) = semantic_scores.as_deref_mut() {
+            scores.push(hop2_scores.get(idx).copied().flatten());
+        }
+    }
+}
+
+/// Appends XML-escaped `"Pre-computed Deterministic Findings"` from `NumericReconcilerTool` and
+/// `TemporalTimelineTool` into `DeepBlueprintMeta.validation_checks`.
+fn append_deterministic_tool_findings_to_blueprint(
+    bp: &mut DeepBlueprintMeta,
+    executed_tools: &[ExecutedToolResult],
+) {
+    let notes: Vec<String> = executed_tools
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.tool_name.as_str(),
+                "internal_numeric_reconciler" | "internal_temporal_timeline"
+            )
+        })
+        .map(|t| {
+            OryxSecuritySanitizer::escape_xml_inline_text(&format!(
+                "[{}] {}",
+                t.tool_name, t.summary
+            ))
+        })
+        .collect();
+    if !notes.is_empty() {
+        bp.validation_checks.push(format!(
+            "Pre-computed Deterministic Findings: {}",
+            notes.join(" | ")
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_query_diagnostics(
+    question: &str,
+    complexity_tier: &str,
+    output_text: &str,
+    filtered_chunks: &[crate::types::RagChunk],
+    exclude_evidence: bool,
+    is_curated: bool,
+    is_own_data: bool,
+    neural_active: bool,
+    reranker_active: bool,
+    active_doc_count: usize,
+    superseded_doc_count: usize,
+    started_at: Instant,
+    deep_blueprint: Option<&DeepBlueprintMeta>,
+    retrieval_hops: u8,
+    gaps_closed: usize,
+) -> QueryDiagnostics {
+    let retrieval_engine = if exclude_evidence {
+        "excluded"
+    } else if is_curated {
+        "curated"
+    } else if is_own_data {
+        "local_hybrid"
+    } else {
+        match (neural_active, reranker_active) {
+            (true, true) => "hybrid_neural_fts5_reranked",
+            (true, false) => "hybrid_neural_fts5",
+            (false, true) => "hybrid_hash_fts5_reranked",
+            (false, false) => "hybrid_hash_fts5",
+        }
+    };
+
+    let blueprint_summary = deep_blueprint.filter(|bp| bp.is_deep_blueprint).map(|bp| {
+        let chunk_tokens: u32 = if exclude_evidence {
+            0
+        } else {
+            filtered_chunks
+                .iter()
+                .map(|c| estimate_tokens(&c.content))
+                .sum()
+        };
+        let raw_total = estimate_tokens(question).saturating_add(chunk_tokens);
+        let final_total = estimate_tokens(output_text);
+        let token_delta_pct = if raw_total == 0 {
+            0
+        } else {
+            let diff = i64::from(final_total) - i64::from(raw_total);
+            i32::try_from((diff * 100) / i64::from(raw_total)).unwrap_or(0)
+        };
+        BlueprintSummary {
+            role: bp.role.clone(),
+            phase_count: bp.phases.len(),
+            phases: bp.phases.iter().map(|p| p.name.clone()).collect(),
+            constraint_count: bp.constraints.len(),
+            token_delta_pct,
+        }
+    });
+
+    QueryDiagnostics {
+        intent_label: complexity_tier.to_string(),
+        extracted_terms: extract_query_terms(question),
+        detected_periods: detect_query_periods(question),
+        subqueries: OryxTextChunker::extract_comparison_subqueries(question).unwrap_or_default(),
+        retrieval_engine: retrieval_engine.to_string(),
+        active_doc_count,
+        superseded_doc_count,
+        latency_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        blueprint_summary,
+        retrieval_hops,
+        gaps_closed,
     }
 }
 
@@ -1745,5 +2413,478 @@ mod tests {
         assert_eq!(curated_derived_rag_budget(4, true), 450);
         assert_eq!(curated_derived_rag_budget(10, true), 450);
         assert_eq!(curated_derived_rag_budget(5, false), 250);
+    }
+
+    #[tokio::test]
+    async fn test_deep_blueprint_regular_mode_diagnostics_and_sparse_veto() {
+        use crate::npae::aggressive::config::{ConfigHandle, UnifiedConfig};
+        use crate::npae::ory::OryEngine;
+        use crate::pipeline::orchestrator::PipelineOrchestrator;
+        use crate::rag::embeddings::EmbeddingEngine;
+        use crate::rag::types::{
+            ChunkMetadata as StorageChunkMetadata, DocumentStatus, RagChunk as StorageRagChunk,
+            RagDocument,
+        };
+        use dashmap::DashMap;
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email) VALUES ('u_bp', 'u_bp', 'x', 'bp@test.local')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+
+        let store = RagStore::new(pool.clone());
+        let engine = EmbeddingEngine::new();
+        let now = chrono::Utc::now();
+
+        for (doc_id, filename, supersedes) in [
+            ("doc_v1", "fy24_report.pdf", None),
+            ("doc_v2", "fy25_report.pdf", Some("doc_v1")),
+        ] {
+            store
+                .insert_document_with_tenant(
+                    &RagDocument {
+                        id: doc_id.to_string(),
+                        user_id: "u_bp".to_string(),
+                        filename: filename.to_string(),
+                        domain: Some("financial_records".to_string()),
+                        content_hash: format!("hash_{doc_id}"),
+                        page_count: Some(2),
+                        chunk_count: Some(1),
+                        status: DocumentStatus::Ready,
+                        created_at: now,
+                        updated_at: now,
+                        collection_id: None,
+                        effective_date: None,
+                        version_label: None,
+                        supersedes_document_id: supersedes.map(str::to_string),
+                    },
+                    "default",
+                )
+                .await
+                .expect("insert doc");
+        }
+
+        let txt_v2 = "Q3 2025 enterprise revenue reached $8.9M with 22% EBITDA margin.";
+        let txt_offtopic = "Office catering menu includes espresso and quarterly sandwiches.";
+        store
+            .insert_chunks(&[
+                StorageRagChunk {
+                    id: "c_v2".to_string(),
+                    document_id: "doc_v2".to_string(),
+                    chunk_index: 0,
+                    content: txt_v2.to_string(),
+                    embedding: Some(engine.embed(txt_v2)),
+                    metadata: Some(StorageChunkMetadata {
+                        page_number: Some(1),
+                        section_title: Some("Financial Highlights".to_string()),
+                        ..Default::default()
+                    }),
+                    token_count: Some(12),
+                    created_at: now,
+                    embedding_model: engine.active_model_name().to_string(),
+                    model_version: engine.active_model_version().to_string(),
+                },
+                StorageRagChunk {
+                    id: "c_off".to_string(),
+                    document_id: "doc_v1".to_string(),
+                    chunk_index: 0,
+                    content: txt_offtopic.to_string(),
+                    embedding: Some(engine.embed(txt_offtopic)),
+                    metadata: Some(StorageChunkMetadata {
+                        page_number: Some(1),
+                        section_title: Some("Pantry".to_string()),
+                        ..Default::default()
+                    }),
+                    token_count: Some(10),
+                    created_at: now,
+                    embedding_model: engine.active_model_name().to_string(),
+                    model_version: engine.active_model_version().to_string(),
+                },
+            ])
+            .await
+            .expect("insert chunks");
+
+        let retriever = DocumentRetriever::new(store);
+        let domain_registry = Arc::new(
+            ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")
+                .expect("domains.json"),
+        );
+        let style_registry = Arc::new(
+            ScenarioStyleRegistry::load_from_file("config/scenario/styles.json", "prompts/styles")
+                .expect("styles.json"),
+        );
+        let egress_guard = Arc::new(
+            ScenarioEgressGuard::load_from_file("config/scenario/egress.json")
+                .expect("egress.json"),
+        );
+        let router = ScenarioModeRouter::new(
+            domain_registry,
+            style_registry,
+            egress_guard,
+            "prompts/styles".to_string(),
+        );
+
+        let config_handle = Arc::new(ConfigHandle::new(UnifiedConfig::default()));
+        let ory_engine = Arc::new(tokio::sync::Mutex::new(OryEngine::new()));
+        let orchestrator =
+            PipelineOrchestrator::build(Arc::new(DashMap::new()), config_handle, ory_engine);
+
+        // Regular mode + deep_blueprint against Cloud RAG
+        let resp = router
+            .handle_ask(ScenarioAskInput {
+                tenant_id: "default",
+                app_mode: "regular",
+                domain_key: None,
+                style_key: Some("detailed"),
+                geography: None,
+                question: "Compare Q3 2025 enterprise revenue vs FY2024 baseline",
+                user_id: "u_bp",
+                user_business_type: "finance",
+                compression_mode: Some("deep_blueprint"),
+                retriever: &retriever,
+                orchestrator: Some(&orchestrator),
+                data_source: ScenarioDataSource::Cloud,
+                detail_level: None,
+                document_ids: None,
+                continuation: None,
+            })
+            .await
+            .expect("regular deep blueprint");
+
+        assert!(!resp.is_empty_knowledge);
+        assert!(resp
+            .output_text
+            .contains("### Grounding Context (Compressed Fact Matrix)"));
+        assert!(resp.output_text.contains("### Execution Phases"));
+        assert!(resp
+            .output_text
+            .contains("### Validation & Success Criteria"));
+        assert!(!resp.output_text.contains("Office catering menu"));
+
+        let ps = resp.prompt_sections.as_ref().expect("prompt_sections");
+        assert!(ps.is_deep_blueprint);
+        assert!(ps
+            .blueprint_phases
+            .as_deref()
+            .is_some_and(|p| p.contains("### Execution Phases")));
+
+        let diag = resp.query_diagnostics.as_ref().expect("query_diagnostics");
+        assert!(diag.detected_periods.iter().any(|p| p == "Q3 2025"));
+        assert!(diag.detected_periods.iter().any(|p| p == "FY2024"));
+        assert!(!diag.extracted_terms.is_empty());
+        assert_eq!(diag.subqueries.len(), 2);
+        assert_eq!(diag.active_doc_count, 1);
+        assert_eq!(diag.superseded_doc_count, 1);
+        let bp_sum = diag.blueprint_summary.as_ref().expect("blueprint_summary");
+        assert!(bp_sum.phase_count >= 1);
+        assert_eq!(bp_sum.phases.len(), bp_sum.phase_count);
+
+        // Verify extract_deep_blueprint_meta synthesizes 3 canonical phases when execution_phases is empty
+        let empty_phase_resp = crate::types::OrchestratorResponse::Aggressive(
+            crate::npae::schema::types::StructuredPromptResponse {
+                schema_version: "1.0".into(),
+                request_id: "req_1".into(),
+                optimized_prompt: "# ROLE:\nAnalyst\n# CONSTRAINTS:\n- cite [F#]".into(),
+                token_original: 10,
+                token_final: 20,
+                token_saved: 0,
+                compression: crate::npae::schema::types::CompressionMeta {
+                    original_tokens: 10,
+                    compressed_tokens: 8,
+                    compression_ratio: 0.8,
+                    stage_metrics: crate::npae::compression::types::StageMetrics {
+                        stage1_ms: 0,
+                        stage2_ms: 0,
+                        stage3_ms: 0,
+                    },
+                },
+                structured_prompt: crate::npae::schema::types::StructuredPrompt {
+                    role: crate::npae::schema::types::PromptRole {
+                        primary: "Financial Analyst".into(),
+                        secondary: Some("SaaS".into()),
+                        expertise_domains: vec![],
+                        persona_constraints: vec![],
+                        persona_anchor: String::new(),
+                    },
+                    objective: None,
+                    context: crate::npae::schema::types::PromptContext {
+                        domain: "finance".into(),
+                        description: String::new(),
+                        background: String::new(),
+                        user_knowledge_level: String::new(),
+                        audience: String::new(),
+                        temporal_scope: String::new(),
+                        intent_vector: vec![],
+                        assumptions: vec![],
+                    },
+                    constraints: crate::npae::schema::types::PromptConstraints {
+                        output_format: String::new(),
+                        length_bound: crate::npae::schema::types::LengthBound { min: 10, max: 500 },
+                        forbidden_topics: vec![],
+                        required_inclusions: vec![],
+                        tone: String::new(),
+                    },
+                    hallucination_guard: crate::npae::schema::types::HallucinationGuardConfig {
+                        self_critique_enabled: true,
+                        confidence_threshold: 0.8,
+                        contradiction_check: true,
+                        claim_verification_rules: vec![],
+                        uncertainty_markers: vec![],
+                    },
+                    output_spec: None,
+                    execution_phases: vec![],
+                    validation_steps: vec![],
+                    success_criteria: vec![],
+                    constraints_meta: None,
+                    dynamic_instruction: String::new(),
+                },
+                ambiguity_analysis: crate::npae::schema::types::AmbiguityAnalysis {
+                    score: 0.0,
+                    threshold: 0.5,
+                    triggered: false,
+                    gap_zones: vec![],
+                },
+                clarifying_questions: vec![],
+                confidence_score: 0.9,
+                processing_metadata: crate::npae::schema::types::ProcessingMeta {
+                    pipeline_duration_ms: 1,
+                    aggressive_mode_ms: 1,
+                    model_version: "1.0".into(),
+                },
+                scoring_result: Default::default(),
+                hallucination_report: None,
+                grounding_facts: vec![],
+                continuation: None,
+            },
+        );
+        let fallback_bp = extract_deep_blueprint_meta(&empty_phase_resp, "Check ARR");
+        assert!(fallback_bp.is_deep_blueprint);
+        assert_eq!(fallback_bp.phases.len(), 3);
+        assert_eq!(fallback_bp.phases[0].name, "Evidence Audit & Grounding");
+        assert_eq!(
+            fallback_bp.phases[1].name,
+            "Structured Analysis & Synthesis"
+        );
+        assert_eq!(fallback_bp.phases[2].name, "Verification & Gap Check");
+        assert_eq!(fallback_bp.constraints, vec!["- cite [F#]".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_multi_hop_gap_closing_retrieval_and_tenant_isolation() {
+        use crate::npae::aggressive::config::{ConfigHandle, UnifiedConfig};
+        use crate::npae::ory::OryEngine;
+        use crate::pipeline::orchestrator::PipelineOrchestrator;
+        use crate::rag::embeddings::EmbeddingEngine;
+        use crate::rag::types::{
+            ChunkMetadata as StorageChunkMetadata, DocumentStatus, RagChunk as StorageRagChunk,
+            RagDocument,
+        };
+        use dashmap::DashMap;
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email) VALUES ('u_hop', 'u_hop', 'x', 'hop@test.local'), ('u_other', 'u_other', 'x', 'other@test.local')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert users");
+
+        let store = RagStore::new(pool);
+        let engine = EmbeddingEngine::new();
+        let now = chrono::Utc::now();
+
+        for (doc_id, tenant, user, filename, domain) in [
+            (
+                "doc_hop1",
+                "tenant_alpha",
+                "u_hop",
+                "msa_main.pdf",
+                "legal_docs",
+            ),
+            (
+                "doc_hop2",
+                "tenant_alpha",
+                "u_hop",
+                "msa_schedule.pdf",
+                "legal_docs",
+            ),
+            (
+                "doc_other_tenant",
+                "tenant_beta",
+                "u_other",
+                "beta_msa.pdf",
+                "legal_docs",
+            ),
+            (
+                "doc_wrong_ns",
+                "tenant_alpha",
+                "u_hop",
+                "finance_ledger.pdf",
+                "financial_records",
+            ),
+        ] {
+            store
+                .insert_document_with_tenant(
+                    &RagDocument {
+                        id: doc_id.to_string(),
+                        user_id: user.to_string(),
+                        filename: filename.to_string(),
+                        domain: Some(domain.to_string()),
+                        content_hash: format!("hash_{doc_id}"),
+                        page_count: Some(1),
+                        chunk_count: Some(1),
+                        status: DocumentStatus::Ready,
+                        created_at: now,
+                        updated_at: now,
+                        collection_id: None,
+                        effective_date: None,
+                        version_label: None,
+                        supersedes_document_id: None,
+                    },
+                    tenant,
+                )
+                .await
+                .expect("insert doc");
+        }
+
+        let hop1_txt = "Vendor MSA indemnification obligations cover third-party IP claims from 2024 through 2025.";
+        let hop2_txt = "Governing law jurisdiction is Delaware and aggregate liability cap is limited to $500,000.";
+        let other_tenant_txt =
+            "Governing law jurisdiction is Singapore and aggregate liability cap is $9,999,999.";
+        let wrong_ns_txt = "Governing law jurisdiction audit ledger liability cap is $777,777.";
+
+        let mut chunks_to_insert = Vec::new();
+        for (cid, did, txt) in [
+            ("c_hop1", "doc_hop1", hop1_txt),
+            ("c_hop2", "doc_hop2", hop2_txt),
+            ("c_other", "doc_other_tenant", other_tenant_txt),
+            ("c_wrong", "doc_wrong_ns", wrong_ns_txt),
+        ] {
+            chunks_to_insert.push(StorageRagChunk {
+                id: cid.to_string(),
+                document_id: did.to_string(),
+                chunk_index: 0,
+                content: txt.to_string(),
+                embedding: Some(engine.embed(txt)),
+                metadata: Some(StorageChunkMetadata {
+                    page_number: Some(1),
+                    ..Default::default()
+                }),
+                token_count: Some(14),
+                created_at: now,
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
+            });
+        }
+        store
+            .insert_chunks(&chunks_to_insert)
+            .await
+            .expect("insert chunks");
+
+        let retriever = DocumentRetriever::new(store);
+        let domain_registry = Arc::new(
+            ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")
+                .expect("domains.json"),
+        );
+        let style_registry = Arc::new(
+            ScenarioStyleRegistry::load_from_file("config/scenario/styles.json", "prompts/styles")
+                .expect("styles.json"),
+        );
+        let egress_guard = Arc::new(
+            ScenarioEgressGuard::load_from_file("config/scenario/egress.json")
+                .expect("egress.json"),
+        );
+        let router = ScenarioModeRouter::new(
+            domain_registry,
+            style_registry,
+            egress_guard,
+            "prompts/styles".to_string(),
+        );
+
+        let config_handle = Arc::new(ConfigHandle::new(UnifiedConfig::default()));
+        let ory_engine = Arc::new(tokio::sync::Mutex::new(OryEngine::new()));
+        let orchestrator =
+            PipelineOrchestrator::build(Arc::new(DashMap::new()), config_handle, ory_engine);
+
+        let resp = router
+            .handle_ask(ScenarioAskInput {
+                tenant_id: "tenant_alpha",
+                app_mode: "scenario",
+                domain_key: Some("legal"),
+                style_key: None,
+                geography: None,
+                question: "Summarize vendor MSA indemnification obligations and risk.",
+                user_id: "u_hop",
+                user_business_type: "legal",
+                compression_mode: Some("deep_blueprint"),
+                retriever: &retriever,
+                orchestrator: Some(&orchestrator),
+                data_source: ScenarioDataSource::Cloud,
+                detail_level: None,
+                document_ids: None,
+                continuation: None,
+            })
+            .await
+            .expect("multi-hop scenario ask");
+
+        let diag = resp.query_diagnostics.as_ref().expect("query_diagnostics");
+        assert_eq!(diag.retrieval_hops, 2, "expected 2 retrieval hops");
+        assert!(
+            diag.gaps_closed >= 1,
+            "expected >= 1 gap closed, got {}",
+            diag.gaps_closed
+        );
+        assert!(resp.output_text.contains("Delaware"));
+        assert!(resp.output_text.contains("$500,000"));
+        // Strict tenant and namespace isolation
+        assert!(!resp.output_text.contains("Singapore"));
+        assert!(!resp.output_text.contains("$9,999,999"));
+        assert!(!resp.output_text.contains("$777,777"));
+        // Deep Blueprint surfaces Pre-computed Deterministic Findings from TemporalTimelineTool
+        assert!(
+            resp.output_text.contains("Pre-computed Deterministic Findings"),
+            "expected Deep Blueprint validation checks to surface Pre-computed Deterministic Findings"
+        );
+    }
+
+    #[test]
+    fn test_build_gap_followup_query_bounded_length() {
+        let gaps = vec![
+            GapFinding {
+                rule_id: "jurisdiction_check".to_string(),
+                message: "Jurisdiction or governing territory not specified".to_string(),
+                severity: GapSeverity::Medium,
+            },
+            GapFinding {
+                rule_id: "liability_cap".to_string(),
+                message: "Financial bounds or liability cap parameters not specified for contractual/damages analysis".to_string(),
+                severity: GapSeverity::High,
+            },
+        ];
+        let long_q = "Compare vendor MSA indemnification obligations and cross-border breach remedies across enterprise contracts ".repeat(4);
+        let followup = build_gap_followup_query(&long_q, &gaps);
+        assert!(!followup.is_empty());
+        assert!(followup.chars().count() <= 256);
+        assert!(followup.contains("liability"));
+        assert!(followup.contains("jurisdiction"));
     }
 }

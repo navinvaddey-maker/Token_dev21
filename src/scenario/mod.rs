@@ -11,8 +11,10 @@ pub mod router;
 
 pub use guards::{ScenarioEgressGuard, ScenarioNamespaceGuard};
 pub use pipeline::{
-    ScenarioEvidenceItem, ScenarioGapCheck, ScenarioParser, ScenarioPromptSections,
-    ScenarioResponse, ScenarioToolExecutor, ScenarioToolRouter,
+    BlueprintPhaseItem, BlueprintSummary, DeepBlueprintMeta, NumericReconcilerTool,
+    QueryDiagnostics, ScenarioEvidenceItem, ScenarioGapCheck, ScenarioParser,
+    ScenarioPromptSections, ScenarioResponse, ScenarioToolExecutor, ScenarioToolRouter,
+    TemporalTimelineTool,
 };
 pub use prompt_builder::{
     classify_query_complexity, BuiltScenarioPrompt, DetailLevelOverride, ExecutedToolResult,

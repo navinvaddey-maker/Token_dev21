@@ -866,6 +866,8 @@
                                         </div>
                                     </div>
 
+                                    <div id="scenario-query-xray" class="query-xray-bar" style="display: none;" role="region" aria-label="Query Analysis X-Ray"></div>
+
                                     <!-- Evidence & Conflicts FIRST -->
                                     <div id="scenario-conflicts-box" style="margin-bottom: 0.85rem; display: none; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid var(--danger, #e11d48); background: rgba(225, 29, 72, 0.08);">
                                         <div class="conflicts-header-row">
@@ -875,7 +877,8 @@
                                         <ul id="scenario-conflicts-list" style="display: none; margin: 0.45rem 0 0; padding-left: 1.25rem; font-size: 0.82rem; color: var(--body-text);"></ul>
                                     </div>
 
-                                    <div id="scenario-citations-box" style="margin-bottom: 0.9rem; display: none;">
+                                    <div class="ask-workbench-grid">
+                                        <div id="scenario-citations-box" style="margin-bottom: 0.9rem; display: none;">
                                         <div class="section-label">Retrieved Evidence Cards &amp; Citations</div>
                                         <div id="scenario-evidence-toolbar" class="evidence-toolbar" style="display: none;">
                                             <span id="scenario-evidence-summary" class="evidence-summary">0 of 0 facts selected &middot; ~0 tokens</span>
@@ -904,6 +907,7 @@
                                             </div>
                                         </div>
                                         <div id="ask-mode-hint" class="helper-text" style="margin-bottom: 0.65rem;">Standard: verbatim [F#] passages — best for quick answers &amp; exact quotes.</div>
+                                        <div id="scenario-blueprint-checklist" class="blueprint-checklist" style="display: none;" aria-live="polite"></div>
 
                                         <div id="scenario-section-toggles" class="section-toggle-row" role="group" aria-label="Prompt sections and privacy controls">
                                             <label class="section-toggle-pill">
@@ -1117,6 +1121,10 @@
                 Check</button>
             <div id="verify-result-box" class="output-box"
                 style="display:none;margin-top:0.75rem;max-height:14rem;overflow:auto;font-family:'Inter',sans-serif;"></div>
+            <div id="verify-repair-box" style="display: none; margin-top: 0.75rem;">
+                <button type="button" id="verify-repair-btn" class="tc-compress-btn" data-action="generateVerifyRepairPrompt" style="width: 100%; margin-bottom: 0.5rem;">Generate &amp; Copy Grounded Repair Prompt</button>
+                <pre id="verify-repair-output" class="tc-output" style="display: none; max-height: 220px; overflow: auto; font-size: 0.78rem;"></pre>
+            </div>
         </div>
     </dialog>
 
