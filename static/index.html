@@ -125,14 +125,25 @@
                         title="Toggle Light/Dark Theme" aria-label="Switch to Dark Theme"></button>
                     <button type="button" class="icon-btn-header oryx-icon" id="btn-custom-skin" data-icon="palette" title="Customize Skin"
                         aria-label="Customize Skin"></button>
-                    <a href="/about.html" id="about-link" class="btn-ghost toolbar-admin-link"
-                        style="text-decoration: none;">About</a>
-                    <a href="/admin.html" id="admin-link" class="btn-ghost toolbar-admin-link"
-                        style="display: none; text-decoration: none;">Admin</a>
-                    <div class="toolbar-user-group">
-                        <span class="user-info toolbar-user-status" id="user-status-text"><strong id="display-username">Zero-Auth Sandbox</strong></span>
-                        <button type="button" class="toolbar-account-btn" id="auth-toggle-btn"
-                            data-action="toggleAuthSection">Sign In</button>
+                    <div class="profile-menu-wrap" id="profile-menu-wrap">
+                        <button type="button" class="profile-menu-pill" id="profile-menu-btn"
+                            data-action="toggleProfileMenu" aria-haspopup="menu" aria-expanded="false"
+                            aria-controls="profile-menu-dropdown">
+                            <span id="profile-pill-label">Account</span>
+                            <span class="profile-pill-chevron" aria-hidden="true">▾</span>
+                        </button>
+                        <div class="profile-menu-dropdown" id="profile-menu-dropdown" role="menu"
+                            aria-labelledby="profile-menu-btn" hidden>
+                            <div class="profile-menu-status" role="none">
+                                <span class="user-info profile-menu-status-text" id="user-status-text"><strong id="display-username">Zero-Auth Sandbox</strong></span>
+                            </div>
+                            <a href="/about.html" id="about-link" class="profile-menu-item" role="menuitem">About</a>
+                            <a href="/admin.html" id="admin-link" class="profile-menu-item" role="menuitem"
+                                style="display: none;">Admin</a>
+                            <div class="profile-menu-divider" role="separator"></div>
+                            <button type="button" class="profile-menu-item profile-menu-auth-btn" id="auth-toggle-btn"
+                                role="menuitem" data-action="toggleAuthSection">Sign In</button>
+                        </div>
                     </div>
                 </div>
             </div>

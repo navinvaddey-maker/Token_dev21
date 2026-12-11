@@ -367,7 +367,7 @@ function showMainSection() {
 
     if (isAdminUser()) {
         const adminLink = document.getElementById('admin-link');
-        if (adminLink) adminLink.style.display = 'inline-flex';
+        if (adminLink) adminLink.style.display = 'flex';
     } else {
         const adminLink = document.getElementById('admin-link');
         if (adminLink) adminLink.style.display = 'none';
@@ -511,8 +511,10 @@ function updateUserBar() {
     const toggleBtn = document.getElementById('auth-toggle-btn');
     const adminLink = document.getElementById('admin-link');
     const sandboxBadge = document.getElementById('sandbox-badge');
+    const pillLabel = document.getElementById('profile-pill-label');
 
     if (State.token && State.username) {
+        if (pillLabel) pillLabel.textContent = State.username;
         if (statusText) statusText.innerHTML = `Signed in as <strong id="display-username">${escapeHtml(State.username)}</strong>`;
         if (toggleBtn) toggleBtn.textContent = 'Sign Out';
         if (sandboxBadge) {
@@ -520,10 +522,11 @@ function updateUserBar() {
             sandboxBadge.classList.add('authenticated');
         }
         if (adminLink) {
-            adminLink.style.display = isAdminUser() ? 'inline-flex' : 'none';
+            adminLink.style.display = isAdminUser() ? 'flex' : 'none';
         }
     } else {
         const remaining = Math.max(0, GUEST_MAX_USES - getGuestUses());
+        if (pillLabel) pillLabel.textContent = 'Account';
         if (statusText) statusText.innerHTML = `<strong id="display-username">Trial (${remaining}/${GUEST_MAX_USES} left)</strong>`;
         if (toggleBtn) toggleBtn.textContent = 'Sign In';
         if (sandboxBadge) {
@@ -535,6 +538,39 @@ function updateUserBar() {
 
     syncModeAvailability();
     syncGuestFeatureAccess();
+}
+
+/**
+ * Toggles the top-right header profile dropdown menu visibility and ARIA state.
+ */
+function toggleProfileMenu() {
+    const dropdown = document.getElementById('profile-menu-dropdown');
+    const trigger = document.getElementById('profile-menu-btn');
+    if (!dropdown || !trigger) return;
+    const isOpen = !dropdown.hasAttribute('hidden');
+    if (isOpen) {
+        dropdown.setAttribute('hidden', '');
+        trigger.setAttribute('aria-expanded', 'false');
+    } else {
+        dropdown.removeAttribute('hidden');
+        trigger.setAttribute('aria-expanded', 'true');
+    }
+}
+
+/**
+ * Closes the top-right header profile dropdown menu and resets ARIA state.
+ *
+ * @param {boolean} [restoreFocus=false] - Whether to return focus to `#profile-menu-btn`.
+ */
+function closeProfileMenu(restoreFocus = false) {
+    const dropdown = document.getElementById('profile-menu-dropdown');
+    const trigger = document.getElementById('profile-menu-btn');
+    const wasOpen = dropdown && !dropdown.hasAttribute('hidden');
+    if (dropdown) dropdown.setAttribute('hidden', '');
+    if (trigger) {
+        trigger.setAttribute('aria-expanded', 'false');
+        if (restoreFocus && wasOpen) trigger.focus();
+    }
 }
 
 /**
@@ -564,6 +600,7 @@ function closeAuthSection() {
  * Toggles auth dialog or initiates sign-out.
  */
 function toggleAuthSection() {
+    closeProfileMenu();
     if (State.token) {
         logout();
         return;
@@ -4410,6 +4447,7 @@ function initStudioCommandPalette() {
                 inspector.open = false;
                 syncInspectorAriaExpanded();
             }
+            closeProfileMenu(true);
         }
     });
 
@@ -4438,6 +4476,7 @@ function initStudioDeclarativeEvents() {
         openStudioCommandPalette: () => openStudioCommandPalette(),
         closeStudioCommandPalette: () => closeStudioCommandPalette(),
         toggleTheme: () => toggleTheme(),
+        toggleProfileMenu: () => toggleProfileMenu(),
         closeAuthSection: () => closeAuthSection(),
         switchAuthTab: (arg) => switchAuthTab(arg),
         toggleAuthSection: () => toggleAuthSection(),
@@ -4522,6 +4561,9 @@ function initStudioDeclarativeEvents() {
     };
 
     document.addEventListener('click', (e) => {
+        if (!e.target.closest('#profile-menu-wrap')) {
+            closeProfileMenu();
+        }
         const el = e.target.closest('[data-action]');
         if (!el) return;
         const action = el.getAttribute('data-action');
