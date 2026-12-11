@@ -10,6 +10,7 @@
     <link rel="apple-touch-icon" href="logo.png?v=20261127">
     <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx3">
     <link rel="stylesheet" href="admin.css?v=20261203-oryx3">
+    <link rel="stylesheet" href="market.css?v=20261212-mkt1">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -34,6 +35,7 @@
             <li data-section="feedback"><a href="#">Feedback Signals</a></li>
             <li data-section="rag"><a href="#" class="oryx-icon-start" data-icon="book">RAG Knowledge Base</a></li>
             <li data-section="ask"><a href="#" class="oryx-icon-start" data-icon="message">Ask (RAG)</a></li>
+            <li data-section="market"><a href="#">Market Strategy</a></li>
         </ul>
         <div class="sidebar-footer">
             <a href="/" class="back-studio-link">← Back to Studio</a>
@@ -402,6 +404,10 @@
             </div>
         </section>
 
+        <section id="market-section">
+            <div id="market-workspace-root"></div>
+        </section>
+
     </main>
 
     <!-- Modals -->
@@ -434,6 +440,7 @@
     </div>
 
     <script src="oryx_dom_utils.js?v=20261203-oryx3"></script>
+    <script src="market_workspace.js?v=20261212-mkt1"></script>
     <script src="admin.js?v=20261203-oryx3"></script>
 </body>
 </html>

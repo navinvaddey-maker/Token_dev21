@@ -138,3 +138,95 @@ pub(crate) async fn admin_get_error_metrics(
     let metrics = domain::admin_get_error_metrics(&state.pool, &auth.tenant_id).await?;
     Ok((StatusCode::OK, Json(metrics)).into_response())
 }
+
+/// Optional query filter for selecting a dated market analysis report (`YYYY-MM-DD`).
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct MarketReportQuery {
+    date: Option<String>,
+}
+
+/// Lists all valid `reports/market-analysis-YYYY-MM-DD.md` files via `GET /api/admin/market/reports`.
+pub(crate) async fn admin_market_reports(
+    Extension(_auth): Extension<AuthContext>,
+) -> Result<axum::response::Response, AppError> {
+    let reports = domain::admin_list_market_reports().await?;
+    Ok((StatusCode::OK, Json(reports)).into_response())
+}
+
+/// Loads the active market analysis report, live telemetry audit, and tenant-scoped team tasks
+/// via `GET /api/admin/market/report`.
+pub(crate) async fn admin_market_report_detail(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(params): Query<MarketReportQuery>,
+) -> Result<axum::response::Response, AppError> {
+    let payload = domain::admin_get_market_workspace_scoped(
+        &state.pool,
+        &auth.tenant_id,
+        params.date.as_deref(),
+        &auth.user_id,
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(payload)).into_response())
+}
+
+/// Runs a fresh live server-side telemetry and codebase readiness audit via `POST /api/admin/market/run-audit`.
+pub(crate) async fn admin_market_run_audit(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(params): Query<MarketReportQuery>,
+) -> Result<axum::response::Response, AppError> {
+    let payload = domain::admin_get_market_workspace_scoped(
+        &state.pool,
+        &auth.tenant_id,
+        params.date.as_deref(),
+        &auth.user_id,
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(payload)).into_response())
+}
+
+/// Lists tenant-scoped market execution tasks via `GET /api/admin/market/tasks`.
+pub(crate) async fn admin_market_list_tasks(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(params): Query<MarketReportQuery>,
+) -> Result<axum::response::Response, AppError> {
+    let date = params
+        .date
+        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+    let tasks =
+        domain::admin_list_market_tasks_scoped(&state.pool, &auth.tenant_id, &date, &auth.user_id)
+            .await?;
+    Ok((StatusCode::OK, Json(tasks)).into_response())
+}
+
+/// Creates a custom tenant-scoped team work item via `POST /api/admin/market/tasks`.
+pub(crate) async fn admin_market_create_task(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(req): Json<domain::CreateMarketTaskRequest>,
+) -> Result<axum::response::Response, AppError> {
+    let created =
+        domain::admin_create_market_task_scoped(&state.pool, &auth.tenant_id, req, &auth.user_id)
+            .await?;
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+/// Updates a tenant-scoped team work item via `PUT /api/admin/market/tasks/:id`.
+pub(crate) async fn admin_market_update_task(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Json(patch): Json<crate::data::UpdateMarketWorkItemPatch>,
+) -> Result<axum::response::Response, AppError> {
+    let updated = domain::admin_update_market_task_scoped(
+        &state.pool,
+        &auth.tenant_id,
+        &id,
+        patch,
+        &auth.user_id,
+    )
+    .await?;
+    Ok((StatusCode::OK, Json(updated)).into_response())
+}

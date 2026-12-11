@@ -8,6 +8,7 @@ pub mod auth;
 pub mod compress;
 pub mod continuation;
 pub mod history;
+pub mod market;
 
 pub use admin::{
     admin_delete_user, admin_get_compression_analytics, admin_get_error_metrics,
@@ -27,6 +28,11 @@ pub use continuation::list_recent_ledgers_scoped;
 pub use history::{
     get_dev_config, get_history_record, get_history_record_scoped, get_stats, get_stats_scoped,
     list_history, list_history_scoped, record_explicit_feedback, record_explicit_feedback_scoped,
+};
+pub use market::{
+    admin_create_market_task_scoped, admin_get_market_workspace_scoped, admin_list_market_reports,
+    admin_list_market_tasks_scoped, admin_update_market_task_scoped, CreateMarketTaskRequest,
+    LiveAuditSnapshot, MarketReportSummary, MarketWorkspacePayload, ReadinessCheck,
 };
 
 #[cfg(test)]

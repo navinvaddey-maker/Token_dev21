@@ -305,8 +305,9 @@ async fn main() -> anyhow::Result<()> {
     let api_router = token_compress_engine::api::router(state);
 
     let app = api_router
-        // ARCH: ARCHITECTURE.md §2 — /about serves the static About Us page under security_headers_middleware.
+        // ARCH: ARCHITECTURE.md §2 — /about and /admin/market serve dedicated static pages under security_headers_middleware.
         .route_service("/about", ServeFile::new("static/about.html"))
+        .route_service("/admin/market", ServeFile::new("static/market.html"))
         .nest_service("/", ServeDir::new("static"))
         .layer(build_cors_layer())
         .layer(middleware::from_fn(security_headers_middleware));

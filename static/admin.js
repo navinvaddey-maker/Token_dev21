@@ -329,6 +329,8 @@ function switchSection(sectionId) {
         document.getElementById('section-title').textContent = 'Ask (RAG)';
     } else if (sectionId === 'feedback') {
         document.getElementById('section-title').textContent = 'Feedback Signals';
+    } else if (sectionId === 'market') {
+        document.getElementById('section-title').textContent = 'Market Strategy & Team Execution';
     } else {
         document.getElementById('section-title').textContent = sectionId.charAt(0).toUpperCase() + sectionId.slice(1);
     }
@@ -339,6 +341,22 @@ function switchSection(sectionId) {
     else if (sectionId === 'history') loadHistory();
     else if (sectionId === 'feedback') loadFeedback();
     else if (sectionId === 'rag') loadRag();
+    else if (sectionId === 'market') loadMarketWorkspace();
+}
+
+let marketWorkspaceInstance = null;
+
+async function loadMarketWorkspace() {
+    try {
+        const root = document.getElementById('market-workspace-root');
+        if (!root || typeof globalThis.OryxMarketWorkspace === 'undefined') return;
+        if (!marketWorkspaceInstance) {
+            marketWorkspaceInstance = new globalThis.OryxMarketWorkspace(root, { standalone: false });
+        }
+        await marketWorkspaceInstance.init();
+    } catch (err) {
+        console.error('[Admin] Failed to initialize Market Strategy workspace:', err);
+    }
 }
 
 // ── Data Fetching ──────────────────────────────────────────────────────────

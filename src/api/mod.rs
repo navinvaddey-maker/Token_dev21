@@ -129,6 +129,26 @@ fn build_admin_routes(state: &AppState, user_limiter: RateLimiter) -> Router<App
             "/api/admin/rag/documents/:id",
             delete(rag::admin_rag_delete_document),
         )
+        .route(
+            "/api/admin/market/reports",
+            get(admin::admin_market_reports),
+        )
+        .route(
+            "/api/admin/market/report",
+            get(admin::admin_market_report_detail),
+        )
+        .route(
+            "/api/admin/market/run-audit",
+            post(admin::admin_market_run_audit),
+        )
+        .route(
+            "/api/admin/market/tasks",
+            get(admin::admin_market_list_tasks).post(admin::admin_market_create_task),
+        )
+        .route(
+            "/api/admin/market/tasks/:id",
+            put(admin::admin_market_update_task),
+        )
         .merge(admin_rag_upload_route)
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
