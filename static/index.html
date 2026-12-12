@@ -16,7 +16,7 @@
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap"
         rel="stylesheet" />
     <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx4" />
-    <link rel="stylesheet" href="styles/studio.css?v=20261212-skin1" />
+    <link rel="stylesheet" href="styles/studio.css?v=20261212-skin2" />
     <style>
         /* Critical-path desktop container & responsive breakpoints */
         .glass-card {
@@ -129,13 +129,27 @@
                         <button type="button" class="profile-menu-pill" id="profile-menu-btn"
                             data-action="toggleProfileMenu" aria-haspopup="menu" aria-expanded="false"
                             aria-controls="profile-menu-dropdown">
+                            <span class="profile-avatar-badge" id="profile-pill-avatar" aria-hidden="true">
+                                <span class="profile-avatar-initials" id="profile-pill-initials">G</span>
+                                <span class="profile-presence-dot" id="profile-presence-dot"></span>
+                            </span>
                             <span id="profile-pill-label">Account</span>
                             <span class="profile-pill-chevron" aria-hidden="true">▾</span>
                         </button>
                         <div class="profile-menu-dropdown" id="profile-menu-dropdown" role="menu"
                             aria-labelledby="profile-menu-btn" hidden>
-                            <div class="profile-menu-status" role="none">
-                                <span class="user-info profile-menu-status-text" id="user-status-text"><strong id="display-username">Zero-Auth Sandbox</strong></span>
+                            <div class="profile-menu-status profile-identity-card" id="profile-identity-card" role="none">
+                                <span class="profile-avatar-badge profile-avatar-lg" id="profile-card-avatar" aria-hidden="true">
+                                    <span class="profile-avatar-initials" id="profile-card-initials">G</span>
+                                    <span class="profile-presence-dot" id="profile-card-presence-dot"></span>
+                                </span>
+                                <div class="profile-identity-meta" id="user-status-text">
+                                    <div class="profile-identity-row">
+                                        <strong id="display-username" class="profile-identity-name">Guest Workspace</strong>
+                                        <span id="profile-role-badge" class="profile-role-badge">Trial</span>
+                                    </div>
+                                    <span id="profile-identity-subline" class="profile-identity-subline">Zero-Auth Sandbox</span>
+                                </div>
                             </div>
                             <a href="/about.html" id="about-link" class="profile-menu-item" role="menuitem">About</a>
                             <a href="/admin.html" id="admin-link" class="profile-menu-item" role="menuitem"
@@ -1253,7 +1267,7 @@
     <script src="mock_api.js?v=20261203-oryx4"></script>
     <script src="local_vault.js?v=20261204-ask3"></script>
     <script src="rag_workspace.js?v=20261204-ask3"></script>
-    <script src="app.js?v=20261212-skin1"></script>
+    <script src="app.js?v=20261212-skin2"></script>
 </body>
 
 </html>

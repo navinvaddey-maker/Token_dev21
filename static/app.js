@@ -504,18 +504,77 @@ function syncGuestFeatureAccess() {
 }
 
 /**
- * Updates the user bar display based on authentication status.
+ * Derives 1–2 uppercase monogram initials from a username or display name.
+ *
+ * // ARCH: ARCHITECTURE.md §2 — Presentation Layer (Profile Identity Card & Header Monogram).
+ *
+ * @param {string} name - Raw username or display name.
+ * @returns {string} 1 or 2 uppercase alphanumeric characters (fallback 'U').
+ */
+function getUserInitials(name) {
+    try {
+        const cleaned = String(name ?? '')
+            .trim()
+            .replace(/^[^a-zA-Z0-9]+/, '');
+        if (!cleaned) return 'U';
+        const parts = cleaned
+            .split(/[\s._@-]+/)
+            .map(part => part.replace(/^[^a-zA-Z0-9]+/, ''))
+            .filter(Boolean);
+        if (parts.length >= 2) {
+            return (parts[0][0] + parts[1][0]).toUpperCase();
+        }
+        const single = parts[0] || cleaned;
+        return single[0] ? single[0].toUpperCase() : 'U';
+    } catch (_err) {
+        return 'U';
+    }
+}
+
+/**
+ * Updates the user bar display, monogram avatar, and Identity Card based on authentication status.
+ * Uses strict DOM textContent / createTextNode updates (zero innerHTML).
  */
 function updateUserBar() {
-    const statusText = document.getElementById('user-status-text');
     const toggleBtn = document.getElementById('auth-toggle-btn');
     const adminLink = document.getElementById('admin-link');
     const sandboxBadge = document.getElementById('sandbox-badge');
     const pillLabel = document.getElementById('profile-pill-label');
+    const pillAvatar = document.getElementById('profile-pill-avatar');
+    const pillInitials = document.getElementById('profile-pill-initials');
+    const cardAvatar = document.getElementById('profile-card-avatar');
+    const cardInitials = document.getElementById('profile-card-initials');
+    const displayUsername = document.getElementById('display-username');
+    const roleBadge = document.getElementById('profile-role-badge');
+    const subline = document.getElementById('profile-identity-subline');
 
     if (State.token && State.username) {
+        const initials = getUserInitials(State.username);
         if (pillLabel) pillLabel.textContent = State.username;
-        if (statusText) statusText.innerHTML = `Signed in as <strong id="display-username">${escapeHtml(State.username)}</strong>`;
+        if (pillInitials) pillInitials.textContent = initials;
+        if (cardInitials) cardInitials.textContent = initials;
+        if (pillAvatar) pillAvatar.classList.add('is-authenticated');
+        if (cardAvatar) cardAvatar.classList.add('is-authenticated');
+        if (displayUsername) displayUsername.textContent = State.username;
+        if (roleBadge) {
+            roleBadge.textContent = isAdminUser() ? 'Admin' : 'Member';
+            roleBadge.classList.add('is-authenticated');
+        }
+        if (subline) {
+            const rawBiz = typeof State.businessType === 'string' ? State.businessType.trim() : '';
+            const biz = rawBiz && !/^(general|none)$/i.test(rawBiz) ? rawBiz : '';
+            const dot = document.createElement('span');
+            dot.className = 'profile-subline-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            const labelNode = document.createTextNode(biz ? `Active Workspace · ${biz}` : 'Active Workspace');
+            if (typeof subline.replaceChildren === 'function') {
+                subline.replaceChildren(dot, labelNode);
+            } else {
+                subline.textContent = '';
+                subline.appendChild(dot);
+                subline.appendChild(labelNode);
+            }
+        }
         if (toggleBtn) toggleBtn.textContent = 'Sign Out';
         if (sandboxBadge) {
             sandboxBadge.textContent = '● Live Engine';
@@ -527,7 +586,16 @@ function updateUserBar() {
     } else {
         const remaining = Math.max(0, GUEST_MAX_USES - getGuestUses());
         if (pillLabel) pillLabel.textContent = 'Account';
-        if (statusText) statusText.innerHTML = `<strong id="display-username">Trial (${remaining}/${GUEST_MAX_USES} left)</strong>`;
+        if (pillInitials) pillInitials.textContent = 'G';
+        if (cardInitials) cardInitials.textContent = 'G';
+        if (pillAvatar) pillAvatar.classList.remove('is-authenticated');
+        if (cardAvatar) cardAvatar.classList.remove('is-authenticated');
+        if (displayUsername) displayUsername.textContent = 'Guest Workspace';
+        if (roleBadge) {
+            roleBadge.textContent = 'Trial';
+            roleBadge.classList.remove('is-authenticated');
+        }
+        if (subline) subline.textContent = `${remaining} of ${GUEST_MAX_USES} runs left`;
         if (toggleBtn) toggleBtn.textContent = 'Sign In';
         if (sandboxBadge) {
             sandboxBadge.textContent = `● Trial (${remaining}/${GUEST_MAX_USES})`;
@@ -7235,6 +7303,7 @@ if (typeof window !== 'undefined') {
     window.logout = logout;
     window.showMainSection = showMainSection;
     window.updateUserBar = updateUserBar;
+    window.getUserInitials = getUserInitials;
     window.openAuthModal = openAuthModal;
     window.closeAuthSection = closeAuthSection;
     window.toggleAuthSection = toggleAuthSection;
@@ -7343,6 +7412,7 @@ if (typeof globalThis !== 'undefined') {
     globalThis.logout = logout;
     globalThis.showMainSection = showMainSection;
     globalThis.updateUserBar = updateUserBar;
+    globalThis.getUserInitials = getUserInitials;
     globalThis.openAuthModal = openAuthModal;
     globalThis.closeAuthSection = closeAuthSection;
     globalThis.toggleAuthSection = toggleAuthSection;

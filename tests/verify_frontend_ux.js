@@ -4604,6 +4604,103 @@ async function runTestSuite() {
         );
     }
 
+    // =========================================================================
+    // Suite 20: Profile Identity Card & Header Monogram
+    // =========================================================================
+    console.log('\n--- Suite 20: Profile Identity Card & Header Monogram ---');
+    {
+        const prevToken = win.State.token;
+        const prevUsername = win.State.username;
+        const prevRole = win.State.role;
+        const prevBusinessType = win.State.businessType;
+
+        const pillLabel = doc.getElementById('profile-pill-label');
+        const pillAvatar = doc.getElementById('profile-pill-avatar');
+        const pillInitials = doc.getElementById('profile-pill-initials');
+        const cardAvatar = doc.getElementById('profile-card-avatar');
+        const cardInitials = doc.getElementById('profile-card-initials');
+        const displayUsername = doc.getElementById('display-username');
+        const roleBadge = doc.getElementById('profile-role-badge');
+        const subline = doc.getElementById('profile-identity-subline');
+        const statusContainer = doc.getElementById('user-status-text');
+        const adminLink = doc.getElementById('admin-link');
+
+        // 20.1 Guest state
+        win.State.token = null;
+        win.State.username = null;
+        win.State.role = null;
+        win.State.businessType = null;
+        win.updateUserBar();
+
+        assert(
+            pillLabel?.textContent === 'Account' &&
+            pillInitials?.textContent === 'G' &&
+            cardInitials?.textContent === 'G' &&
+            !pillAvatar?.classList.contains('is-authenticated') &&
+            !cardAvatar?.classList.contains('is-authenticated') &&
+            !roleBadge?.classList.contains('is-authenticated') &&
+            displayUsername?.textContent === 'Guest Workspace' &&
+            roleBadge?.textContent === 'Trial' &&
+            (subline?.textContent || '').includes('runs left') &&
+            !(statusContainer?.textContent || '').includes('Signed in as'),
+            'Suite 20.1: Guest state renders Account pill, G monogram, Guest Workspace, Trial badge, and runs left without .is-authenticated'
+        );
+
+        // 20.2 Authenticated Member ('navin vaddey', 'SaaS')
+        win.State.token = 'suite20-member-token';
+        win.State.username = 'navin vaddey';
+        win.State.role = 'user';
+        win.State.businessType = 'SaaS';
+        win.updateUserBar();
+
+        assert(
+            win.getUserInitials('navin vaddey') === 'NV' &&
+            pillLabel?.textContent === 'navin vaddey' &&
+            pillInitials?.textContent === 'NV' &&
+            cardInitials?.textContent === 'NV' &&
+            pillAvatar?.classList.contains('is-authenticated') &&
+            cardAvatar?.classList.contains('is-authenticated') &&
+            roleBadge?.classList.contains('is-authenticated') &&
+            displayUsername?.textContent === 'navin vaddey' &&
+            roleBadge?.textContent === 'Member' &&
+            (subline?.textContent || '').includes('Active Workspace · SaaS') &&
+            subline?.querySelector('.profile-subline-dot') !== null &&
+            !(statusContainer?.textContent || '').includes('Signed in as'),
+            'Suite 20.2: Authenticated member renders NV monogram, .is-authenticated, Member badge, Active Workspace · SaaS, and zero "Signed in as"'
+        );
+
+        // 20.3 Authenticated Admin
+        win.State.role = 'admin';
+        win.updateUserBar();
+        assert(
+            roleBadge?.textContent === 'Admin' &&
+            adminLink?.style.display === 'flex',
+            'Suite 20.3: Authenticated admin renders Admin badge and shows #admin-link'
+        );
+
+        // 20.4 XSS safety with hostile username
+        const hostileName = '<img src=x onerror=alert(1)>';
+        win.State.role = 'user';
+        win.State.username = hostileName;
+        win.State.businessType = '<script>xss</script>';
+        win.updateUserBar();
+        const injectedImgs = doc.getElementById('profile-menu-wrap')?.querySelectorAll('img, script') || [];
+        assert(
+            injectedImgs.length === 0 &&
+            pillLabel?.textContent === hostileName &&
+            displayUsername?.textContent === hostileName &&
+            (subline?.textContent || '').includes('<script>xss</script>'),
+            'Suite 20.4: Hostile username and businessType render strictly as text nodes with zero injected <img> or <script> elements'
+        );
+
+        // Restore original state cleanly
+        win.State.token = prevToken;
+        win.State.username = prevUsername;
+        win.State.role = prevRole;
+        win.State.businessType = prevBusinessType;
+        win.updateUserBar();
+    }
+
     // Final Summary
     console.log('\n======================================================');
     console.log(` Results: ${passed} PASSED | ${failed} FAILED`);
