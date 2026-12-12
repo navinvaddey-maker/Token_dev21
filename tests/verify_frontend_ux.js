@@ -4372,6 +4372,238 @@ async function runTestSuite() {
         );
     }
 
+    // =========================================================================
+    // Suite 19: Customize Skin Option B (Dual-Target HIG Tokens, Live Preview, WCAG Contrast, Reset)
+    // =========================================================================
+    console.log('\n--- Suite 19: Customize Skin Option B ---');
+    {
+        const skinBtn = doc.getElementById('btn-custom-skin');
+        const skinModal = doc.getElementById('skin-modal');
+        const skinCloseBtn = doc.getElementById('skin-modal-close');
+        const skinApplyBtn = doc.getElementById('skin-modal-apply');
+        const skinResetBtn = doc.getElementById('skin-modal-reset');
+        const skinBgSelect = doc.getElementById('skin-bg-type');
+        const skinPrimaryInput = doc.getElementById('skin-primary');
+        const skinHexReadout = doc.getElementById('skin-primary-hex');
+        const skinContrastNote = doc.getElementById('skin-contrast-note');
+        const swatches = Array.from(doc.querySelectorAll('#skin-modal .skin-swatch'));
+
+        // Start from clean Light theme with no saved custom skin
+        win.localStorage.removeItem('na_ui_custom_skin');
+        win.localStorage.setItem('oryx_theme', 'theme-light');
+        win.clearCustomSkinInlineVars();
+        if (doc.body.classList.contains('theme-dark')) {
+            win.toggleTheme();
+        }
+        const initialIsLight = doc.body.classList.contains('theme-light');
+
+        // 19.1 Clicking #btn-custom-skin opens #skin-modal, renders 6 swatches, and syncs inputs
+        skinBtn.click();
+        const modalOpened = skinModal.hasAttribute('open') || skinModal.open === true;
+        const swatchesHaveNoInlineStyle = swatches.every(s => !s.hasAttribute('style') && s.getAttribute('type') === 'button');
+        const syncedToLightBlue =
+            skinBgSelect.value === 'light' &&
+            skinPrimaryInput.value.toLowerCase() === '#007aff' &&
+            skinHexReadout.textContent === '#007AFF' &&
+            swatches[0].getAttribute('aria-pressed') === 'true' &&
+            swatches.slice(1).every(s => s.getAttribute('aria-pressed') === 'false');
+        assert(
+            initialIsLight &&
+            modalOpened &&
+            swatches.length === 6 &&
+            swatchesHaveNoInlineStyle &&
+            syncedToLightBlue &&
+            skinContrastNote !== null &&
+            skinContrastNote.textContent.trim().length > 0,
+            'Suite 19.1: #btn-custom-skin opens #skin-modal, renders 6 style-free .skin-swatch presets, and syncs inputs to active light theme'
+        );
+
+        // 19.2 Live preview updates body inline CSS vars & theme class without writing localStorage; closing reverts cleanly
+        skinBgSelect.value = 'dark';
+        skinBgSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        const roseSwatch = swatches.find(s => s.getAttribute('data-skin-color') === '#E11D48');
+        roseSwatch.click();
+
+        const previewApplied =
+            doc.body.classList.contains('theme-dark') &&
+            doc.documentElement.getAttribute('data-theme') === 'dark' &&
+            doc.body.style.getPropertyValue('--accent-primary').toUpperCase() === '#E11D48' &&
+            doc.documentElement.style.getPropertyValue('--accent-primary').toUpperCase() === '#E11D48' &&
+            roseSwatch.getAttribute('aria-pressed') === 'true' &&
+            skinHexReadout.textContent === '#E11D48' &&
+            win.localStorage.getItem('na_ui_custom_skin') === null;
+
+        skinCloseBtn.click();
+        const modalClosedOnCancel = !skinModal.hasAttribute('open') && !skinModal.open;
+        const revertedCleanly =
+            doc.body.classList.contains('theme-light') &&
+            !doc.body.classList.contains('theme-dark') &&
+            doc.documentElement.getAttribute('data-theme') === 'light' &&
+            doc.body.style.getPropertyValue('--accent-primary') === '' &&
+            doc.documentElement.style.getPropertyValue('--accent-primary') === '';
+        assert(
+            previewApplied && modalClosedOnCancel && revertedCleanly,
+            'Suite 19.2: Live preview updates body/root --accent-primary and theme class without persisting, and #skin-modal-close reverts cleanly'
+        );
+
+        // 19.3 Apply Skin persists na_ui_custom_skin, sets all canonical tokens on both elements, switches theme, and WCAG-adjusts #FFEE00
+        skinBtn.click();
+        skinBgSelect.value = 'light';
+        skinBgSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        skinPrimaryInput.value = '#ffee00';
+        skinPrimaryInput.dispatchEvent(new win.Event('input', { bubbles: true }));
+        const noteShowsAdjustment = skinContrastNote.textContent.includes('Contrast adjusted') && skinContrastNote.classList.contains('is-adjusted');
+        skinApplyBtn.click();
+
+        const persistedRaw = win.localStorage.getItem('na_ui_custom_skin');
+        const persisted = persistedRaw ? JSON.parse(persistedRaw) : null;
+        const adjustedAccentText = doc.body.style.getPropertyValue('--accent-text').toUpperCase();
+        const adjustedTagText = doc.body.style.getPropertyValue('--tag-text').toUpperCase();
+        const wcagRatio = win.contrastRatio(adjustedAccentText, '#F5F5F7');
+        const requiredCssVars = [
+            '--bg-canvas', '--page-bg', '--surface-toolbar', '--glass-bg',
+            '--text-primary', '--head-text', '--text-secondary', '--body-text',
+            '--accent-primary', '--accent-hover', '--accent-tint', '--accent-border',
+            '--accent-glow', '--accent-text', '--btn-grad', '--btn-text',
+            '--inp-focus', '--inp-ring', '--focus-ring', '--prog-fill',
+            '--tag-bg', '--tag-text'
+        ];
+        const allSetOnBoth = requiredCssVars.every(v =>
+            doc.documentElement.style.getPropertyValue(v) !== '' &&
+            doc.body.style.getPropertyValue(v) !== ''
+        );
+        assert(
+            persisted !== null &&
+            persisted.bgType === 'light' &&
+            persisted.primaryColor === '#FFEE00' &&
+            persisted.contrastAdjusted === true &&
+            noteShowsAdjustment &&
+            allSetOnBoth &&
+            doc.body.style.getPropertyValue('--accent-primary').toUpperCase() === '#FFEE00' &&
+            adjustedAccentText !== '#FFEE00' &&
+            adjustedTagText === adjustedAccentText &&
+            wcagRatio >= 4.5,
+            `Suite 19.3: Apply Skin persists na_ui_custom_skin, sets all 22 HIG tokens on root & body, and WCAG-adjusts #FFEE00 text/tags (${adjustedAccentText}, ratio=${wcagRatio.toFixed(2)})`
+        );
+
+        // Apply Dark Obsidian + Emerald and verify theme-dark class sync + Reset Default cleanup
+        skinBtn.click();
+        const emeraldSwatch = swatches.find(s => s.getAttribute('data-skin-color') === '#248A3D');
+        skinBgSelect.value = 'dark';
+        skinBgSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        emeraldSwatch.click();
+        skinApplyBtn.click();
+        const darkApplied =
+            doc.body.classList.contains('theme-dark') &&
+            doc.documentElement.getAttribute('data-theme') === 'dark' &&
+            doc.body.style.getPropertyValue('--accent-primary').toUpperCase() === '#248A3D';
+
+        // 19.4 Reset Default clears na_ui_custom_skin and removes inline vars from both documentElement and body
+        skinBtn.click();
+        skinResetBtn.click();
+        const allClearedAfterReset = requiredCssVars.every(v =>
+            doc.documentElement.style.getPropertyValue(v) === '' &&
+            doc.body.style.getPropertyValue(v) === ''
+        );
+        assert(
+            darkApplied &&
+            win.localStorage.getItem('na_ui_custom_skin') === null &&
+            allClearedAfterReset,
+            'Suite 19.4: Apply Dark switches to theme-dark and Reset Default clears na_ui_custom_skin plus all 22 inline vars on root & body'
+        );
+
+        // 19.5 toggleTheme() clears na_ui_custom_skin and inline vars from both documentElement and body
+        skinBtn.click();
+        skinBgSelect.value = 'dark';
+        skinBgSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        swatches[1].click(); // Indigo #5856D6
+        skinApplyBtn.click();
+        const hadSkinBeforeToggle = win.localStorage.getItem('na_ui_custom_skin') !== null;
+        win.toggleTheme();
+        const allClearedAfterToggle = requiredCssVars.every(v =>
+            doc.documentElement.style.getPropertyValue(v) === '' &&
+            doc.body.style.getPropertyValue(v) === ''
+        );
+        assert(
+            hadSkinBeforeToggle &&
+            win.localStorage.getItem('na_ui_custom_skin') === null &&
+            doc.body.classList.contains('theme-light') &&
+            allClearedAfterToggle,
+            'Suite 19.5: toggleTheme() clears na_ui_custom_skin and removes all 22 inline vars from root & body'
+        );
+
+        // 19.6 Button text contrast (#1D1D1F on #FFEE00 and #D97706) & WCAG-guarded --focus-ring
+        const yellowDerived = win.deriveCustomSkinConfig('light', '#FFEE00');
+        const amberDerived = win.deriveCustomSkinConfig('light', '#D97706');
+        const indigoDerived = win.deriveCustomSkinConfig('dark', '#5856D6');
+        assert(
+            yellowDerived.btnText === '#1D1D1F' &&
+            amberDerived.btnText === '#1D1D1F' &&
+            indigoDerived.btnText === '#FFFFFF' &&
+            win.contrastRatio(yellowDerived.focusRing, '#F5F5F7') >= 3.0 &&
+            win.contrastRatio(yellowDerived.accentText, '#FAFAFC') >= 4.5,
+            `Suite 19.6: --btn-text switches to #1D1D1F on #FFEE00/#D97706, stays #FFFFFF on #5856D6, and --focus-ring (--accent-text) satisfies WCAG 3.0 (4.5) contrast`
+        );
+
+        // 19.7 Backdrop click & cancel event revert preview cleanly; Command Palette opens synced modal
+        win.openStudioCommandPalette();
+        const cmdSkinItem = Array.from(doc.querySelectorAll('#studio-cmd-list .cmd-palette-item'))
+            .find(el => el.textContent.includes('Customize UI Skin'));
+        if (cmdSkinItem) cmdSkinItem.click();
+        const openedViaPalette = skinModal.hasAttribute('open') || skinModal.open === true;
+        skinBgSelect.value = 'dark';
+        skinBgSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        swatches[2].click(); // Violet #AF52DE
+        // Backdrop click directly on <dialog> target reverts preview
+        skinModal.dispatchEvent(new win.MouseEvent('click', { bubbles: true }));
+        const revertedOnBackdrop =
+            !skinModal.hasAttribute('open') &&
+            !skinModal.open &&
+            doc.body.classList.contains('theme-light') &&
+            doc.body.style.getPropertyValue('--accent-primary') === '';
+
+        // cancel event reverts preview too
+        win.openCustomSkinModal();
+        skinBgSelect.value = 'dark';
+        skinBgSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+        skinModal.dispatchEvent(new win.Event('cancel', { bubbles: false }));
+        win.closeDialogSafe(skinModal);
+        const revertedOnCancel =
+            doc.body.classList.contains('theme-light') &&
+            doc.body.style.getPropertyValue('--accent-primary') === '';
+        assert(
+            cmdSkinItem !== null &&
+            openedViaPalette &&
+            revertedOnBackdrop &&
+            revertedOnCancel,
+            'Suite 19.7: Command Palette opens synced #skin-modal, and backdrop click + cancel event revert live preview cleanly'
+        );
+
+        // 19.8 Legacy skin config (linear-gradient btnGrad, non-hex bg, unsafe CSS strings) resolves safely
+        const legacyConfig = {
+            bg: 'radial-gradient(circle, red, blue)',
+            btnGrad: 'linear-gradient(135deg, #248A3D 0%, #10B981 100%)',
+            headText: 'url(javascript:alert(1))',
+            accentText: '#248A3D'
+        };
+        win.localStorage.setItem('na_ui_custom_skin', JSON.stringify(legacyConfig));
+        win.applyCustomSkinConfig(legacyConfig);
+        win.openCustomSkinModal();
+        const legacyExtractedPrimary =
+            doc.body.style.getPropertyValue('--accent-primary').toUpperCase() === '#248A3D' &&
+            doc.body.style.getPropertyValue('--page-bg').toUpperCase() === '#F5F5F7' &&
+            !doc.body.style.getPropertyValue('--head-text').includes('javascript:') &&
+            skinHexReadout.textContent === '#248A3D';
+        win.closeDialogSafe(skinModal);
+        win.localStorage.removeItem('na_ui_custom_skin');
+        win.clearCustomSkinInlineVars();
+        if (doc.body.classList.contains('theme-dark')) win.toggleTheme();
+        assert(
+            legacyExtractedPrimary,
+            'Suite 19.8: Legacy linear-gradient btnGrad extracts #248A3D, rejects unsafe CSS strings, and syncs #skin-modal'
+        );
+    }
+
     // Final Summary
     console.log('\n======================================================');
     console.log(` Results: ${passed} PASSED | ${failed} FAILED`);

@@ -16,7 +16,7 @@
         href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap"
         rel="stylesheet" />
     <link rel="stylesheet" href="styles/tokens.css?v=20261203-oryx4" />
-    <link rel="stylesheet" href="styles/studio.css?v=20261204-ask2" />
+    <link rel="stylesheet" href="styles/studio.css?v=20261212-skin1" />
     <style>
         /* Critical-path desktop container & responsive breakpoints */
         .glass-card {
@@ -1086,9 +1086,29 @@
                 </div>
             </div>
             <div class="form-row">
+                <span id="skin-presets-label" class="section-label">Curated Accent Presets</span>
+                <div class="skin-swatch-grid" role="group" aria-labelledby="skin-presets-label">
+                    <button type="button" class="skin-swatch" data-skin-color="#007AFF" title="Apple Blue"
+                        aria-label="Apple Blue" aria-pressed="false"></button>
+                    <button type="button" class="skin-swatch" data-skin-color="#5856D6" title="Indigo"
+                        aria-label="Indigo" aria-pressed="false"></button>
+                    <button type="button" class="skin-swatch" data-skin-color="#AF52DE" title="Violet"
+                        aria-label="Violet" aria-pressed="false"></button>
+                    <button type="button" class="skin-swatch" data-skin-color="#248A3D" title="Emerald"
+                        aria-label="Emerald" aria-pressed="false"></button>
+                    <button type="button" class="skin-swatch" data-skin-color="#D97706" title="Amber"
+                        aria-label="Amber" aria-pressed="false"></button>
+                    <button type="button" class="skin-swatch" data-skin-color="#E11D48" title="Rose"
+                        aria-label="Rose" aria-pressed="false"></button>
+                </div>
+            </div>
+            <div class="form-row">
                 <label for="skin-primary" class="section-label">Primary Color</label>
-                <input type="color" id="skin-primary" value="#0284c7"
-                    style="width: 100%; height: 2.6rem; border: 1px solid var(--inp-border); cursor: pointer; border-radius: 0.625rem; background: transparent;">
+                <div class="skin-color-picker-row">
+                    <input type="color" id="skin-primary" class="skin-color-input" value="#007AFF">
+                    <span id="skin-primary-hex" class="skin-hex-readout">#007AFF</span>
+                </div>
+                <div id="skin-contrast-note" class="skin-contrast-note" aria-live="polite"></div>
             </div>
             <div style="display: flex; gap: 0.65rem; margin-top: 1.25rem;">
                 <button type="button" class="tc-compress-btn" id="skin-modal-apply" style="flex: 1; margin: 0;">Apply
@@ -1233,7 +1253,7 @@
     <script src="mock_api.js?v=20261203-oryx4"></script>
     <script src="local_vault.js?v=20261204-ask3"></script>
     <script src="rag_workspace.js?v=20261204-ask3"></script>
-    <script src="app.js?v=20261204-ask3"></script>
+    <script src="app.js?v=20261212-skin1"></script>
 </body>
 
 </html>

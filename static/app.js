@@ -3983,8 +3983,13 @@ function closeDialogSafe(dialogEl) {
     if (typeof dialogEl.close === 'function') {
         if (dialogEl.open) dialogEl.close();
     } else {
+        const wasOpen = dialogEl.hasAttribute('open') || dialogEl.style.display === 'flex';
         dialogEl.removeAttribute('open');
         dialogEl.style.display = 'none';
+        // FIX: Trigger close event in non-native <dialog> fallback so #skin-modal reverts uncommitted previews.
+        if (wasOpen && dialogEl.id === 'skin-modal' && typeof dialogEl.dispatchEvent === 'function' && typeof Event === 'function') {
+            dialogEl.dispatchEvent(new Event('close'));
+        }
     }
 }
 
@@ -4004,12 +4009,237 @@ function applyThemeClass(themeClass) {
     }
 }
 
+// ARCH: Tokens & Theme — Canonical Apple HIG + legacy alias CSS variables managed by Customize UI Skin.
+const CUSTOM_SKIN_CSS_VARS = Object.freeze([
+    '--bg-canvas',
+    '--page-bg',
+    '--surface-toolbar',
+    '--glass-bg',
+    '--text-primary',
+    '--head-text',
+    '--text-secondary',
+    '--body-text',
+    '--accent-primary',
+    '--accent-hover',
+    '--accent-tint',
+    '--accent-border',
+    '--accent-glow',
+    '--accent-text',
+    '--btn-grad',
+    '--btn-text',
+    '--inp-focus',
+    '--inp-ring',
+    '--focus-ring',
+    '--prog-fill',
+    '--tag-bg',
+    '--tag-text',
+]);
+
+let _skinModalSnapshot = null;
+let _skinModalCommitted = false;
+
+/**
+ * Removes all custom skin inline CSS variables from both documentElement and body.
+ */
 function clearCustomSkinInlineVars() {
-    const root = document.documentElement;
-    ['--page-bg', '--glass-bg', '--btn-grad', '--btn-text', '--head-text', '--body-text', '--accent-text'].forEach(p => {
-        root.style.removeProperty(p);
-    });
+    try {
+        const root = document.documentElement;
+        const body = document.body;
+        // FIX: Clear both :root and body inline overrides so body.theme-light/dark in tokens.css takes over cleanly.
+        CUSTOM_SKIN_CSS_VARS.forEach((prop) => {
+            if (root && root.style) root.style.removeProperty(prop);
+            if (body && body.style) body.style.removeProperty(prop);
+        });
+    } catch (err) {
+        console.warn('Failed to clear custom skin inline CSS vars:', err);
+    }
 }
+
+/**
+ * Normalizes a #RGB or #RRGGBB hex string into uppercase #RRGGBB.
+ * Preserves an explicit empty-string fallback ('') so callers can detect invalid colors.
+ */
+function normalizeHexColor(hex, fallback = '#007AFF') {
+    const safeFallback = fallback === ''
+        ? ''
+        : (/^#[0-9a-fA-F]{6}$/.test(String(fallback || '').trim())
+            ? String(fallback).trim().toUpperCase()
+            : '#007AFF');
+    try {
+        if (typeof hex !== 'string') return safeFallback;
+        const trimmed = hex.trim();
+        const match3 = /^#?([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/.exec(trimmed);
+        if (match3) {
+            return `#${match3[1]}${match3[1]}${match3[2]}${match3[2]}${match3[3]}${match3[3]}`.toUpperCase();
+        }
+        const match6 = /^#?([0-9a-fA-F]{6})$/.exec(trimmed);
+        if (match6) {
+            return `#${match6[1]}`.toUpperCase();
+        }
+        return safeFallback;
+    } catch (_err) {
+        return safeFallback;
+    }
+}
+
+/**
+ * Converts a normalized hex color into { r, g, b } channel integers.
+ */
+function hexToRgb(hex) {
+    try {
+        const norm = normalizeHexColor(hex, '#007AFF');
+        return {
+            r: parseInt(norm.slice(1, 3), 16),
+            g: parseInt(norm.slice(3, 5), 16),
+            b: parseInt(norm.slice(5, 7), 16),
+        };
+    } catch (_err) {
+        return { r: 0, g: 122, b: 255 };
+    }
+}
+
+/**
+ * Converts RGB channel values (0..255) into uppercase #RRGGBB.
+ */
+function rgbToHex(r, g, b) {
+    try {
+        const clampByte = (v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0)));
+        const toHex = (v) => clampByte(v).toString(16).padStart(2, '0').toUpperCase();
+        return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+    } catch (_err) {
+        return '#007AFF';
+    }
+}
+
+/**
+ * Computes WCAG 2.1 sRGB relative luminance in [0, 1].
+ */
+function relativeLuminance(r, g, b) {
+    try {
+        const toLinear = (c) => {
+            const srgb = Math.max(0, Math.min(255, Number(c) || 0)) / 255;
+            return srgb <= 0.03928 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+    } catch (_err) {
+        return 0;
+    }
+}
+
+/**
+ * Computes WCAG 2.1 contrast ratio between two hex colors.
+ */
+function contrastRatio(hex1, hex2) {
+    try {
+        const c1 = hexToRgb(hex1);
+        const c2 = hexToRgb(hex2);
+        const l1 = relativeLuminance(c1.r, c1.g, c1.b);
+        const l2 = relativeLuminance(c2.r, c2.g, c2.b);
+        const lighter = Math.max(l1, l2);
+        const darker = Math.min(l1, l2);
+        return (lighter + 0.05) / (darker + 0.05);
+    } catch (_err) {
+        return 1;
+    }
+}
+
+/**
+ * Linearly interpolates between two hex colors by weightB in [0, 1].
+ */
+function mixHexColors(hexA, hexB, weightB) {
+    try {
+        const a = hexToRgb(hexA);
+        const b = hexToRgb(hexB);
+        const t = Math.max(0, Math.min(1, Number(weightB) || 0));
+        return rgbToHex(
+            a.r + (b.r - a.r) * t,
+            a.g + (b.g - a.g) * t,
+            a.b + (b.b - a.b) * t
+        );
+    } catch (_err) {
+        return normalizeHexColor(hexA, '#007AFF');
+    }
+}
+
+/**
+ * Iteratively mixes hex toward #1D1D1F (light bg) or #F5F5F7 (dark bg) until contrastRatio >= minRatio
+ * against bgHex (single hex or array of background hexes).
+ */
+function adjustColorForContrast(hex, bgHex, minRatio = 4.5) {
+    try {
+        const normHex = normalizeHexColor(hex, '#007AFF');
+        const bgList = (Array.isArray(bgHex) ? bgHex : [bgHex])
+            .map(b => normalizeHexColor(b, '#F5F5F7'));
+        const primaryBg = bgList[0] || '#F5F5F7';
+        const targetRatio = Number(minRatio) > 0 ? Number(minRatio) : 4.5;
+        if (bgList.every(b => contrastRatio(normHex, b) >= targetRatio)) {
+            return normHex;
+        }
+        const bgRgb = hexToRgb(primaryBg);
+        const isLightBg = relativeLuminance(bgRgb.r, bgRgb.g, bgRgb.b) > 0.179;
+        // FIX: Mix low-contrast accent toward HIG foreground anchor so --accent-text, --tag-text, and --focus-ring stay WCAG compliant.
+        const targetAnchor = isLightBg ? '#1D1D1F' : '#F5F5F7';
+        const steps = 40;
+        for (let i = 1; i <= steps; i++) {
+            const candidate = mixHexColors(normHex, targetAnchor, i / steps);
+            if (bgList.every(b => contrastRatio(candidate, b) >= targetRatio)) {
+                return candidate;
+            }
+        }
+        return targetAnchor;
+    } catch (_err) {
+        return normalizeHexColor(hex, '#007AFF');
+    }
+}
+
+/**
+ * Derives full Apple HIG + legacy token configuration for a background base and primary accent color.
+ */
+function deriveCustomSkinConfig(bgType, primaryColor) {
+    const normalizedBgType = bgType === 'dark' ? 'dark' : 'light';
+    const isDark = normalizedBgType === 'dark';
+    const fallbackAccent = isDark ? '#0A84FF' : '#007AFF';
+    const primary = normalizeHexColor(primaryColor, fallbackAccent);
+    const bg = isDark ? '#161618' : '#F5F5F7';
+    const cardBg = isDark ? '#1E1E20' : '#FFFFFF';
+    const surfaceSub = isDark ? '#252528' : '#FAFAFC';
+    const tintAlpha = isDark ? 0.16 : 0.10;
+    const tintedSurfaceSub = mixHexColors(surfaceSub, primary, tintAlpha);
+    const tintedCard = mixHexColors(cardBg, primary, tintAlpha);
+    const glassBg = isDark ? 'rgba(22, 22, 24, 0.80)' : 'rgba(245, 245, 247, 0.80)';
+    const headText = isDark ? '#F5F5F7' : '#1D1D1F';
+    const bodyText = isDark ? '#98989D' : '#6E6E73';
+    const rgb = hexToRgb(primary);
+    const accentHover = isDark ? mixHexColors(primary, '#FFFFFF', 0.18) : mixHexColors(primary, '#000000', 0.16);
+    const accentTint = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${tintAlpha.toFixed(2)})`;
+    const accentBorder = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isDark ? '0.34' : '0.26'})`;
+    const accentText = adjustColorForContrast(primary, [bg, cardBg, surfaceSub, tintedSurfaceSub, tintedCard], 4.5);
+    const focusRing = adjustColorForContrast(primary, bg, 3.0);
+    const contrastAdjusted = accentText !== primary;
+    const whiteContrast = contrastRatio('#FFFFFF', primary);
+    const darkContrast = contrastRatio('#1D1D1F', primary);
+    const btnText = whiteContrast >= 4.5 || whiteContrast >= darkContrast ? '#FFFFFF' : '#1D1D1F';
+
+    return {
+        bgType: normalizedBgType,
+        primaryColor: primary,
+        bg,
+        glassBg,
+        btnGrad: primary,
+        btnText,
+        headText,
+        bodyText,
+        accentPrimary: primary,
+        accentHover,
+        accentTint,
+        accentBorder,
+        accentText,
+        focusRing,
+        contrastAdjusted,
+    };
+}
+
+let _themeMediaListenerBound = false;
 
 function safeGetStorage(key) {
     try {
@@ -4023,16 +4253,20 @@ function safeGetStorage(key) {
 function safeSetStorage(key, val) {
     try {
         localStorage.setItem(key, val);
+        return true;
     } catch (err) {
         console.warn(`Failed to write localStorage key "${key}":`, err);
+        return false;
     }
 }
 
 function safeRemoveStorage(key) {
     try {
         localStorage.removeItem(key);
+        return true;
     } catch (err) {
         console.warn(`Failed to remove localStorage key "${key}":`, err);
+        return false;
     }
 }
 
@@ -4046,9 +4280,10 @@ function initTheme() {
             : false;
         applyThemeClass(prefersDark ? 'theme-dark' : 'theme-light');
     }
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    if (!_themeMediaListenerBound && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
         const mq = window.matchMedia('(prefers-color-scheme: dark)');
         if (mq && typeof mq.addEventListener === 'function') {
+            _themeMediaListenerBound = true;
             mq.addEventListener('change', (e) => {
                 if (!safeGetStorage('oryx_theme')) {
                     applyThemeClass(e.matches ? 'theme-dark' : 'theme-light');
@@ -4061,17 +4296,143 @@ function initTheme() {
 function toggleTheme() {
     const isDark = document.body.classList.contains('theme-dark') || document.body.classList.contains('theme-night');
     const next = isDark ? 'theme-light' : 'theme-dark';
+    // FIX: Remove persisted custom skin when user toggles Light/Dark so custom skin never replays unexpectedly on reload.
     clearCustomSkinInlineVars();
+    safeRemoveStorage('na_ui_custom_skin');
     safeSetStorage('oryx_theme', next);
     applyThemeClass(next);
 }
 
+/**
+ * Resolves { bgType, primaryColor } from a saved skin config (new or legacy) or active theme class.
+ */
+function resolveSkinSelection(config, fallbackThemeClass) {
+    const fallbackBgType = (fallbackThemeClass === 'theme-dark' || fallbackThemeClass === 'theme-night') ? 'dark' : 'light';
+    const fallbackColor = fallbackBgType === 'dark' ? '#0A84FF' : '#007AFF';
+    if (!config || typeof config !== 'object') {
+        return { bgType: fallbackBgType, primaryColor: fallbackColor };
+    }
+    let bgType = config.bgType === 'dark' || config.bgType === 'light' ? config.bgType : null;
+    if (!bgType && typeof config.bg === 'string') {
+        const bgHex = normalizeHexColor(config.bg, '');
+        if (bgHex) {
+            const bgRgb = hexToRgb(bgHex);
+            bgType = relativeLuminance(bgRgb.r, bgRgb.g, bgRgb.b) <= 0.179 ? 'dark' : 'light';
+        }
+    }
+    if (!bgType) bgType = fallbackBgType;
+
+    let primaryColor = '';
+    const candidates = [config.primaryColor, config.accentPrimary, config.btnGrad, config.accentText];
+    for (const cand of candidates) {
+        if (typeof cand !== 'string' || !cand.trim()) continue;
+        const direct = normalizeHexColor(cand, '');
+        if (direct) {
+            primaryColor = direct;
+            break;
+        }
+        // FIX: Extract first #RRGGBB embedded in legacy linear-gradient(...) strings before falling back.
+        const embeddedMatch = /#([0-9a-fA-F]{6})\b/.exec(cand);
+        if (embeddedMatch) {
+            primaryColor = `#${embeddedMatch[1]}`.toUpperCase();
+            break;
+        }
+    }
+    if (!primaryColor) {
+        primaryColor = bgType === 'dark' ? '#0A84FF' : '#007AFF';
+    }
+    return { bgType, primaryColor };
+}
+
+/**
+ * Synchronizes #skin-modal controls, swatch pressed states, hex readout, and WCAG contrast note.
+ */
+function syncSkinModalControls(bgType, primaryColor) {
+    const tokens = deriveCustomSkinConfig(bgType, primaryColor);
+    const bgSelect = document.getElementById('skin-bg-type');
+    const primaryInput = document.getElementById('skin-primary');
+    const hexReadout = document.getElementById('skin-primary-hex');
+    const contrastNote = document.getElementById('skin-contrast-note');
+
+    if (bgSelect) bgSelect.value = tokens.bgType;
+    if (primaryInput) primaryInput.value = tokens.primaryColor.toLowerCase();
+    if (hexReadout) hexReadout.textContent = tokens.primaryColor;
+
+    document.querySelectorAll('#skin-modal .skin-swatch').forEach((swatch) => {
+        const swatchColor = normalizeHexColor(swatch.getAttribute('data-skin-color'), '');
+        swatch.setAttribute('aria-pressed', swatchColor === tokens.primaryColor ? 'true' : 'false');
+    });
+
+    if (contrastNote) {
+        if (tokens.contrastAdjusted) {
+            contrastNote.textContent = `Contrast adjusted: text & tags use ${tokens.accentText} for WCAG AA readability.`;
+            contrastNote.classList.add('is-adjusted');
+        } else {
+            const ratio = contrastRatio(tokens.accentText, tokens.bg).toFixed(1);
+            contrastNote.textContent = `WCAG AA contrast OK (${ratio}:1).`;
+            contrastNote.classList.remove('is-adjusted');
+        }
+    }
+    return tokens;
+}
+
+/**
+ * Reverts any live preview changes made inside #skin-modal back to the pre-open snapshot.
+ */
+function revertSkinPreview() {
+    if (!_skinModalSnapshot) return;
+    const { savedSkinRaw, savedThemeClass } = _skinModalSnapshot;
+    _skinModalSnapshot = null;
+    if (savedSkinRaw) {
+        try {
+            applyCustomSkinConfig(JSON.parse(savedSkinRaw));
+            return;
+        } catch (err) {
+            console.warn('Failed to restore custom skin snapshot:', err);
+        }
+    }
+    clearCustomSkinInlineVars();
+    applyThemeClass(savedThemeClass || 'theme-light');
+}
+
+/**
+ * Opens #skin-modal after snapshotting active theme/skin and syncing modal controls.
+ */
+function openCustomSkinModal() {
+    const modal = document.getElementById('skin-modal');
+    if (!modal) return;
+    const savedSkinRaw = safeGetStorage('na_ui_custom_skin');
+    const savedThemeClass = (document.body.classList.contains('theme-dark') || document.body.classList.contains('theme-night'))
+        ? 'theme-dark'
+        : 'theme-light';
+    _skinModalSnapshot = { savedSkinRaw, savedThemeClass };
+    _skinModalCommitted = false;
+
+    let parsedSkin = null;
+    if (savedSkinRaw) {
+        try {
+            parsedSkin = JSON.parse(savedSkinRaw);
+        } catch (err) {
+            console.warn('Failed to parse saved custom skin while opening modal:', err);
+        }
+    }
+    const { bgType, primaryColor } = resolveSkinSelection(parsedSkin, savedThemeClass);
+    syncSkinModalControls(bgType, primaryColor);
+    openDialogSafe(modal);
+}
+
+/**
+ * Initializes the Customize UI Skin modal, restores any persisted skin on startup,
+ * and binds live-preview, swatch, Apply, Reset, and Cancel/revert handlers.
+ */
 function initCustomSkinModal() {
     const btn = document.getElementById('btn-custom-skin');
     const modal = document.getElementById('skin-modal');
     const closeBtn = document.getElementById('skin-modal-close');
     const applyBtn = document.getElementById('skin-modal-apply');
     const resetBtn = document.getElementById('skin-modal-reset');
+    const bgSelect = document.getElementById('skin-bg-type');
+    const primaryInput = document.getElementById('skin-primary');
 
     const savedSkin = safeGetStorage('na_ui_custom_skin');
     if (savedSkin) {
@@ -4084,49 +4445,85 @@ function initCustomSkinModal() {
 
     if (!btn || !modal) return;
 
-    btn.addEventListener('click', () => openDialogSafe(modal));
+    const previewFromModal = (overrideBgType, overridePrimary) => {
+        const nextBgType = overrideBgType || bgSelect?.value || 'dark';
+        const nextPrimary = overridePrimary || primaryInput?.value || '#007AFF';
+        const tokens = syncSkinModalControls(nextBgType, nextPrimary);
+        applyCustomSkinConfig(tokens);
+    };
+
+    const dismissWithoutApply = () => {
+        if (!_skinModalCommitted) {
+            revertSkinPreview();
+        }
+        closeDialogSafe(modal);
+    };
+
+    btn.addEventListener('click', () => openCustomSkinModal());
     if (closeBtn) {
-        closeBtn.addEventListener('click', () => closeDialogSafe(modal));
+        closeBtn.addEventListener('click', () => dismissWithoutApply());
     }
     modal.addEventListener('click', (e) => {
-        if (e.target === modal) closeDialogSafe(modal);
+        if (e.target === modal) dismissWithoutApply();
     });
+    modal.addEventListener('cancel', () => {
+        if (!_skinModalCommitted) {
+            revertSkinPreview();
+        }
+    });
+    modal.addEventListener('close', () => {
+        if (!_skinModalCommitted) {
+            revertSkinPreview();
+        }
+    });
+
+    if (bgSelect) {
+        bgSelect.addEventListener('change', () => previewFromModal(bgSelect.value, null));
+    }
+    if (primaryInput) {
+        primaryInput.addEventListener('input', () => previewFromModal(null, primaryInput.value));
+        primaryInput.addEventListener('change', () => previewFromModal(null, primaryInput.value));
+    }
+    modal.querySelectorAll('.skin-swatch').forEach((swatch) => {
+        swatch.addEventListener('click', () => {
+            const swatchColor = swatch.getAttribute('data-skin-color');
+            if (swatchColor) {
+                previewFromModal(null, swatchColor);
+            }
+        });
+    });
+
     if (applyBtn) {
         applyBtn.addEventListener('click', () => {
-            const bgType = document.getElementById('skin-bg-type')?.value || 'dark';
-            const primaryColor = document.getElementById('skin-primary')?.value || '#0284c7';
-            const config = bgType === 'dark'
-                ? {
-                    bg: '#161618',
-                    glassBg: 'rgba(22, 22, 24, 0.80)',
-                    btnGrad: primaryColor,
-                    btnText: '#ffffff',
-                    headText: '#F5F5F7',
-                    bodyText: '#98989D',
-                    accentText: primaryColor
-                }
-                : {
-                    bg: '#F5F5F7',
-                    glassBg: 'rgba(245, 245, 247, 0.80)',
-                    btnGrad: primaryColor,
-                    btnText: '#ffffff',
-                    headText: '#1D1D1F',
-                    bodyText: '#6E6E73',
-                    accentText: primaryColor
-                };
-            safeSetStorage('na_ui_custom_skin', JSON.stringify(config));
+            const bgType = bgSelect?.value || 'dark';
+            const primaryColor = primaryInput?.value || '#007AFF';
+            const config = deriveCustomSkinConfig(bgType, primaryColor);
+            const savedSkinOk = safeSetStorage('na_ui_custom_skin', JSON.stringify(config));
+            const savedThemeOk = safeSetStorage('oryx_theme', config.bgType === 'dark' ? 'theme-dark' : 'theme-light');
             applyCustomSkinConfig(config);
+            _skinModalCommitted = true;
+            _skinModalSnapshot = null;
             closeDialogSafe(modal);
-            showToast('Custom skin applied', 'success');
+            if (!savedSkinOk || !savedThemeOk) {
+                showToast('Custom skin applied for this session (browser storage unavailable)', 'warning');
+            } else {
+                showToast('Custom skin applied', 'success');
+            }
         });
     }
     if (resetBtn) {
         resetBtn.addEventListener('click', () => {
-            safeRemoveStorage('na_ui_custom_skin');
+            const removedOk = safeRemoveStorage('na_ui_custom_skin');
             clearCustomSkinInlineVars();
             initTheme();
+            _skinModalCommitted = true;
+            _skinModalSnapshot = null;
             closeDialogSafe(modal);
-            showToast('Skin reset to default', 'success');
+            if (!removedOk) {
+                showToast('Skin reset for this session (browser storage unavailable)', 'warning');
+            } else {
+                showToast('Skin reset to default', 'success');
+            }
         });
     }
 }
@@ -4238,7 +4635,7 @@ function getStudioCommands() {
         { label: 'Load Sample: Bug Report', hint: 'Sample', action: () => { switchTab('compress'); loadPreset('bug'); } },
         { label: 'Load Sample: Contract Review', hint: 'Sample', action: () => { switchTab('compress'); loadPreset('legal'); } },
         { label: 'Toggle Light / Dark Theme', hint: 'Theme', action: () => toggleTheme() },
-        { label: 'Customize UI Skin', hint: 'Theme', action: () => openDialogSafe(document.getElementById('skin-modal')) },
+        { label: 'Customize UI Skin', hint: 'Theme', action: () => openCustomSkinModal() },
         { label: isAuthed ? 'Sign Out' : 'Sign In / Register', hint: 'Account', action: () => toggleAuthSection() },
     ];
     if (isAuthed) {
@@ -4470,15 +4867,86 @@ function initStudioCommandPalette() {
     }
 }
 
+/**
+ * Validates that a CSS color value from persisted config is a strict #RRGGBB or rgb/rgba color.
+ */
+function isSafeCssColor(val) {
+    if (typeof val !== 'string') return false;
+    const s = val.trim();
+    return /^#[0-9a-fA-F]{6}$/.test(s) ||
+        /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/.test(s);
+}
+
+/**
+ * Applies a custom skin configuration across both documentElement and body inline tokens,
+ * syncing the active theme class so surfaces, borders, shadows, and color-scheme match.
+ */
 function applyCustomSkinConfig(config) {
-    const root = document.documentElement;
-    if (config.bg) root.style.setProperty('--page-bg', config.bg);
-    if (config.glassBg) root.style.setProperty('--glass-bg', config.glassBg);
-    if (config.btnGrad) root.style.setProperty('--btn-grad', config.btnGrad);
-    if (config.btnText) root.style.setProperty('--btn-text', config.btnText);
-    if (config.headText) root.style.setProperty('--head-text', config.headText);
-    if (config.bodyText) root.style.setProperty('--body-text', config.bodyText);
-    if (config.accentText) root.style.setProperty('--accent-text', config.accentText);
+    if (!config || typeof config !== 'object') return;
+    try {
+        const activeThemeClass = (document.body.classList.contains('theme-dark') || document.body.classList.contains('theme-night'))
+            ? 'theme-dark'
+            : 'theme-light';
+        const { bgType, primaryColor } = resolveSkinSelection(config, activeThemeClass);
+        const derived = deriveCustomSkinConfig(bgType, primaryColor);
+
+        const pickSafe = (val, fallback) => (isSafeCssColor(val) ? val.trim() : fallback);
+        const bg = pickSafe(config.bg, derived.bg);
+        const glassBg = pickSafe(config.glassBg, derived.glassBg);
+        const headText = pickSafe(config.headText, derived.headText);
+        const bodyText = pickSafe(config.bodyText, derived.bodyText);
+        const btnGrad = pickSafe(config.btnGrad, derived.btnGrad);
+        const btnText = pickSafe(config.btnText, derived.btnText);
+        const accentPrimary = pickSafe(config.accentPrimary, derived.accentPrimary);
+        const accentHover = pickSafe(config.accentHover, derived.accentHover);
+        const accentTint = pickSafe(config.accentTint, derived.accentTint);
+        const accentBorder = pickSafe(config.accentBorder, derived.accentBorder);
+        const focusRing = pickSafe(config.focusRing, derived.focusRing);
+        const accentText = typeof config.contrastAdjusted === 'boolean' && isSafeCssColor(config.accentText)
+            ? config.accentText.trim()
+            : derived.accentText;
+
+        // ARCH: Tokens & Theme — Sync body.theme-dark/theme-light before applying inline overrides
+        // so cards, inputs, borders, shadows, and native color-scheme update with the selected base.
+        applyThemeClass(derived.bgType === 'dark' ? 'theme-dark' : 'theme-light');
+
+        const varMap = {
+            '--bg-canvas': bg,
+            '--page-bg': bg,
+            '--surface-toolbar': glassBg,
+            '--glass-bg': glassBg,
+            '--text-primary': headText,
+            '--head-text': headText,
+            '--text-secondary': bodyText,
+            '--body-text': bodyText,
+            '--accent-primary': accentPrimary,
+            '--accent-hover': accentHover,
+            '--accent-tint': accentTint,
+            '--accent-border': accentBorder,
+            '--accent-glow': accentTint,
+            '--accent-text': accentText,
+            '--btn-grad': btnGrad,
+            '--btn-text': btnText,
+            '--inp-focus': focusRing,
+            '--inp-ring': accentTint,
+            '--focus-ring': focusRing,
+            '--prog-fill': accentPrimary,
+            '--tag-bg': accentTint,
+            '--tag-text': accentText,
+        };
+
+        // FIX: Set inline CSS vars on both documentElement and body so body.theme-light/dark in tokens.css cannot shadow them.
+        const root = document.documentElement;
+        const body = document.body;
+        CUSTOM_SKIN_CSS_VARS.forEach((prop) => {
+            const val = varMap[prop];
+            if (!val) return;
+            if (root && root.style) root.style.setProperty(prop, val);
+            if (body && body.style) body.style.setProperty(prop, val);
+        });
+    } catch (err) {
+        console.warn('Failed to apply custom skin config:', err);
+    }
 }
 
 function initStudioDeclarativeEvents() {
@@ -6787,6 +7255,11 @@ if (typeof window !== 'undefined') {
     window.formatPromptSyntaxHtml = formatPromptSyntaxHtml;
     window.openDialogSafe = openDialogSafe;
     window.closeDialogSafe = closeDialogSafe;
+    window.applyCustomSkinConfig = applyCustomSkinConfig;
+    window.clearCustomSkinInlineVars = clearCustomSkinInlineVars;
+    window.openCustomSkinModal = openCustomSkinModal;
+    window.deriveCustomSkinConfig = deriveCustomSkinConfig;
+    window.contrastRatio = contrastRatio;
     window.sanitizePromptForLlmCopy = sanitizePromptForLlmCopy;
 }
 if (typeof globalThis !== 'undefined') {
@@ -6884,6 +7357,11 @@ if (typeof globalThis !== 'undefined') {
     globalThis.formatClarifyChipLabel = formatClarifyChipLabel;
     globalThis.formatPromptSyntaxHtml = formatPromptSyntaxHtml;
     globalThis.closeStudioCommandPalette = closeStudioCommandPalette;
+    globalThis.applyCustomSkinConfig = applyCustomSkinConfig;
+    globalThis.clearCustomSkinInlineVars = clearCustomSkinInlineVars;
+    globalThis.openCustomSkinModal = openCustomSkinModal;
+    globalThis.deriveCustomSkinConfig = deriveCustomSkinConfig;
+    globalThis.contrastRatio = contrastRatio;
     globalThis.sanitizePromptForLlmCopy = sanitizePromptForLlmCopy;
 }
 
