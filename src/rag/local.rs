@@ -20,13 +20,39 @@ use thiserror::Error;
 use xml::reader::{EventReader, XmlEvent};
 use zip::ZipArchive;
 
+use super::embed_cache::EmbeddingWindowBudget;
 use super::embeddings::{cosine_similarity, sigmoid_logit, EmbeddingEngine, OryxReranker};
+use super::model_registry::BGE_SMALL_EMBEDDING_MODEL;
 use super::types::{
     SourceReliability, VerificationStatus, DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM,
     HASH_FALLBACK_EMBEDDING_MODEL,
 };
 use crate::utils::chunker::{ChunkingOptions, OryxTextChunker};
 use crate::utils::{hash::OryxHasher, math::OryxVectorMath};
+
+/// Returns `true` when `model_name` identifies a neural ONNX embedding model (`all-MiniLM-L6-v2`
+/// or `bge-small-en-v1.5`) whose vectors must never be overwritten by hash fallback.
+fn is_neural_model_name(model_name: &str) -> bool {
+    matches!(
+        model_name,
+        DEFAULT_EMBEDDING_MODEL | BGE_SMALL_EMBEDDING_MODEL
+    )
+}
+
+/// Builds [`ChunkingOptions`] sized to the active embedding model's safe word window.
+fn chunking_options_for_model(model_name: &str) -> ChunkingOptions {
+    let target_words = EmbeddingWindowBudget::max_chunk_words_for_model(model_name).max(1);
+    let max_words = target_words
+        .saturating_add(target_words / 5)
+        .max(target_words);
+    let overlap_words = (target_words / 5).min(target_words / 2);
+    ChunkingOptions {
+        target_words,
+        max_words,
+        overlap_words,
+        min_chunk_words: 12,
+    }
+}
 
 /// Maximum supported local document size (50 MiB).
 pub const MAX_LOCAL_FILE_BYTES: u64 = 50 * 1024 * 1024;
@@ -257,7 +283,7 @@ impl LocalIndexStore {
         let raw = fs::read_to_string(index_path)?;
         let parsed: Self = serde_json::from_str(&raw)?;
         if parsed.embedding_dim == EMBEDDING_DIM
-            && parsed.embedding_model == DEFAULT_EMBEDDING_MODEL
+            && is_neural_model_name(&parsed.embedding_model)
             && expected_model == HASH_FALLBACK_EMBEDDING_MODEL
         {
             tracing::warn!(
@@ -332,7 +358,7 @@ impl LocalIndexStore {
         // otherwise stamp active embedding model and purge stale vectors on model upgrade/dim change.
         let active_model = embeddings.active_model_name();
         if self.embedding_dim == EMBEDDING_DIM
-            && self.embedding_model == DEFAULT_EMBEDDING_MODEL
+            && is_neural_model_name(&self.embedding_model)
             && active_model == HASH_FALLBACK_EMBEDDING_MODEL
         {
             tracing::warn!(
@@ -443,8 +469,8 @@ impl LocalIndexStore {
                 }
             };
 
-            let raw_chunks =
-                OryxTextChunker::chunk_pages(&pages, &rel_path, &ChunkingOptions::default());
+            let chunk_opts = chunking_options_for_model(active_model);
+            let raw_chunks = OryxTextChunker::chunk_pages(&pages, &rel_path, &chunk_opts);
             if raw_chunks.is_empty() {
                 // Store an empty chunk list with SHA-256 so empty files aren't re-parsed every poll.
                 self.files.insert(
@@ -751,7 +777,7 @@ fn score_local_candidates(
     let bm25_scores = score_bm25(&query_terms, doc_tokens);
 
     let (vec_scores, vec_ranks): (Vec<f32>, Vec<Option<usize>>) = if dense_enabled {
-        let query_vec = embeddings.embed(query);
+        let query_vec = embeddings.embed_query(query);
         let scores: Vec<f32> = candidates
             .iter()
             .map(|(_, chunk)| cosine_similarity(&query_vec, &chunk.embedding))
@@ -1715,6 +1741,25 @@ mod tests {
         assert_eq!(loaded.embedding_model, DEFAULT_EMBEDDING_MODEL);
         assert_eq!(loaded.files.len(), 1);
         assert!(loaded.files.contains_key("brief.md"));
+
+        // BGE neural index must equally be preserved when fallback hash is expected.
+        neural_store.embedding_model = BGE_SMALL_EMBEDDING_MODEL.to_string();
+        neural_store.save_atomic(&index_path).expect("save bge");
+        let loaded_bge =
+            LocalIndexStore::load_or_empty_for_model(&index_path, HASH_FALLBACK_EMBEDDING_MODEL)
+                .expect("load preserving bge");
+        assert_eq!(loaded_bge.embedding_model, BGE_SMALL_EMBEDDING_MODEL);
+        assert_eq!(loaded_bge.files.len(), 1);
+        assert!(loaded_bge.files.contains_key("brief.md"));
+
+        assert_eq!(
+            chunking_options_for_model(BGE_SMALL_EMBEDDING_MODEL).target_words,
+            320
+        );
+        assert_eq!(
+            chunking_options_for_model(DEFAULT_EMBEDDING_MODEL).target_words,
+            140
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

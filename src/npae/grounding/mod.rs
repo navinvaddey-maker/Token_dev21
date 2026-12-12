@@ -7,4 +7,7 @@
 //!   facts (`FOUND`, `PARTIAL_MATCH`, `NOT_FOUND`, citation validity, lexical overlap,
 //!   verbatim numeric/date checks, and prompt-injection quarantine).
 
+pub mod polarity;
 pub mod verifier;
+
+pub use polarity::{PolarityConflict, PolarityConflictKind, PolarityVerifier};

@@ -85,6 +85,8 @@ pub enum ClaimIssueKind {
     PromptInjectionDetected,
     /// Free-form claim appeared outside the `<output_contract>` table without fact support.
     UngroundedFreeformClaim,
+    /// Answer inverted negation polarity or swapped directional entity roles relative to cited facts.
+    PolarityOrRoleMismatch,
 }
 
 /// A verified row that satisfied its `FOUND`, `PARTIAL_MATCH`, or `NOT_FOUND` contract.
@@ -1451,6 +1453,18 @@ fn classify_cited_row(
         );
     }
 
+    if let Some(conflict) =
+        detect_polarity_or_role_conflict(&row.answer, &citations, ctx.clean_facts)
+    {
+        return RowOutcome::fail(
+            &row.item,
+            &row.answer,
+            citations,
+            ClaimIssueKind::PolarityOrRoleMismatch,
+            conflict.detail,
+        );
+    }
+
     let fact_stems = extract_content_stems(&combined_fact_text);
     let answer_stems = extract_content_stems(&row.answer);
     let item_stems = extract_content_stems(&row.item);
@@ -1887,6 +1901,19 @@ fn evaluate_scenario_table_row(
         return;
     }
 
+    if let Some(conflict) =
+        detect_polarity_or_role_conflict(support_target, &citations, ctx.clean_facts)
+    {
+        out.unsupported_claims.push(UnsupportedClaim {
+            item: item_label.to_string(),
+            claim: row_joined,
+            cited_facts: citations,
+            issue: ClaimIssueKind::PolarityOrRoleMismatch,
+            detail: conflict.detail,
+        });
+        return;
+    }
+
     out.grounded.push(VerifiedItem {
         item: item_label.to_string(),
         status: ClaimStatus::Found,
@@ -2006,6 +2033,19 @@ fn evaluate_scenario_cited_claim(
         return;
     }
 
+    if let Some(conflict) =
+        detect_polarity_or_role_conflict(claim_text, &citations, ctx.clean_facts)
+    {
+        out.unsupported_claims.push(UnsupportedClaim {
+            item: "<scenario>".to_string(),
+            claim: claim_text.to_string(),
+            cited_facts: citations,
+            issue: ClaimIssueKind::PolarityOrRoleMismatch,
+            detail: conflict.detail,
+        });
+        return;
+    }
+
     out.grounded.push(VerifiedItem {
         item: "<scenario>".to_string(),
         status: ClaimStatus::Found,
@@ -2013,6 +2053,26 @@ fn evaluate_scenario_cited_claim(
         cited_facts: citations,
         support_score,
     });
+}
+
+/// Checks a cited answer/claim against its resolved `[F#]` facts for negation polarity flips
+/// and directional entity-role reversals.
+fn detect_polarity_or_role_conflict(
+    claim: &str,
+    citations: &[String],
+    clean_facts: &BTreeMap<String, String>,
+) -> Option<super::polarity::PolarityConflict> {
+    let cited_texts: Vec<&str> = citations
+        .iter()
+        .filter_map(|cid| clean_facts.get(cid).map(String::as_str))
+        .collect();
+    if cited_texts.is_empty() {
+        return None;
+    }
+    // ARCH: ARCHITECTURE.md §5 (GAP-42), §7.2 (Layer 4) — Reject negation polarity flips and
+    // asymmetric entity-role reversals before marking any cited row or claim grounded.
+    super::polarity::PolarityVerifier::detect_negation_flip(claim, &cited_texts)
+        .or_else(|| super::polarity::PolarityVerifier::detect_entity_role_swap(claim, &cited_texts))
 }
 
 /// Audits an uncited Scenario claim or abstention line for speculated numbers or ungrounded prose.
@@ -2671,5 +2731,73 @@ Acme Corp Q3 enterprise revenue reached $4.2M across 120 accounts &amp; renewals
         assert!(!report.contract_violated);
         assert_eq!(report.grounded.len(), 1);
         assert!(report.grounding_score >= 0.99);
+    }
+
+    #[test]
+    fn test_verify_grounding_rejects_negation_flip_with_polarity_or_role_mismatch() {
+        let req = VerifyGroundingRequest {
+            facts: vec!["[F1] Vendor is not liable for $1M under this agreement.".to_string()],
+            requested_items: vec!["Vendor Liability".to_string()],
+            llm_answer: "| # | Item | Status | Answer | Source |\n|---|---|---|---|---|\n| 1 | Vendor Liability | FOUND | Vendor is liable for $1M | [F1] |".to_string(),
+            ..Default::default()
+        };
+
+        let report = verify_grounding(&req).expect("verify ok");
+        assert!(!report.passed);
+        assert!(report.grounded.is_empty());
+        assert_eq!(report.unsupported_claims.len(), 1);
+        assert_eq!(
+            report.unsupported_claims[0].issue,
+            ClaimIssueKind::PolarityOrRoleMismatch
+        );
+
+        let partial_req = VerifyGroundingRequest {
+            facts: vec!["[F1] Vendor is not liable for $1M under this agreement.".to_string()],
+            requested_items: vec!["Vendor Liability".to_string()],
+            llm_answer: "| # | Item | Status | Answer | Source |\n|---|---|---|---|---|\n| 1 | Vendor Liability | PARTIAL_MATCH | Vendor is liable for $1M (carve-outs missing) | [F1] |".to_string(),
+            ..Default::default()
+        };
+        let partial_report = verify_grounding(&partial_req).expect("verify ok");
+        assert!(!partial_report.passed);
+        assert!(partial_report.partial.is_empty());
+        assert_eq!(partial_report.unsupported_claims.len(), 1);
+        assert_eq!(
+            partial_report.unsupported_claims[0].issue,
+            ClaimIssueKind::PolarityOrRoleMismatch
+        );
+    }
+
+    #[test]
+    fn test_verify_grounding_rejects_entity_role_swap_with_polarity_or_role_mismatch() {
+        let req = VerifyGroundingRequest {
+            facts: vec!["[F1] Buyer pays Seller $1M upon closing.".to_string()],
+            requested_items: vec!["Closing Payment".to_string()],
+            llm_answer: "| # | Item | Status | Answer | Source |\n|---|---|---|---|---|\n| 1 | Closing Payment | FOUND | Seller pays Buyer $1M | [F1] |".to_string(),
+            ..Default::default()
+        };
+
+        let report = verify_grounding(&req).expect("verify ok");
+        assert!(!report.passed);
+        assert!(report.grounded.is_empty());
+        assert_eq!(report.unsupported_claims.len(), 1);
+        assert_eq!(
+            report.unsupported_claims[0].issue,
+            ClaimIssueKind::PolarityOrRoleMismatch
+        );
+
+        let partial_req = VerifyGroundingRequest {
+            facts: vec!["[F1] Buyer pays Seller $1M upon closing.".to_string()],
+            requested_items: vec!["Closing Payment".to_string()],
+            llm_answer: "| # | Item | Status | Answer | Source |\n|---|---|---|---|---|\n| 1 | Closing Payment | PARTIAL_MATCH | Seller pays Buyer $1M (escrow details missing) | [F1] |".to_string(),
+            ..Default::default()
+        };
+        let partial_report = verify_grounding(&partial_req).expect("verify ok");
+        assert!(!partial_report.passed);
+        assert!(partial_report.partial.is_empty());
+        assert_eq!(partial_report.unsupported_claims.len(), 1);
+        assert_eq!(
+            partial_report.unsupported_claims[0].issue,
+            ClaimIssueKind::PolarityOrRoleMismatch
+        );
     }
 }

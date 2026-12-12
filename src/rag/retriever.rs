@@ -5,27 +5,59 @@
 //! // tenant-scoped retrieval logging.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Instant;
 use tracing::warn;
 
-use super::embeddings::{sigmoid_logit, EmbeddingEngine, OryxReranker};
+use super::embed_cache::QueryEmbeddingCache;
+use super::embeddings::{EmbeddingEngine, OryxReranker};
+use super::fusion::{HybridRankFuser, RerankCalibrationConfig};
+use super::query_rewriter::QueryRewriter;
 use super::store::RagStore;
-use super::types::{DetailedSearchResult, RetrievalQuery, SearchResult};
+use super::types::{DetailedSearchResult, RagChunk, RetrievalQuery, SearchResult};
 use crate::utils::chunker::OryxTextChunker;
+
+/// Process-wide bounded (`2048`-entry) query embedding cache shared across HTTP requests
+/// constructed via [`DocumentRetriever::new`].
+///
+/// // ARCH: ARCHITECTURE.md §3.1, §3.2 — Eliminates redundant ONNX query inference across requests.
+static SHARED_QUERY_EMBED_CACHE: LazyLock<QueryEmbeddingCache> =
+    LazyLock::new(QueryEmbeddingCache::new);
 
 /// RAG Retriever Component
 pub struct DocumentRetriever {
     store: RagStore,
     embeddings: EmbeddingEngine,
     reranker: OryxReranker,
+    embed_cache: QueryEmbeddingCache,
 }
 
 impl DocumentRetriever {
+    /// Creates a new [`DocumentRetriever`] backed by the process-wide shared [`QueryEmbeddingCache`].
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
     pub fn new(store: RagStore) -> Self {
+        Self::with_cache(store, SHARED_QUERY_EMBED_CACHE.clone())
+    }
+
+    /// Creates a new [`DocumentRetriever`] using a caller-supplied [`QueryEmbeddingCache`]
+    /// (useful for isolated tests or custom cache capacities).
+    ///
+    /// # Arguments
+    /// * `store` - Backing [`RagStore`] instance.
+    /// * `embed_cache` - [`QueryEmbeddingCache`] instance to bind to this retriever.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn with_cache(store: RagStore, embed_cache: QueryEmbeddingCache) -> Self {
         Self {
             store,
             embeddings: EmbeddingEngine::new(),
             reranker: OryxReranker::new(),
+            embed_cache,
         }
     }
 
@@ -165,15 +197,20 @@ impl DocumentRetriever {
         let active_version = self.embeddings.active_model_version();
 
         let mut results = if let Some(subqueries) =
-            OryxTextChunker::extract_comparison_subqueries(&query.query_text)
+            QueryRewriter::decompose_multi_aspect_query(&query.query_text)
         {
-            // ARCH: §6 Async Rules — CPU-bound ONNX neural inference runs on spawn_blocking.
+            // ARCH: §6 Async Rules — CPU-bound ONNX neural inference runs on spawn_blocking
+            // backed by bounded QueryEmbeddingCache.
             let subqueries_for_embed = subqueries.clone();
+            let embed_cache = self.embed_cache.clone();
             let vectors = tokio::task::spawn_blocking(move || {
-                embeddings_engine.embed_batch(&subqueries_for_embed)
+                subqueries_for_embed
+                    .iter()
+                    .map(|sq| embed_cache.get_or_embed_query(&embeddings_engine, sq))
+                    .collect::<Vec<Vec<f32>>>()
             })
             .await
-            .map_err(|e| format!("Worker thread error generating comparison embeddings: {e}"))?;
+            .map_err(|e| format!("Worker thread error generating subquery embeddings: {e}"))?;
 
             let per_sub_top_k = fetch_top_k.div_ceil(2).max(2);
             let mut fused_by_id: HashMap<String, DetailedSearchResult> = HashMap::new();
@@ -255,12 +292,15 @@ impl DocumentRetriever {
                 |d| d.result.similarity_score,
             )
         } else {
-            // ARCH: §6 Async Rules — CPU-bound ONNX neural inference must not run on async Tokio worker threads.
+            // ARCH: §6 Async Rules — CPU-bound ONNX neural inference must not run on async Tokio
+            // worker threads; reuse QueryEmbeddingCache to skip redundant ONNX passes.
             let query_text_cloned = query.query_text.clone();
-            let query_vector =
-                tokio::task::spawn_blocking(move || embeddings_engine.embed(&query_text_cloned))
-                    .await
-                    .map_err(|e| format!("Worker thread error generating query embedding: {e}"))?;
+            let embed_cache = self.embed_cache.clone();
+            let query_vector = tokio::task::spawn_blocking(move || {
+                embed_cache.get_or_embed_query(&embeddings_engine, &query_text_cloned)
+            })
+            .await
+            .map_err(|e| format!("Worker thread error generating query embedding: {e}"))?;
 
             // Perform hybrid cosine similarity + BM25 search in database with split pre-truncation filtering
             match self
@@ -289,12 +329,21 @@ impl DocumentRetriever {
         };
 
         // Optional ONNX cross-encoder reranking when enabled & cached locally; offloaded to spawn_blocking.
-        // Preserves raw dense cosine in `semantic_score` while updating `result.similarity_score`.
+        // Preserves raw dense cosine in `semantic_score` while calibrating `result.similarity_score`.
         if rerank_active && results.len() > 1 {
             let query_for_rerank = query.query_text.clone();
             let doc_texts: Vec<String> = results
                 .iter()
-                .map(|d| d.result.chunk.content.clone())
+                .map(|d| {
+                    let meta = d.result.chunk.metadata.as_ref();
+                    OryxTextChunker::format_contextual_embedding_text(
+                        &d.result.document_filename,
+                        meta.and_then(|m| m.section_title.as_deref()),
+                        meta.and_then(|m| m.page_number),
+                        None,
+                        &d.result.chunk.content,
+                    )
+                })
                 .collect();
             let reranked_opt = tokio::task::spawn_blocking(move || {
                 let refs: Vec<&str> = doc_texts.iter().map(String::as_str).collect();
@@ -304,19 +353,15 @@ impl DocumentRetriever {
             .map_err(|e| format!("Worker thread error running cross-encoder reranker: {e}"))?;
 
             if let Some(reranked) = reranked_opt {
-                let mut slots: Vec<Option<DetailedSearchResult>> =
-                    results.into_iter().map(Some).collect();
-                let mut reordered = Vec::with_capacity(slots.len());
-                for rr in reranked {
-                    if let Some(mut item) = slots.get_mut(rr.index).and_then(Option::take) {
-                        item.result.similarity_score = sigmoid_logit(rr.score);
-                        reordered.push(item);
-                    }
-                }
-                for leftover in slots.into_iter().flatten() {
-                    reordered.push(leftover);
-                }
-                results = reordered;
+                let pairs: Vec<(usize, f32)> = reranked
+                    .into_iter()
+                    .map(|rr| (rr.index, rr.score))
+                    .collect();
+                results = HybridRankFuser::calibrate_rerank_scores(
+                    results,
+                    pairs,
+                    RerankCalibrationConfig::default(),
+                );
             }
         }
         results.truncate(query.top_k);
@@ -351,66 +396,84 @@ impl DocumentRetriever {
 }
 
 /// Fetches adjacent `chunk_index ± 1` siblings for the top 4 retrieved hits (matching `document_id`
-/// and `section_title`) and stitches non-overlapping boundary sentences within a 350-word cap.
+/// and `section_title`) in a single batched query and stitches non-overlapping boundary sentences
+/// within a 350-word cap.
 async fn enrich_top_hits_with_siblings(
     store: &RagStore,
     tenant_id: &str,
     user_id: &str,
     results: &mut [DetailedSearchResult],
 ) {
+    // ARCH: ARCHITECTURE.md §3.2 — Batch top-4 sibling lookup into one parameterized SQL query.
+    let mut targets_map: HashMap<String, Vec<i64>> = HashMap::new();
+    for detailed in results.iter().take(4) {
+        let chunk = &detailed.result.chunk;
+        let entry = targets_map.entry(chunk.document_id.clone()).or_default();
+        if let Some(prev_idx) = chunk.chunk_index.checked_sub(1).filter(|&i| i >= 0) {
+            if !entry.contains(&prev_idx) {
+                entry.push(prev_idx);
+            }
+        }
+        if let Some(next_idx) = chunk.chunk_index.checked_add(1) {
+            if !entry.contains(&next_idx) {
+                entry.push(next_idx);
+            }
+        }
+    }
+
+    let targets: Vec<(String, Vec<i64>)> = targets_map
+        .into_iter()
+        .filter(|(_, indices)| !indices.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+
+    let siblings = match store
+        .fetch_adjacent_chunks_batch_scoped(tenant_id, user_id, &targets)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(
+                tenant_id = %tenant_id,
+                error = %e,
+                "Batched adjacent sibling lookup skipped"
+            );
+            return;
+        }
+    };
+    if siblings.is_empty() {
+        return;
+    }
+
+    let sibling_map: HashMap<(&str, i64), &RagChunk> = siblings
+        .iter()
+        .map(|s| ((s.document_id.as_str(), s.chunk_index), s))
+        .collect();
+
     for detailed in results.iter_mut().take(4) {
         let hit = &mut detailed.result;
-        let mut adj_indices = Vec::with_capacity(2);
-        if let Some(prev_idx) = hit.chunk.chunk_index.checked_sub(1).filter(|&i| i >= 0) {
-            adj_indices.push(prev_idx);
-        }
-        if let Some(next_idx) = hit.chunk.chunk_index.checked_add(1) {
-            adj_indices.push(next_idx);
-        }
-        if adj_indices.is_empty() {
-            continue;
-        }
-        let siblings = match store
-            .fetch_adjacent_chunks_scoped(tenant_id, user_id, &hit.chunk.document_id, &adj_indices)
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!(
-                    tenant_id = %tenant_id,
-                    doc_id = %hit.chunk.document_id,
-                    error = %e,
-                    "Adjacent sibling lookup skipped"
-                );
-                continue;
-            }
-        };
-        if siblings.is_empty() {
-            continue;
-        }
-
         let hit_section = hit
             .chunk
             .metadata
             .as_ref()
             .and_then(|m| m.section_title.as_deref());
+        let doc_id = hit.chunk.document_id.as_str();
+
         let prev_sib = hit.chunk.chunk_index.checked_sub(1).and_then(|prev_idx| {
-            siblings
-                .iter()
-                .find(|s| {
-                    s.chunk_index == prev_idx
-                        && s.metadata.as_ref().and_then(|m| m.section_title.as_deref())
-                            == hit_section
+            sibling_map
+                .get(&(doc_id, prev_idx))
+                .filter(|s| {
+                    s.metadata.as_ref().and_then(|m| m.section_title.as_deref()) == hit_section
                 })
                 .map(|s| s.content.as_str())
         });
         let next_sib = hit.chunk.chunk_index.checked_add(1).and_then(|next_idx| {
-            siblings
-                .iter()
-                .find(|s| {
-                    s.chunk_index == next_idx
-                        && s.metadata.as_ref().and_then(|m| m.section_title.as_deref())
-                            == hit_section
+            sibling_map
+                .get(&(doc_id, next_idx))
+                .filter(|s| {
+                    s.metadata.as_ref().and_then(|m| m.section_title.as_deref()) == hit_section
                 })
                 .map(|s| s.content.as_str())
         });
@@ -696,5 +759,158 @@ mod tests {
                 item.result.chunk.content
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_retriever_multi_aspect_decomposition_and_embed_cache_reuse() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email) VALUES ('u_ma', 'u_ma', 'x', 'ma@test.local')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+
+        let store = RagStore::new(pool);
+        let engine = EmbeddingEngine::new();
+        let now = chrono::Utc::now();
+
+        store
+            .insert_document(&RagDocument {
+                id: "doc_msa".to_string(),
+                user_id: "u_ma".to_string(),
+                filename: "msa_2026.pdf".to_string(),
+                domain: Some("legal".to_string()),
+                content_hash: "hash_msa".to_string(),
+                page_count: Some(3),
+                chunk_count: Some(3),
+                status: DocumentStatus::Ready,
+                created_at: now,
+                updated_at: now,
+                collection_id: None,
+                effective_date: None,
+                version_label: None,
+                supersedes_document_id: None,
+            })
+            .await
+            .expect("insert doc");
+
+        let contents = [
+            "Termination notice requires 60 days prior written notice before renewal.",
+            "Liability cap limits aggregate damages to twelve months of paid fees.",
+            "Governing law shall be the State of Delaware without conflict rules.",
+        ];
+        let chunks: Vec<RagChunk> = contents
+            .iter()
+            .enumerate()
+            .map(|(i, text)| RagChunk {
+                id: format!("ma_{i}"),
+                document_id: "doc_msa".to_string(),
+                chunk_index: i64::try_from(i).unwrap_or(0),
+                content: (*text).to_string(),
+                embedding: Some(engine.embed(text)),
+                metadata: Some(ChunkMetadata {
+                    page_number: Some(i64::try_from(i + 1).unwrap_or(1)),
+                    section_title: Some(format!("Section {i}")),
+                    ..Default::default()
+                }),
+                token_count: Some(12),
+                created_at: now,
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
+            })
+            .collect();
+        store.insert_chunks(&chunks).await.expect("insert chunks");
+
+        let retriever = DocumentRetriever::with_cache(store.clone(), QueryEmbeddingCache::new());
+        assert!(retriever.embed_cache.is_empty());
+
+        let hits = retriever
+            .retrieve_scoped(
+                "default",
+                &RetrievalQuery {
+                    query_text:
+                        "What are the termination notice, liability cap, and governing law?"
+                            .to_string(),
+                    user_id: "u_ma".to_string(),
+                    document_ids: None,
+                    top_k: 3,
+                    min_similarity: 0.05,
+                },
+                None,
+            )
+            .await
+            .expect("multi-aspect retrieve");
+
+        assert_eq!(hits.len(), 3);
+        assert_eq!(retriever.embed_cache.len(), 3);
+
+        // Second identical query reuses cached subquery embeddings cleanly.
+        let hits_cached = retriever
+            .retrieve_scoped(
+                "default",
+                &RetrievalQuery {
+                    query_text:
+                        "What are the termination notice, liability cap, and governing law?"
+                            .to_string(),
+                    user_id: "u_ma".to_string(),
+                    document_ids: None,
+                    top_k: 3,
+                    min_similarity: 0.05,
+                },
+                None,
+            )
+            .await
+            .expect("cached multi-aspect retrieve");
+        assert_eq!(hits_cached.len(), 3);
+        assert_eq!(retriever.embed_cache.len(), 3);
+
+        // Process-wide shared cache check across independent DocumentRetriever::new instances.
+        let r1 = DocumentRetriever::new(store.clone());
+        let r2 = DocumentRetriever::new(store);
+        let unique_query = format!(
+            "What is the governing law Delaware unique_cache_probe_{}?",
+            uuid::Uuid::new_v4()
+        );
+        let len_before = r1.embed_cache.len();
+        let _ = r1
+            .retrieve_scoped(
+                "default",
+                &RetrievalQuery {
+                    query_text: unique_query.clone(),
+                    user_id: "u_ma".to_string(),
+                    document_ids: None,
+                    top_k: 1,
+                    min_similarity: 0.01,
+                },
+                None,
+            )
+            .await
+            .expect("shared cache prime");
+        assert!(r2.embed_cache.len() > len_before);
+        let len_after_r1 = r2.embed_cache.len();
+        let _ = r2
+            .retrieve_scoped(
+                "default",
+                &RetrievalQuery {
+                    query_text: unique_query,
+                    user_id: "u_ma".to_string(),
+                    document_ids: None,
+                    top_k: 1,
+                    min_similarity: 0.01,
+                },
+                None,
+            )
+            .await
+            .expect("shared cache hit");
+        assert_eq!(r2.embed_cache.len(), len_after_r1);
     }
 }

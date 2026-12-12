@@ -132,27 +132,43 @@ impl<'a> ScenarioClassifier<'a> {
         })
     }
 
-    /// Seeds the scenario_index table by embedding all unseeded or mismatched archetype example queries.
+    /// Seeds the `scenario_index` table by embedding all unseeded or model/version-mismatched
+    /// archetype example queries on blocking worker threads.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries fail or if the `spawn_blocking` embedding task fails.
+    ///
+    /// # Panics
+    /// Never.
     pub async fn seed_archetype_vectors_on_startup(
         &self,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // FIX: H-2 — Use active model name/version from EmbeddingEngine instead of hardcoded MiniLM constants.
+        let active_model = self.engine.active_model_name();
+        let active_version = self.engine.active_model_version();
+
         let unseeded_rows = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, example_query FROM scenario_index WHERE length(vector_blob) = 0 OR embedding_model != $1",
+            "SELECT id, example_query FROM scenario_index
+             WHERE length(vector_blob) = 0 OR embedding_model != $1 OR model_version != $2",
         )
-        .bind(crate::rag::types::DEFAULT_EMBEDDING_MODEL)
+        .bind(active_model)
+        .bind(active_version)
         .fetch_all(self.pool)
         .await?;
 
         let count = unseeded_rows.len();
         for (id, example_query) in unseeded_rows {
-            let vector = self.engine.embed(&example_query);
+            // ARCH: §6 Async Rules — Offload CPU-bound embedding inference to spawn_blocking.
+            let engine = *self.engine;
+            let query_owned = example_query;
+            let vector = tokio::task::spawn_blocking(move || engine.embed(&query_owned)).await?;
             let blob = crate::rag::types::embedding_to_bytes(&vector);
             sqlx::query(
                 "UPDATE scenario_index SET vector_blob = ?1, embedding_model = ?2, model_version = ?3 WHERE id = ?4",
             )
             .bind(blob)
-            .bind(crate::rag::types::DEFAULT_EMBEDDING_MODEL)
-            .bind(crate::rag::types::DEFAULT_MODEL_VERSION)
+            .bind(active_model)
+            .bind(active_version)
             .bind(id)
             .execute(self.pool)
             .await?;
@@ -160,7 +176,8 @@ impl<'a> ScenarioClassifier<'a> {
 
         if count > 0 {
             tracing::info!(
-                model = crate::rag::types::DEFAULT_EMBEDDING_MODEL,
+                model = active_model,
+                version = active_version,
                 "ScenarioClassifier: seeded/updated {} archetype vectors",
                 count
             );
@@ -179,12 +196,15 @@ impl<'a> ScenarioClassifier<'a> {
             }
         }
 
+        let active_model = self.engine.active_model_name();
+        let active_version = self.engine.active_model_version();
         let rows = sqlx::query_as::<_, (String, String, String, String, String, Vec<u8>)>(
             "SELECT label, domain, task_type, expertise, intent_class, vector_blob
              FROM scenario_index
-             WHERE length(vector_blob) > 0 AND embedding_model = $1",
+             WHERE length(vector_blob) > 0 AND embedding_model = $1 AND model_version = $2",
         )
-        .bind(crate::rag::types::DEFAULT_EMBEDDING_MODEL)
+        .bind(active_model)
+        .bind(active_version)
         .fetch_all(self.pool)
         .await?;
 
@@ -207,5 +227,55 @@ impl<'a> ScenarioClassifier<'a> {
         }
 
         Ok(mapped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    #[tokio::test]
+    async fn seed_and_load_archetypes_use_active_engine_model_and_version() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("connect sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("run migrations");
+
+        // Force stale/mismatched model metadata on existing seeded rows so startup seeding re-embeds them.
+        sqlx::query(
+            "UPDATE scenario_index SET embedding_model = 'stale-model', model_version = '0.0'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark stale");
+
+        let engine = EmbeddingEngine::new();
+        let classifier = ScenarioClassifier::new(&pool, &engine);
+        classifier
+            .seed_archetype_vectors_on_startup()
+            .await
+            .expect("seed archetypes");
+
+        let rows = classifier
+            .load_seeded_archetype_rows()
+            .await
+            .expect("load seeded archetypes");
+        assert!(!rows.is_empty());
+
+        let mismatched_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM scenario_index WHERE embedding_model != ?1 OR model_version != ?2 OR length(vector_blob) = 0",
+        )
+        .bind(engine.active_model_name())
+        .bind(engine.active_model_version())
+        .fetch_one(&pool)
+        .await
+        .expect("check model parity");
+        assert_eq!(mismatched_count, 0);
     }
 }

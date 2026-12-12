@@ -90,10 +90,14 @@ async fn main() -> anyhow::Result<()> {
     // Run migrations
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    let embedding_engine = Arc::new(token_compress_engine::rag::embeddings::EmbeddingEngine::new());
+    // ARCH: ARCHITECTURE.md §3.2, §6 — Warm ONNX embedding engine and optional cross-encoder
+    // reranker on spawn_blocking so async Tokio worker threads never block on model initialization.
+    let embedding_engine = Arc::new(
+        tokio::task::spawn_blocking(token_compress_engine::rag::embeddings::EmbeddingEngine::new)
+            .await
+            .map_err(|e| anyhow::anyhow!("EmbeddingEngine startup warm task failed: {e}"))?,
+    );
 
-    // ARCH: ARCHITECTURE.md §3.2, §6 — Warm optional ONNX cross-encoder reranker on spawn_blocking
-    // so async Tokio worker threads never block on first retrieval.
     if let Err(err) =
         tokio::task::spawn_blocking(token_compress_engine::rag::embeddings::OryxReranker::new).await
     {

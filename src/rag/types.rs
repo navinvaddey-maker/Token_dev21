@@ -266,9 +266,10 @@ impl Default for RetrievalQuery {
 
 /// Configuration for the PDF chunking strategy.
 ///
-/// Calibrated for `all-MiniLM-L6-v2`:
-/// - 200 words (~250-260 word-pieces) fits comfortably inside the 256/512 token context window.
-/// - 32 words overlap ensures semantic continuity across chunk boundaries without truncation.
+/// // ARCH: ARCHITECTURE.md §3.1 — Calibrated for `all-MiniLM-L6-v2` safe token window:
+/// - 140 words (~185-210 word-pieces with contextual metadata headers) fits comfortably inside the
+///   256 WordPiece limit without silent tail truncation.
+/// - 28 words overlap ensures semantic continuity across chunk boundaries.
 #[derive(Debug, Clone)]
 pub struct ChunkingConfig {
     pub chunk_size_tokens: usize,
@@ -280,8 +281,8 @@ pub struct ChunkingConfig {
 impl Default for ChunkingConfig {
     fn default() -> Self {
         Self {
-            chunk_size_tokens: 200,
-            overlap_tokens: 32,
+            chunk_size_tokens: 140,
+            overlap_tokens: 28,
             max_pages: 500,
             max_file_size_bytes: 50 * 1024 * 1024, // 50 MB
         }

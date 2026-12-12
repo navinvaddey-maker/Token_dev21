@@ -403,6 +403,17 @@ impl ScenarioModeRouter {
             }
         }
 
+        // ARCH: ARCHITECTURE.md §3.2 — Contextualize Turn 2+ follow-up queries against
+        // `PromptStateLedger` for Cloud RAG retrieval while keeping raw `question` for builders/display.
+        let retrieval_question = match continuation {
+            Some(cont) => crate::rag::query_rewriter::QueryRewriter::contextualize_followup_query(
+                question,
+                Some(&cont.prior_objective),
+                &cont.active_constraints,
+            ),
+            None => question.to_string(),
+        };
+
         match app_mode.trim().to_lowercase().as_str() {
             "scenario" => {
                 let d_key = domain_key.ok_or_else(|| {
@@ -502,7 +513,7 @@ impl ScenarioModeRouter {
                                     retriever,
                                     tenant_id,
                                     user_id,
-                                    question,
+                                    &retrieval_question,
                                     document_ids,
                                     adaptive_top_k,
                                     min_sim,
@@ -621,6 +632,9 @@ impl ScenarioModeRouter {
                         }
                     }
                 }
+
+                let (filtered_chunks, semantic_scores_opt) =
+                    order_chunks_by_document_flow_with_scores(filtered_chunks, semantic_scores_opt);
 
                 let mut deep_blueprint_opt: Option<DeepBlueprintMeta> = None;
                 let mut resp = if filtered_chunks.is_empty() && !options.exclude_evidence {
@@ -877,7 +891,7 @@ impl ScenarioModeRouter {
                                     retriever,
                                     tenant_id,
                                     user_id,
-                                    question,
+                                    &retrieval_question,
                                     document_ids,
                                     5,
                                     0.20,
@@ -890,10 +904,16 @@ impl ScenarioModeRouter {
                         }
                     };
 
+                let (filtered_chunks, semantic_scores_opt) =
+                    order_chunks_by_document_flow_with_scores(filtered_chunks, semantic_scores_opt);
+
                 let mut compressed_objective: Option<String> = None;
                 let mut derived_rag_opt: Option<
                     crate::npae::aggressive::rag_context::DerivedRagContext,
                 > = None;
+                let (filtered_chunks, semantic_scores_opt) =
+                    order_chunks_by_document_flow_with_scores(filtered_chunks, semantic_scores_opt);
+
                 let mut deep_blueprint_opt: Option<DeepBlueprintMeta> = None;
                 if let (Some(cm), Some(orch)) = (compression_mode, orchestrator) {
                     if !filtered_chunks.is_empty() || options.exclude_evidence {
@@ -1297,6 +1317,84 @@ async fn retrieve_cloud_chunks(
         .map(|h| crate::types::RagChunk::from(h.result))
         .collect();
     Ok((chunks, semantic_scores))
+}
+
+#[derive(PartialEq, Eq)]
+struct ChunkOrderKey {
+    domain_tag: String,
+    content: String,
+    source_file: String,
+    document_id: Option<String>,
+    page_number: Option<u32>,
+    chunk_index: Option<i64>,
+    similarity_bits: Option<u32>,
+}
+
+impl ChunkOrderKey {
+    fn from_chunk(chunk: &crate::types::RagChunk) -> Self {
+        let meta = chunk.metadata.as_ref();
+        Self {
+            domain_tag: chunk.domain_tag.clone(),
+            content: chunk.content.clone(),
+            source_file: meta.map(|m| m.source_file.clone()).unwrap_or_default(),
+            document_id: meta.and_then(|m| m.document_id.clone()),
+            page_number: meta.and_then(|m| m.page_number),
+            chunk_index: meta.and_then(|m| m.chunk_index),
+            similarity_bits: meta.and_then(|m| m.similarity_score).map(f32::to_bits),
+        }
+    }
+}
+
+/// Reorders `chunks` via [`crate::scenario::context_packer::ContextPacker::order_chunks_by_document_flow`]
+/// while keeping parallel `semantic_scores` (when `Some`) aligned 1-to-1 with each chunk.
+///
+/// // ARCH: ARCHITECTURE.md §2.1, §3.1 — Preserves evidence-card `semantic_score` alignment when
+/// // chunks are regrouped by document and sorted in natural `(page_number, chunk_index)` order.
+///
+/// # Panics
+/// Never.
+fn order_chunks_by_document_flow_with_scores(
+    chunks: Vec<crate::types::RagChunk>,
+    semantic_scores: Option<Vec<Option<f32>>>,
+) -> (Vec<crate::types::RagChunk>, Option<Vec<Option<f32>>>) {
+    if chunks.len() <= 1 {
+        return (chunks, semantic_scores);
+    }
+    let Some(scores) = semantic_scores else {
+        return (
+            crate::scenario::context_packer::ContextPacker::order_chunks_by_document_flow(chunks),
+            None,
+        );
+    };
+
+    let mut orig_slots: Vec<(bool, ChunkOrderKey, Option<f32>)> = chunks
+        .iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            (
+                false,
+                ChunkOrderKey::from_chunk(chunk),
+                scores.get(idx).copied().flatten(),
+            )
+        })
+        .collect();
+
+    let ordered_chunks =
+        crate::scenario::context_packer::ContextPacker::order_chunks_by_document_flow(chunks);
+    let mut ordered_scores = Vec::with_capacity(ordered_chunks.len());
+    for chunk in &ordered_chunks {
+        let key = ChunkOrderKey::from_chunk(chunk);
+        let matched_score = orig_slots
+            .iter_mut()
+            .find(|(used, slot_key, _)| !*used && *slot_key == key)
+            .and_then(|(used, _, score)| {
+                *used = true;
+                *score
+            });
+        ordered_scores.push(matched_score);
+    }
+
+    (ordered_chunks, Some(ordered_scores))
 }
 
 async fn resolve_lifecycle_counts(
@@ -2886,5 +2984,177 @@ mod tests {
         assert!(followup.chars().count() <= 256);
         assert!(followup.contains("liability"));
         assert!(followup.contains("jurisdiction"));
+    }
+
+    #[test]
+    fn test_order_chunks_by_document_flow_with_scores_preserves_alignment() {
+        use crate::types::{ChunkMetadata, RagChunk};
+
+        let c0 = RagChunk {
+            domain_tag: "legal".into(),
+            content: "doc_b p5 c2".into(),
+            metadata: Some(ChunkMetadata {
+                source_file: "b.pdf".into(),
+                document_id: Some("doc_b".into()),
+                page_number: Some(5),
+                chunk_index: Some(2),
+                similarity_score: Some(0.60),
+                ..Default::default()
+            }),
+        };
+        let c1 = RagChunk {
+            domain_tag: "legal".into(),
+            content: "doc_a p1 c0".into(),
+            metadata: Some(ChunkMetadata {
+                source_file: "a.pdf".into(),
+                document_id: Some("doc_a".into()),
+                page_number: Some(1),
+                chunk_index: Some(0),
+                similarity_score: Some(0.75),
+                ..Default::default()
+            }),
+        };
+        let c2 = RagChunk {
+            domain_tag: "legal".into(),
+            content: "doc_b p1 c0".into(),
+            metadata: Some(ChunkMetadata {
+                source_file: "b.pdf".into(),
+                document_id: Some("doc_b".into()),
+                page_number: Some(1),
+                chunk_index: Some(0),
+                similarity_score: Some(0.92),
+                ..Default::default()
+            }),
+        };
+
+        let (ordered, scores) = order_chunks_by_document_flow_with_scores(
+            vec![c0, c1, c2],
+            Some(vec![Some(0.61), None, Some(0.93)]),
+        );
+        let contents: Vec<&str> = ordered.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(contents, vec!["doc_b p1 c0", "doc_b p5 c2", "doc_a p1 c0"]);
+        assert_eq!(scores, Some(vec![Some(0.93), Some(0.61), None]));
+    }
+
+    #[tokio::test]
+    async fn test_handle_ask_contextualizes_followup_retrieval_without_mutating_question() {
+        use crate::rag::embeddings::EmbeddingEngine;
+        use crate::rag::types::{ChunkMetadata, DocumentStatus, RagChunk, RagDocument};
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("memory db");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email) VALUES ('u_cont', 'u_cont', 'x', 'cont@test.local')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert user");
+
+        let store = RagStore::new(pool);
+        let engine = EmbeddingEngine::new();
+        let now = chrono::Utc::now();
+
+        store
+            .insert_document_with_tenant(
+                &RagDocument {
+                    id: "doc_cont".to_string(),
+                    user_id: "u_cont".to_string(),
+                    filename: "vendor_msa.pdf".to_string(),
+                    domain: Some("legal_docs".to_string()),
+                    content_hash: "hash_doc_cont".to_string(),
+                    page_count: Some(1),
+                    chunk_count: Some(1),
+                    status: DocumentStatus::Ready,
+                    created_at: now,
+                    updated_at: now,
+                    collection_id: None,
+                    effective_date: None,
+                    version_label: None,
+                    supersedes_document_id: None,
+                },
+                "default",
+            )
+            .await
+            .expect("insert doc");
+
+        let content = "Vendor MSA aggregate liability cap is $500,000 per contract year.";
+        store
+            .insert_chunks(&[RagChunk {
+                id: "c_cont".to_string(),
+                document_id: "doc_cont".to_string(),
+                chunk_index: 0,
+                content: content.to_string(),
+                embedding: Some(engine.embed(content)),
+                metadata: Some(ChunkMetadata {
+                    page_number: Some(2),
+                    ..Default::default()
+                }),
+                token_count: Some(12),
+                created_at: now,
+                embedding_model: engine.active_model_name().to_string(),
+                model_version: engine.active_model_version().to_string(),
+            }])
+            .await
+            .expect("insert chunks");
+
+        let retriever = DocumentRetriever::new(store);
+        let domain_registry = Arc::new(
+            ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")
+                .expect("domains.json"),
+        );
+        let style_registry = Arc::new(
+            ScenarioStyleRegistry::load_from_file("config/scenario/styles.json", "prompts/styles")
+                .expect("styles.json"),
+        );
+        let egress_guard = Arc::new(
+            ScenarioEgressGuard::load_from_file("config/scenario/egress.json")
+                .expect("egress.json"),
+        );
+        let router = ScenarioModeRouter::new(
+            domain_registry,
+            style_registry,
+            egress_guard,
+            "prompts/styles".to_string(),
+        );
+
+        let continuation = ScenarioContinuationContext {
+            turn_number: 2,
+            prior_objective: "Analyze Vendor MSA liability terms".to_string(),
+            active_constraints: vec!["Contract year".to_string()],
+        };
+
+        let resp = router
+            .handle_ask(ScenarioAskInput {
+                tenant_id: "default",
+                app_mode: "scenario",
+                domain_key: Some("legal"),
+                style_key: None,
+                geography: None,
+                question: "What is its cap?",
+                user_id: "u_cont",
+                user_business_type: "legal",
+                compression_mode: None,
+                retriever: &retriever,
+                orchestrator: None,
+                data_source: ScenarioDataSource::Cloud,
+                detail_level: None,
+                document_ids: None,
+                continuation: Some(&continuation),
+            })
+            .await
+            .expect("scenario followup with continuation");
+        assert!(
+            resp.output_text.contains("$500,000"),
+            "Expected contextualized Turn 2+ query to retrieve liability cap chunk: {}",
+            resp.output_text
+        );
+        assert!(resp.output_text.contains("What is its cap?"));
     }
 }

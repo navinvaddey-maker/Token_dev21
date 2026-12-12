@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tracing::{error, info};
 use uuid::Uuid;
 
+use super::embed_cache::EmbeddingWindowBudget;
 use super::embeddings::EmbeddingEngine;
 use super::store::RagStore;
 use super::types::{
@@ -18,6 +19,7 @@ use super::types::{
 };
 use crate::npae::aggressive::config::{ConfigHandle, UnifiedConfig};
 use crate::utils::chunker::{ChunkingOptions, OryxTextChunker};
+use crate::utils::text::OryxTextMatcher;
 
 /// RAII drop guard guaranteeing that a temporary file is deleted on exit, return, or panic.
 struct TempFileGuard {
@@ -368,11 +370,10 @@ impl DocumentIngester {
                     ));
                 }
 
-                // Auto-detect domain based on the first two pages
-                let first_two_pages_text =
-                    pages.iter().take(2).cloned().collect::<Vec<_>>().join("\n");
+                // Auto-detect domain based on up to the first five pages
+                let domain_sample_text = pages.iter().take(5).cloned().collect::<Vec<_>>().join("\n");
                 let detected_domain =
-                    detect_domain(&first_two_pages_text, unified_cfg_opt.as_deref());
+                    detect_domain(&domain_sample_text, unified_cfg_opt.as_deref());
 
                 // Chunk the text and embed in bounded batches with cooperative cancellation.
                 // FIX: C2 / M3 — stamp the actual embedding model & version used for each batch
@@ -440,33 +441,29 @@ impl DocumentIngester {
             Ok(Ok((page_count, chunks, detected_domain))) => {
                 let chunk_count = chunks.len();
 
-                // Save all chunks to the database
-                if let Err(e) = self.store.insert_chunks(&chunks).await {
-                    error!("Failed to store chunks for document {}: {}", doc_id, e);
+                // ARCH: ARCHITECTURE.md §3.1 — Atomically commit chunks and Ready status in one tx.
+                if let Err(e) = self
+                    .store
+                    .commit_ingested_document_chunks(
+                        &doc_id,
+                        &chunks,
+                        i64::try_from(page_count).unwrap_or(i64::MAX),
+                        detected_domain.as_deref(),
+                    )
+                    .await
+                {
+                    error!(
+                        "Failed to atomically commit chunks for document {}: {}",
+                        doc_id, e
+                    );
                     if let Err(status_err) = self
                         .store
                         .update_document_status(&doc_id, DocumentStatus::Failed, 0, 0, None)
                         .await
                     {
-                        tracing::warn!(doc_id = %doc_id, error = %status_err, "Failed to update failed document status after chunk insert error");
+                        tracing::warn!(doc_id = %doc_id, error = %status_err, "Failed to update failed document status after atomic commit error");
                     }
-                    return Err(format!("Database error writing chunks: {}", e));
-                }
-
-                // Update document to Ready with statistics
-                if let Err(e) = self
-                    .store
-                    .update_document_status(
-                        &doc_id,
-                        DocumentStatus::Ready,
-                        chunk_count as i64,
-                        page_count as i64,
-                        detected_domain.as_deref(),
-                    )
-                    .await
-                {
-                    error!("Failed to update document status for {}: {}", doc_id, e);
-                    return Err(format!("Database error updating document metadata: {}", e));
+                    return Err(format!("Database error committing chunks: {}", e));
                 }
 
                 Ok(IngestionResult {
@@ -518,7 +515,8 @@ impl DocumentIngester {
     }
 }
 
-/// Auto-detects domain from text against unified domain taxonomy.
+/// Auto-detects domain from text against unified domain taxonomy using whole-word/phrase
+/// boundary matching.
 ///
 /// Uses in-memory `config` if provided without reading from disk (GAP-37);
 /// falls back to loading `config/unified.json` from disk if `config` is `None`.
@@ -527,24 +525,14 @@ impl DocumentIngester {
 /// Never panics.
 pub fn detect_domain(text: &str, config: Option<&UnifiedConfig>) -> Option<String> {
     let text_lower = text.to_lowercase();
-    let mut best_domain = None;
-    let mut max_matches = 0;
 
     if let Some(cfg) = config {
-        for dt in &cfg.domain_taxonomy {
-            let mut matches = 0;
-            for kw in &dt.keywords {
-                let kw_lower = kw.to_lowercase();
-                if text_lower.contains(&kw_lower) {
-                    matches += 1;
-                }
-            }
-            if matches > max_matches && matches > 0 {
-                max_matches = matches;
-                best_domain = Some(dt.domain.clone());
-            }
-        }
-        return best_domain;
+        return score_domain_taxonomy(
+            &text_lower,
+            cfg.domain_taxonomy
+                .iter()
+                .map(|dt| (dt.domain.as_str(), dt.keywords.as_slice())),
+        );
     }
 
     let config_path = "config/unified.json";
@@ -568,24 +556,42 @@ pub fn detect_domain(text: &str, config: Option<&UnifiedConfig>) -> Option<Strin
         Err(_) => return None,
     };
 
-    for dt in taxonomy.domain_taxonomy {
-        let mut matches = 0;
-        for kw in &dt.keywords {
+    score_domain_taxonomy(
+        &text_lower,
+        taxonomy
+            .domain_taxonomy
+            .iter()
+            .map(|dt| (dt.domain.as_str(), dt.keywords.as_slice())),
+    )
+}
+
+/// Scores domain taxonomy entries against `text_lower` using word/phrase boundary checks.
+fn score_domain_taxonomy<'a>(
+    text_lower: &str,
+    entries: impl Iterator<Item = (&'a str, &'a [String])>,
+) -> Option<String> {
+    let mut best_domain: Option<String> = None;
+    let mut max_matches = 0usize;
+
+    for (domain, keywords) in entries {
+        let mut matches = 0usize;
+        for kw in keywords {
             let kw_lower = kw.to_lowercase();
-            if text_lower.contains(&kw_lower) {
+            if OryxTextMatcher::contains_whole_word_or_phrase(text_lower, &kw_lower) {
                 matches += 1;
             }
         }
         if matches > max_matches && matches > 0 {
             max_matches = matches;
-            best_domain = Some(dt.domain);
+            best_domain = Some(domain.to_string());
         }
     }
 
     best_domain
 }
 
-/// Boundary-aware chunking backed by [`OryxTextChunker::chunk_pages`].
+/// Boundary-aware chunking backed by [`OryxTextChunker::chunk_pages`], bounded by the active
+/// embedding model's safe token window via [`EmbeddingWindowBudget`].
 ///
 /// Preserves sentence, citation, paragraph, and table boundaries while attaching active
 /// `section_title`, UTF-8 byte offsets, `source_reliability`, and `verification_status`.
@@ -599,14 +605,24 @@ fn chunk_text(
     embedding_model: &str,
     model_version: &str,
 ) -> Vec<RagChunk> {
-    let target_words = config.chunk_size_tokens.max(1);
+    // ARCH: ARCHITECTURE.md §3.1 — When using the default chunk size, adopt the active model's
+    // safe word window (320 words for BGE vs 140 words for MiniLM); otherwise cap caller budgets
+    // to the active model's window.
+    let model_word_cap = EmbeddingWindowBudget::max_chunk_words_for_model(embedding_model).max(1);
+    let target_words = if config.chunk_size_tokens == ChunkingConfig::default().chunk_size_tokens {
+        model_word_cap
+    } else {
+        config.chunk_size_tokens.max(1).min(model_word_cap)
+    };
     let max_words = target_words
         .saturating_add((target_words * 3) / 10)
-        .max(target_words);
+        .max(target_words)
+        .min(model_word_cap.saturating_add(model_word_cap / 5));
+    let overlap_words = config.overlap_tokens.min(target_words / 2);
     let opts = ChunkingOptions {
         target_words,
         max_words,
-        overlap_words: config.overlap_tokens,
+        overlap_words,
         min_chunk_words: 12,
     };
 
@@ -716,5 +732,98 @@ mod tests {
             Some(&config),
         );
         assert_eq!(domain.as_deref(), Some("pharma"));
+    }
+
+    #[test]
+    fn test_detect_domain_respects_whole_word_boundaries() {
+        let taxonomy = vec![
+            DomainTaxonomy {
+                domain: "software".to_string(),
+                keywords: vec!["app".to_string()],
+                ..Default::default()
+            },
+            DomainTaxonomy {
+                domain: "finance".to_string(),
+                keywords: vec!["earn".to_string()],
+                ..Default::default()
+            },
+        ];
+        let config = UnifiedConfig {
+            domain_taxonomy: taxonomy,
+            roles: vec![],
+            constraints: vec![],
+        };
+        // Substrings inside "appraisal" and "learn" must NOT match "app" or "earn".
+        assert_eq!(
+            detect_domain(
+                "Please learn how home appraisal values appreciate over time.",
+                Some(&config)
+            ),
+            None
+        );
+        assert_eq!(
+            detect_domain(
+                "We built a new app for enterprise customers.",
+                Some(&config)
+            )
+            .as_deref(),
+            Some("software")
+        );
+    }
+
+    #[test]
+    fn test_chunk_text_caps_word_budget_by_active_model_window() {
+        let long_page = (0..450)
+            .map(|i| format!("Sentence {i} verifies bounded embedding window chunking."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let oversized_cfg = ChunkingConfig {
+            chunk_size_tokens: 400,
+            overlap_tokens: 40,
+            ..Default::default()
+        };
+
+        let minilm_chunks = chunk_text(
+            std::slice::from_ref(&long_page),
+            "spec.pdf",
+            &oversized_cfg,
+            crate::rag::types::DEFAULT_EMBEDDING_MODEL,
+            "1.0",
+        );
+        assert!(minilm_chunks.len() > 1);
+        for c in &minilm_chunks {
+            let wc = c.content.split_whitespace().count();
+            assert!(
+                wc <= 168,
+                "MiniLM chunk exceeded capped max_words (got {wc})"
+            );
+        }
+
+        let bge_chunks = chunk_text(
+            std::slice::from_ref(&long_page),
+            "spec.pdf",
+            &oversized_cfg,
+            "BAAI/bge-small-en-v1.5",
+            "1.0",
+        );
+        assert!(bge_chunks.len() < minilm_chunks.len());
+
+        // With ChunkingConfig::default(), BGE expands to its 320-word window while MiniLM stays at 140.
+        let default_cfg = ChunkingConfig::default();
+        let default_minilm = chunk_text(
+            std::slice::from_ref(&long_page),
+            "spec.pdf",
+            &default_cfg,
+            crate::rag::types::DEFAULT_EMBEDDING_MODEL,
+            "1.0",
+        );
+        let default_bge = chunk_text(
+            &[long_page],
+            "spec.pdf",
+            &default_cfg,
+            "bge-small-en-v1.5",
+            "1.0",
+        );
+        assert!(default_bge.len() < default_minilm.len());
     }
 }

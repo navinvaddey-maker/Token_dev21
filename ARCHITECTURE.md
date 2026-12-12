@@ -5,8 +5,8 @@ Project      : token_compress_engine
 Stack        : Rust | Axum | SQLite → PostgreSQL (GAP-15 migration path)
 Scale        : Monolithic service, designed for millions of records
 Owner        : navinvaddey
-Version      : 3.14.0 (Unified AskMyDocs Deep Blueprint, Query X-Ray Analytical Desk & Multi-Hop Gap-Closing Agent)
-Last updated : 2026-12-11 by Antigravity
+Version      : 3.15.0 (Asymmetric BGE-small-en-v1.5 Support, Auto-Cached BGE Cross-Encoder Reranker & Tenant-Scoped DocumentReembedder)
+Last updated : 2026-12-12 by Antigravity
 Status       : Single Canonical Source of Truth (consolidated from v1, v2, v3, and recent implementations)
 ```
 
@@ -227,60 +227,48 @@ The Ask (RAG) workspace (`static/index.html`, `static/app.js`, `static/rag_works
 
 | Component | File | What it does |
 |---|---|---|
-| `EmbeddingEngine` | `src/rag/embeddings.rs` | Local all-MiniLM-L6-v2 ONNX neural embeddings (384-dim, L2-normalized) with deterministic FNV-1a feature-hashing fallback. |
-| `DocumentIngester` | `src/rag/ingest.rs` | PDF → text (pdf-extract crate) → sliding window chunks → hash embed → SQLite BLOB |
-| `RagStore` | `src/rag/store.rs` | CRUD for `rag_documents` + `rag_chunks`. Full-table cosine scan in Rust. |
-| `DocumentRetriever` | `src/rag/retriever.rs` | Embed query → cosine search → log metrics to `rag_retrieval_logs` |
+| `EmbeddingModelRegistry` | `src/rag/model_registry.rs` | Offline-safe model resolution (`bge-small-en-v1.5` 512-token asymmetric or `all-MiniLM-L6-v2`), BGE query instruction prefixing, and auto-cached `bge-reranker-base` gating. |
+| `EmbeddingEngine` & `OryxReranker` | `src/rag/embeddings.rs` | Local 384-dim L2-normalized ONNX embeddings (`bge-small-en-v1.5` / `all-MiniLM-L6-v2`) with FNV-1a fallback, asymmetric `embed_query()`, and optional `BAAI/bge-reranker-base` cross-encoder reranking. |
+| `QueryEmbeddingCache` & `EmbeddingWindowBudget` | `src/rag/embed_cache.rs` | Bounded `DashMap` query vector cache keyed by `(active_model_name, query)` using `embed_query()`, plus per-model chunk word budgets (`140` MiniLM / `320` BGE). |
+| `DocumentIngester` | `src/rag/ingest.rs` | PDF extraction → `OryxTextChunker` contextual headers + model-aware word caps → `embed_batch_with_model` → transactional SQLite BLOB + FTS5 sync. |
+| `DocumentReembedder` | `src/rag/reembed.rs` | Tenant-scoped (`(tenant_id, user_id)`) batch re-embedding of stale/hash chunks to the active neural model in `spawn_blocking` + atomic DB transactions. |
+| `RagStore` | `src/rag/store.rs` | Tenant/user/model-scoped CRUD + split dense cosine & FTS5 BM25 RRF (`k=60`) hybrid search, bitemporal supersession filtering, and `±1` sibling stitching. |
+| `DocumentRetriever` | `src/rag/retriever.rs` | Query rewriting/decomposition → cached `embed_query()` → hybrid search → optional `OryxReranker` calibration → `QueryDiagnostics` + `rag_retrieval_logs`. |
 
-### 3.2 Is RAG Used Correctly? VERDICT: NO — It Is an Isolated Silo
+### 3.2 Is RAG Used Correctly? VERDICT: YES — Hybrid Dense + Sparse FTS5, Reranked & Pipeline-Grounded
 
 #### ✅ What RAG Does Correctly
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| Chunking with overlap | ✅ | `chunk_text()` sliding window, configurable overlap (default 64 tokens) |
-| Content deduplication | ✅ | SHA-256 hash on upload prevents duplicate ingestion |
-| Embedding storage | ✅ | L2-normalized f32 BLOB, deserializes correctly for cosine search |
-| Retrieval logging | ✅ | Every query logs time, count, top_similarity to `rag_retrieval_logs` |
-| Tenant & User-scoping | ✅ | All queries filter by `(tenant_id, user_id)`; admin `role` separated from `business_type` |
-| Document lifecycle | ✅ | Processing → Ready → Failed state machine with error handling |
-| Security | ✅ | `HttpStructurer::pre_validate()` blocks XSS/SQLi patterns |
+| Boundary-aware contextual chunking | ✅ | `OryxTextChunker` sentence/table-aware splitting, `EmbeddingWindowBudget` caps, and `[Doc \| Section \| Page \| Date]` contextual headers |
+| Content deduplication & bitemporal lifecycle | ✅ | SHA-256 hash + partial unique index (`0018`), `Processing → Ready → Failed` state machine, and `supersedes_document_id` exclusion (`0019`) |
+| Model-isolated hybrid retrieval | ✅ | Model-stamped BLOBs (`(embedding_model, model_version)`), split dense cosine + FTS5 BM25 (`0021`) RRF fusion, and `DocumentReembedder` upgrade backfill |
+| Asymmetric BGE + Cross-encoder reranking | ✅ | `EmbeddingModelRegistry` activates cached `bge-small-en-v1.5` (`BGE_QUERY_PREFIX`) & `bge-reranker-base` without offline downloads |
+| Retrieval logging & PII scrubbing | ✅ | Every query logs latency, count, and top similarity to `rag_retrieval_logs` with regex PII/secret scrubbing |
+| Tenant & User-scoping | ✅ | All queries, re-embedding, and collections filter strictly by `(tenant_id, user_id)`; untrusted chunks XML-escaped inside `<facts trust="untrusted">` |
+| Security | ✅ | `HttpStructurer::pre_validate()` blocks XSS/SQLi patterns; PDF magic-byte/MIME/ZIP-bomb caps enforced |
 
-#### ❌ What RAG Does INCORRECTLY or Is Missing
+#### Open Scale Note
 
-| Gap | Severity | Details |
+| Item | Severity | Details |
 |---|---|---|
-| **RAG not wired into pipeline** | ✅ **FIXED (GAP-31)** | `EnrichmentContext` is populated in `src/domain/` and `src/api/`, passed to `orchestrator.process()` & `AggressiveEngine::run()`. In Gentle/Balanced mode, chunks render in Stage 6A. In Aggressive mode, `DerivedRagContext` derives clean, non-repetitive facts (250-token budget) into `context.background` without raw source citations, resolving gap zones and hallucination checks. |
+| **Full-table dense scan (<10K chunks target)** | 🟡 Medium | `RagStore::search_filtered_scoped_for_model_with_lifecycle()` filters by `(tenant_id, user_id, embedding_model, model_version)` in SQL and scores cosine in `spawn_blocking` (`GAP-39` tracks `usearch` ANN index if per-user corpus exceeds 10K chunks). |
 
-| **Hash-based embeddings, not semantic** | 🟠 Medium | FNV-1a hash projection. Paraphrases and synonyms produce lower similarity than neural models. Comment in code: "For production, replace with sentence-transformers or fastembed-rs." |
-| **Two incompatible embedding spaces** | ✅ **FIXED (GAP-32)** | Both RAG and ORY now share `crate::rag::embeddings::EmbeddingEngine` (384-dim FNV-1a feature hashing + TF-IDF term weighting). Vectors across RAG & ORY are 100% compatible. |
-| **Full-table cosine scan** | 🟠 High | `RagStore::search()` loads ALL user embeddings into memory. Self-documented limit: <10K chunks. No ANN index. |
-| **RAG injection is caller-side only** | ✅ **FIXED (GAP-31)** | RAG chunks are automatically retrieved in `src/domain/` when `rag_enabled` is true, and automatically injected into prompt context during Stage 6A output generation. |
-| **No re-ranking** | ✅ **RESOLVED** | `OryxTextChunker` (`src/utils/chunker.rs`), hybrid sparse-dense scoring, Jaccard/containment deduplication, per-doc diversity capping, and comparison subquery fusion across Cloud RAG, Local Companion (`src/rag/local.rs`), and Browser Vault (`static/local_vault.js`). |
-| **No chunk quality filter** | ✅ **RESOLVED** | `OryxTextChunker` filters stub/boilerplate pages, short fragments (<4 words), and applies sentence-boundary parsing with `±1` sibling window context expansion. |
-| **Config re-read on every ingest** | 🟡 Medium | `detect_domain()` opens and parses `config/unified.json` on every PDF ingest. No caching. |
+### 3.3 RAG Data Flow (v3.15.0 Hybrid Architecture)
 
-### 3.3 RAG Data Flow (Current vs Required)
-
-**CURRENT (broken):**
 ```
-User uploads PDF → Ingest → Chunk → Hash-embed → SQLite BLOB
-                                                        ↑
-                                               (isolated silo — pipeline never calls this)
+Ingest:
+  PDF → DocumentIngester → OryxTextChunker (EmbeddingWindowBudget: 140w MiniLM / 320w BGE)
+      → format_contextual_embedding_text() → EmbeddingEngine.embed_batch_with_model()
+      → RagStore transactional commit (BLOB + embedding_model + model_version + FTS5 metadata trigger)
 
-User compresses prompt → Pipeline → [RAG.retrieve() never called]
-```
-
-**REQUIRED (GAP-31 fix):**
-```
-User compresses prompt
-  → RAG.retrieve(input, top_k=5)  ← call BEFORE Stage -1
-  → EnrichmentContext { chunks: Vec<SearchResult> }
-  → Stage -1: Reconstruction (constraint clustering)
-  → Stage 0A: Normalization uses RAG facts for ambiguity expansion
-  → Stage 4:  Schema filling grounded in RAG facts (not LLM priors)
-  → Stage 6A: Generation uses RAG-grounded schema
-  → HallucinationGuard: validates claims against RAG source chunks
+Query & Grounding:
+  User Query → QueryRewriter (subquery decomposition) + QueryEmbeddingCache (embed_query() w/ BGE prefix)
+      → RagStore split dense (model-filtered) + FTS5 BM25 → HybridRankFuser (RRF k=60)
+      → OryxReranker (auto-enabled when bge-reranker-base cached locally)
+      → ±1 sibling stitching & deduplication → EnrichmentContext / ScenarioPromptBuilder (<facts trust="untrusted">)
+      → PipelineOrchestrator / AggressiveEngine → HallucinationGuard / verify_grounding ([F#] citations)
 ```
 
 ---
@@ -684,4 +672,10 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
     - Batch 1 (Deep Blueprint Unification & RAG Accuracy Core): Unified `DeepBlueprintMeta` + `DerivedRagContext::derive` (with 2–3 char acronym retention & factual fallback pool) across Scenario and Regular modes; split dense/sparse hybrid retrieval (`DetailedSearchResult`, `STRONG_DENSE_SEMANTIC_THRESHOLD = 0.62` neural-only floor, calibrated dense+RRF scoring, single-document `max_per_doc = None`, top-4 `±1` sibling stitching); `preserve_turn` (`readonly_ledger`) immutability on `/api/scenario/ask` and UTF-8 curated chunk clamping.
     - Batch 2 (Query X-Ray & 3-Pane Analytical Desk UI): Added `QueryDiagnostics` (`BlueprintSummary`, `count_document_lifecycle_scoped`) and `ScenarioEvidenceItem.{semantic_score, matched_terms}`; upgraded AskMyDocs UI (`static/{index.html,app.js,styles/studio.css}`) with `#scenario-query-xray`, `.ask-workbench-grid`, auto-expanded Visual Conflict Diff Cards, `#scenario-blueprint-checklist`, and honest evidence match badges.
     - Batch 3 (Multi-Hop Gap Retrieval, Deterministic Tools & Verify→Repair Loop): Added bounded Hop-2 gap-closing retrieval (`retrieval_hops`, `gaps_closed`) in Cloud Scenario mode, deterministic `NumericReconcilerTool` & `TemporalTimelineTool` surfaced in Deep Blueprint validation checks, model-aware Claude XML vs Standard Markdown handoff (`formatScenarioPromptForProvider`), and 1-click Verify → Grounded Repair Prompt loop in `#verify-modal`.
+
+[2026-12-12] [Antigravity] ARCHITECTURE.md
+  v3.15.0 Hybrid RAG Accuracy, Track A Retrieval/Grounding Hardening & Track B Asymmetric BGE Upgrade:
+    - Track A (Retrieval, Chunking, Packing & Grounding): Added `src/rag/fts_query.rs` (`FtsQueryBuilder` boolean FTS5 query construction), `src/rag/fusion.rs` (`HybridRankFuser`, `RerankCalibrationConfig`), `src/rag/lifecycle.rs` (`DocumentLifecycleFilter`), `src/rag/query_rewriter.rs` (`QueryRewriter`), `src/rag/embed_cache.rs` (`QueryEmbeddingCache`, `EmbeddingWindowBudget`), `src/utils/chunker/{mod,diversify,provenance,table_chunker}.rs`, `src/scenario/context_packer.rs` (`ContextPacker`), `src/npae/grounding/polarity.rs` (`PolarityVerifier`), `migrations/0021_rag_fts_metadata_and_indexes.sql`, and `tests/eval_rag_golden.rs`.
+    - Track B (Asymmetric BGE, Reranker, Re-embedder & Classifier Parity): Added `src/rag/model_registry.rs` (`EmbeddingModelRegistry`, `ConfiguredEmbeddingModel`), wired `EmbeddingEngine::embed_query()` (`src/rag/embeddings.rs`), `DocumentReembedder` (`src/rag/reembed.rs`, `ReembedError`, `ReembedReport`), and `ScenarioClassifier` (`src/classifier/mod.rs` active model/version parity + `spawn_blocking` seeding).
+    - Audit Remediation & Scale Hardening: Shared `SHARED_QUERY_EMBED_CACHE` across `DocumentRetriever::new`, `spawn_blocking` warmup for `EmbeddingEngine::new` in `src/main.rs`, 500-ID parameter chunking in `src/rag/store.rs`, BGE 320-word window scaling in `src/rag/ingest.rs` & `src/rag/local.rs`, neural-fallback refusal in `reembed.rs`, and `polarity.rs` contrast/`No. <digit>` guards.
 ```

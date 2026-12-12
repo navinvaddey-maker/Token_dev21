@@ -509,16 +509,28 @@ pub async fn compress_new_scoped(
             min_similarity: 0.25,
         };
         let retriever = crate::rag::retriever::DocumentRetriever::new((*state.rag_store).clone());
-        if let Ok(retrieved_chunks) = retriever
+        match retriever
             .retrieve_scoped(tenant_id, &query, Some(&history_id))
             .await
         {
-            if !retrieved_chunks.is_empty() {
-                let chunks = retrieved_chunks
-                    .into_iter()
-                    .map(crate::types::RagChunk::from)
-                    .collect();
-                enrichment.rag_chunks = Some(chunks);
+            Ok(retrieved_chunks) => {
+                if !retrieved_chunks.is_empty() {
+                    let chunks = retrieved_chunks
+                        .into_iter()
+                        .map(crate::types::RagChunk::from)
+                        .collect();
+                    enrichment.rag_chunks = Some(chunks);
+                }
+            }
+            Err(err) => {
+                // FIX: Surface RAG retrieval failures via structured warning instead of silently
+                // swallowing them when proceeding without RAG enrichment.
+                tracing::warn!(
+                    tenant_id = %tenant_id,
+                    user_id = %user_id_str,
+                    error = %err,
+                    "RAG retrieval failed during /api/compress; proceeding without RAG enrichment"
+                );
             }
         }
     }

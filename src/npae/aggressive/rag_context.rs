@@ -4,9 +4,10 @@
 //! // injection-screened facts from RAG chunks while preserving exact document/page provenance
 //! // (`DerivedFact`) and decimal numeric integrity (`split_sentences_preserving_decimals`).
 
+use crate::scenario::context_packer::ContextPacker;
 use crate::types::RagChunk;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A single derived fact statement bundled with its originating chunk provenance and `[F#]` ID.
 ///
@@ -40,6 +41,8 @@ pub struct DerivedRagContext {
 }
 
 struct RawCandidateSentence {
+    chunk_idx: usize,
+    sent_idx: usize,
     text: String,
     domain_tag: String,
     source_file: String,
@@ -47,7 +50,6 @@ struct RawCandidateSentence {
 }
 
 struct ScoredFactCandidate {
-    score: usize,
     text: String,
     lower: String,
     source_file: String,
@@ -68,6 +70,7 @@ impl DerivedRagContext {
         }
 
         let mut raw_sentences = Vec::new();
+        let mut chunk_sentences: Vec<Vec<String>> = Vec::with_capacity(chunks.len());
         let prompt_lower = user_prompt.to_lowercase();
         let prompt_tokens: HashSet<String> = prompt_lower
             .split_whitespace()
@@ -82,9 +85,10 @@ impl DerivedRagContext {
             .cloned()
             .collect();
 
-        // 1. Extract sentences across all chunks while preserving chunk provenance (G-03)
-        // and decimal numbers such as `$4.2M` or `99.95%` (G-04).
-        for chunk in chunks {
+        // 1. Extract sentences across all chunks while preserving chunk provenance (G-03),
+        // intra-chunk sentence ordering for discourse exception pairing, and decimal numbers
+        // such as `$4.2M` or `99.95%` (G-04).
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
             let domain_tag_lower = chunk.domain_tag.to_lowercase();
             let source_file = chunk
                 .metadata
@@ -92,6 +96,7 @@ impl DerivedRagContext {
                 .map(|m| m.source_file.clone())
                 .unwrap_or_default();
             let page_number = chunk.metadata.as_ref().and_then(|m| m.page_number);
+            let mut per_chunk_sents = Vec::new();
 
             for line in chunk.content.lines() {
                 let cleaned_line = line.trim();
@@ -116,8 +121,13 @@ impl DerivedRagContext {
                     }
                     let s = s.trim_end_matches(&['.', '!', '?'][..]).trim();
                     if s.len() >= 10 && s.split_whitespace().count() >= 3 {
+                        let sent_idx = per_chunk_sents.len();
+                        let text = s.to_string();
+                        per_chunk_sents.push(text.clone());
                         raw_sentences.push(RawCandidateSentence {
-                            text: s.to_string(),
+                            chunk_idx,
+                            sent_idx,
+                            text,
                             domain_tag: domain_tag_lower.clone(),
                             source_file: source_file.clone(),
                             page_number,
@@ -125,6 +135,7 @@ impl DerivedRagContext {
                     }
                 }
             }
+            chunk_sentences.push(per_chunk_sents);
         }
 
         // Generic stop-words filter for extracting meaningful intent terms
@@ -190,13 +201,16 @@ impl DerivedRagContext {
             "disregard",
         ];
         let mut seen_normalized = HashSet::new();
-        let mut scored_candidates: Vec<ScoredFactCandidate> = Vec::new();
+        let mut safe_by_pos: HashMap<(usize, usize), ScoredFactCandidate> = HashMap::new();
+        let mut scored_order: Vec<(usize, usize, usize)> = Vec::new();
         // ARCH: ARCHITECTURE.md §3.2 — Secondary factual-richness pool promoted ONLY when
-        // `scored_candidates.is_empty()` so semantic paraphrase chunks survive without leaking
+        // `scored_order.is_empty()` so semantic paraphrase chunks survive without leaking
         // off-topic sections into lexically matched queries.
-        let mut fallback_pool: Vec<ScoredFactCandidate> = Vec::new();
+        let mut fallback_order: Vec<(usize, usize, usize)> = Vec::new();
 
         for candidate in raw_sentences {
+            let chunk_idx = candidate.chunk_idx;
+            let sent_idx = candidate.sent_idx;
             let sentence = candidate.text;
             let sentence_lower = sentence.to_lowercase();
 
@@ -308,18 +322,21 @@ impl DerivedRagContext {
                 }
 
                 // If prompt has clear search terms and sentence had 0 lexical hits, stage into
-                // `fallback_pool` scored by factual richness instead of discarding immediately.
+                // `fallback_order` scored by factual richness instead of discarding immediately.
                 if score == 0 {
                     let richness_score = score_factual_richness(&sentence, &sentence_lower);
                     seen_normalized.insert(norm_key);
-                    fallback_pool.push(ScoredFactCandidate {
-                        score: richness_score,
-                        text: sentence,
-                        lower: sentence_lower,
-                        source_file: candidate.source_file,
-                        page_number: candidate.page_number,
-                        domain_tag: candidate.domain_tag,
-                    });
+                    safe_by_pos.insert(
+                        (chunk_idx, sent_idx),
+                        ScoredFactCandidate {
+                            text: sentence,
+                            lower: sentence_lower,
+                            source_file: candidate.source_file,
+                            page_number: candidate.page_number,
+                            domain_tag: candidate.domain_tag,
+                        },
+                    );
+                    fallback_order.push((richness_score, chunk_idx, sent_idx));
                     continue;
                 }
             } else {
@@ -336,89 +353,76 @@ impl DerivedRagContext {
             }
 
             seen_normalized.insert(norm_key);
-            scored_candidates.push(ScoredFactCandidate {
-                score,
-                text: sentence,
-                lower: sentence_lower,
-                source_file: candidate.source_file,
-                page_number: candidate.page_number,
-                domain_tag: candidate.domain_tag,
-            });
+            safe_by_pos.insert(
+                (chunk_idx, sent_idx),
+                ScoredFactCandidate {
+                    text: sentence,
+                    lower: sentence_lower,
+                    source_file: candidate.source_file,
+                    page_number: candidate.page_number,
+                    domain_tag: candidate.domain_tag,
+                },
+            );
+            scored_order.push((score, chunk_idx, sent_idx));
         }
 
-        if scored_candidates.is_empty() && !fallback_pool.is_empty() {
-            scored_candidates = fallback_pool;
+        if scored_order.is_empty() && !fallback_order.is_empty() {
+            scored_order = fallback_order;
         }
 
         // Sort descending by relevance score so the highest-signal facts fill the token budget first
-        scored_candidates.sort_by_key(|b| std::cmp::Reverse(b.score));
+        scored_order.sort_by_key(|b| std::cmp::Reverse(b.0));
 
         let mut selected_facts = Vec::new();
         let mut detailed_facts = Vec::new();
         let mut current_tokens = 0usize;
         let mut covered_gaps = HashSet::new();
 
-        for candidate in scored_candidates {
+        for (_score, chunk_idx, sent_idx) in scored_order {
+            let Some(candidate) = safe_by_pos.remove(&(chunk_idx, sent_idx)) else {
+                continue;
+            };
             let sent_tokens = crate::utils::tokens::estimate_tokens(&candidate.text) as usize;
             if current_tokens + sent_tokens > token_budget {
                 if selected_facts.is_empty() {
                     // Always include at least one top-scoring fact even if close to budget
-                    let fact_id = format!("F{}", detailed_facts.len() + 1);
-                    selected_facts.push(candidate.text.clone());
-                    detailed_facts.push(DerivedFact {
-                        id: fact_id,
-                        text: candidate.text,
-                        source_file: candidate.source_file,
-                        page_number: candidate.page_number,
-                        domain_tag: candidate.domain_tag,
-                    });
+                    record_covered_gaps(&candidate.lower, &mut covered_gaps);
+                    push_derived_fact(candidate, &mut selected_facts, &mut detailed_facts);
                     current_tokens += sent_tokens;
+                    promote_same_chunk_exception_pairs(
+                        chunk_idx,
+                        sent_idx,
+                        &chunk_sentences,
+                        &mut safe_by_pos,
+                        token_budget,
+                        &mut current_tokens,
+                        &mut covered_gaps,
+                        &mut selected_facts,
+                        &mut detailed_facts,
+                    );
                 }
                 break;
             }
 
-            // Track covered gap zones based on keywords in facts
-            if candidate.lower.contains('$')
-                || candidate.lower.contains('₹')
-                || candidate.lower.contains("budget")
-                || candidate.lower.contains("cost")
-                || candidate.lower.contains("price")
-            {
-                covered_gaps.insert("budget".to_string());
-                covered_gaps.insert(
-                    "structural_ambiguity: budget / financial targets not specified".to_string(),
-                );
-            }
-            if candidate.lower.contains("timeline")
-                || candidate.lower.contains("deadline")
-                || candidate.lower.contains("month")
-                || candidate.lower.contains("quarter")
-                || candidate.lower.contains("date")
-            {
-                covered_gaps.insert("timeline".to_string());
-                covered_gaps
-                    .insert("structural_ambiguity: temporal scope / deadline missing".to_string());
-            }
-            if candidate.lower.contains("scope")
-                || candidate.lower.contains("phase")
-                || candidate.lower.contains("requirement")
-            {
-                covered_gaps.insert("scope".to_string());
-            }
-            if candidate.lower.contains("domain") || candidate.lower.contains("industry") {
-                covered_gaps.insert("domain_context_missing".to_string());
-            }
-
+            record_covered_gaps(&candidate.lower, &mut covered_gaps);
             current_tokens += sent_tokens;
-            let fact_id = format!("F{}", detailed_facts.len() + 1);
-            selected_facts.push(candidate.text.clone());
-            detailed_facts.push(DerivedFact {
-                id: fact_id,
-                text: candidate.text,
-                source_file: candidate.source_file,
-                page_number: candidate.page_number,
-                domain_tag: candidate.domain_tag,
-            });
+            push_derived_fact(candidate, &mut selected_facts, &mut detailed_facts);
+
+            // ARCH: ARCHITECTURE.md §2.1, §3.1 — Promote any immediately following discourse
+            // exception/carve-out sentence (`However, ...`, `Except ...`, `Unless ...`, etc.)
+            // from the same chunk within the remaining token budget so pruning never severs a
+            // rule from its carve-out.
+            promote_same_chunk_exception_pairs(
+                chunk_idx,
+                sent_idx,
+                &chunk_sentences,
+                &mut safe_by_pos,
+                token_budget,
+                &mut current_tokens,
+                &mut covered_gaps,
+                &mut selected_facts,
+                &mut detailed_facts,
+            );
         }
 
         DerivedRagContext {
@@ -427,6 +431,89 @@ impl DerivedRagContext {
             covered_gaps,
             tokens_added: u32::try_from(current_tokens).unwrap_or(u32::MAX),
         }
+    }
+}
+
+/// Promotes immediately following discourse/exception sentences from the same chunk within `token_budget`.
+#[allow(clippy::too_many_arguments)]
+fn promote_same_chunk_exception_pairs(
+    chunk_idx: usize,
+    sent_idx: usize,
+    chunk_sentences: &[Vec<String>],
+    safe_by_pos: &mut HashMap<(usize, usize), ScoredFactCandidate>,
+    token_budget: usize,
+    current_tokens: &mut usize,
+    covered_gaps: &mut HashSet<String>,
+    selected_facts: &mut Vec<String>,
+    detailed_facts: &mut Vec<DerivedFact>,
+) {
+    let Some(sents) = chunk_sentences.get(chunk_idx) else {
+        return;
+    };
+    let mut selected_set = HashSet::with_capacity(1);
+    selected_set.insert(sent_idx);
+    for paired_idx in ContextPacker::preserve_discourse_exception_pairs(sents, &selected_set) {
+        if paired_idx == sent_idx {
+            continue;
+        }
+        let Some(exc_tokens) = safe_by_pos
+            .get(&(chunk_idx, paired_idx))
+            .map(|c| crate::utils::tokens::estimate_tokens(&c.text) as usize)
+        else {
+            continue;
+        };
+        if *current_tokens + exc_tokens <= token_budget {
+            if let Some(exc_cand) = safe_by_pos.remove(&(chunk_idx, paired_idx)) {
+                record_covered_gaps(&exc_cand.lower, covered_gaps);
+                *current_tokens += exc_tokens;
+                push_derived_fact(exc_cand, selected_facts, detailed_facts);
+            }
+        }
+    }
+}
+
+fn push_derived_fact(
+    candidate: ScoredFactCandidate,
+    selected_facts: &mut Vec<String>,
+    detailed_facts: &mut Vec<DerivedFact>,
+) {
+    let fact_id = format!("F{}", detailed_facts.len() + 1);
+    selected_facts.push(candidate.text.clone());
+    detailed_facts.push(DerivedFact {
+        id: fact_id,
+        text: candidate.text,
+        source_file: candidate.source_file,
+        page_number: candidate.page_number,
+        domain_tag: candidate.domain_tag,
+    });
+}
+
+fn record_covered_gaps(lower: &str, covered_gaps: &mut HashSet<String>) {
+    // Track covered gap zones based on keywords in facts
+    if lower.contains('$')
+        || lower.contains('₹')
+        || lower.contains("budget")
+        || lower.contains("cost")
+        || lower.contains("price")
+    {
+        covered_gaps.insert("budget".to_string());
+        covered_gaps
+            .insert("structural_ambiguity: budget / financial targets not specified".to_string());
+    }
+    if lower.contains("timeline")
+        || lower.contains("deadline")
+        || lower.contains("month")
+        || lower.contains("quarter")
+        || lower.contains("date")
+    {
+        covered_gaps.insert("timeline".to_string());
+        covered_gaps.insert("structural_ambiguity: temporal scope / deadline missing".to_string());
+    }
+    if lower.contains("scope") || lower.contains("phase") || lower.contains("requirement") {
+        covered_gaps.insert("scope".to_string());
+    }
+    if lower.contains("domain") || lower.contains("industry") {
+        covered_gaps.insert("domain_context_missing".to_string());
     }
 }
 
@@ -548,5 +635,90 @@ mod tests {
         let ai_derived = DerivedRagContext::derive(&ai_chunks, "Summarize AI rules", 250);
         assert_eq!(ai_derived.facts.len(), 1);
         assert!(ai_derived.facts[0].contains("EU AI Act"));
+    }
+
+    #[test]
+    fn test_rag_context_preserves_same_chunk_discourse_exception_pairs_within_budget() {
+        let chunks = vec![
+            RagChunk {
+                domain_tag: "legal".into(),
+                content: concat!(
+                    "Vendor indemnifies Buyer for third-party IP infringement claims.\n",
+                    "However, aggregate liability is excluded for open-source components."
+                )
+                .into(),
+                metadata: Some(ChunkMetadata {
+                    source_file: "msa.pdf".into(),
+                    page_number: Some(4),
+                    ..Default::default()
+                }),
+            },
+            RagChunk {
+                domain_tag: "legal".into(),
+                content: "Except when notice is delayed beyond 60 days, termination requires 30 days written notice.".into(),
+                metadata: Some(ChunkMetadata {
+                    source_file: "msa.pdf".into(),
+                    page_number: Some(5),
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        // "open-source" and "excluded" do not match prompt words ("indemnifies", "claims"),
+        // yet the "However, ..." carve-out immediately following the matched clause in chunk 0
+        // must be promoted within the 250-token budget.
+        let derived = DerivedRagContext::derive(
+            &chunks,
+            "Explain when Vendor indemnifies Buyer for IP claims",
+            250,
+        );
+        assert_eq!(derived.facts.len(), 2, "facts: {:?}", derived.facts);
+        assert!(derived.facts[0].contains("Vendor indemnifies Buyer"));
+        assert!(derived.facts[1].contains("However, aggregate liability is excluded"));
+
+        // Tight token budget (only enough for the first fact) must NOT exceed budget to force the exception.
+        let first_tokens = crate::utils::tokens::estimate_tokens(&derived.facts[0]) as usize;
+        let tight = DerivedRagContext::derive(
+            &chunks,
+            "Explain when Vendor indemnifies Buyer for IP claims",
+            first_tokens,
+        );
+        assert_eq!(tight.facts.len(), 1);
+        assert!(tight.tokens_added as usize <= first_tokens);
+    }
+
+    #[test]
+    fn test_rag_context_does_not_pair_exception_across_chunk_boundaries() {
+        let chunks = vec![
+            RagChunk {
+                domain_tag: "legal".into(),
+                content: "Vendor indemnifies Buyer for third-party IP infringement claims.".into(),
+                metadata: Some(ChunkMetadata {
+                    source_file: "a.pdf".into(),
+                    page_number: Some(1),
+                    ..Default::default()
+                }),
+            },
+            RagChunk {
+                domain_tag: "legal".into(),
+                content: "However, unrelated cafeteria vouchers expire every Friday.".into(),
+                metadata: Some(ChunkMetadata {
+                    source_file: "b.pdf".into(),
+                    page_number: Some(1),
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        let derived = DerivedRagContext::derive(
+            &chunks,
+            "Explain when Vendor indemnifies Buyer for IP claims",
+            250,
+        );
+        assert_eq!(derived.facts.len(), 1);
+        assert!(!derived
+            .facts
+            .iter()
+            .any(|f| f.contains("cafeteria vouchers")));
     }
 }

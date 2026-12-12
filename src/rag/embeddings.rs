@@ -1,21 +1,20 @@
 //! Local in-process ONNX embedding and optional cross-encoder reranking engine.
 //!
 //! // ARCH: ARCHITECTURE.md §3.1, §3.2 — Provides deterministic 384-dim embeddings
-//! // (`all-MiniLM-L6-v2` with FNV-1a feature-hashing fallback) and an optional lazy
-//! // cross-encoder reranker (`BAAI/bge-reranker-base`) guarded against offline downloads.
+//! // (`bge-small-en-v1.5` asymmetric 512-token or `all-MiniLM-L6-v2` with FNV-1a feature-hashing
+//! // fallback) and an optional lazy cross-encoder reranker (`BAAI/bge-reranker-base`) guarded
+//! // against unexpected network downloads.
 
 use fastembed::{
-    EmbeddingModel, RerankInitOptions, RerankResult, RerankerModel, TextEmbedding, TextInitOptions,
-    TextRerank,
+    RerankInitOptions, RerankResult, RerankerModel, TextEmbedding, TextInitOptions, TextRerank,
 };
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use super::types::{
-    DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION, EMBEDDING_DIM, HASH_FALLBACK_EMBEDDING_MODEL,
-};
+use super::model_registry::{ConfiguredEmbeddingModel, EmbeddingModelRegistry};
+use super::types::{DEFAULT_MODEL_VERSION, EMBEDDING_DIM, HASH_FALLBACK_EMBEDDING_MODEL};
 
 /// Resolves the FastEmbed cache directory deterministically, checking:
 /// 1. `FASTEMBED_CACHE_DIR` environment variable
@@ -74,38 +73,72 @@ fn resolve_fastembed_cache_dir() -> PathBuf {
     PathBuf::from(".fastembed_cache")
 }
 
-/// Globally shared in-process neural embedding model loaded once.
-static FASTEMBED_MODEL: Lazy<Option<Mutex<TextEmbedding>>> = Lazy::new(|| {
-    let cache_dir = resolve_fastembed_cache_dir();
-    let mut options = TextInitOptions::default().with_cache_dir(cache_dir.clone());
-    options.model_name = EmbeddingModel::AllMiniLML6V2;
+/// Attempts to initialize `configured` from `cache_dir` via `fastembed` with download progress disabled.
+fn try_init_embedding_model(
+    cache_dir: &Path,
+    configured: ConfiguredEmbeddingModel,
+) -> Option<TextEmbedding> {
+    let mut options = TextInitOptions::default().with_cache_dir(cache_dir.to_path_buf());
+    options.model_name = configured.as_fastembed_model();
     options.show_download_progress = false;
 
     match TextEmbedding::try_new(options) {
         Ok(model) => {
             tracing::info!(
                 cache_dir = %cache_dir.display(),
-                model = "all-MiniLM-L6-v2",
+                model = configured.as_model_name(),
                 "FastEmbed neural embedding model initialized successfully"
             );
-            Some(Mutex::new(model))
+            Some(model)
         }
-        Err(e) => {
-            tracing::error!(
+        Err(err) => {
+            tracing::warn!(
                 cache_dir = %cache_dir.display(),
-                error = %e,
-                "CRITICAL: FastEmbed neural model failed to initialize. Falling back to FNV-1a feature hashing. Semantic vector search is degraded!"
+                model = configured.as_model_name(),
+                error = %err,
+                "FastEmbed neural model failed to initialize"
             );
             None
         }
     }
-});
+}
+
+/// Globally shared in-process neural embedding model loaded once.
+static FASTEMBED_MODEL: Lazy<Option<(ConfiguredEmbeddingModel, Mutex<TextEmbedding>)>> = Lazy::new(
+    || {
+        let cache_dir = resolve_fastembed_cache_dir();
+        let preferred = EmbeddingModelRegistry::resolve_preferred_model(&cache_dir);
+
+        if let Some(model) = try_init_embedding_model(&cache_dir, preferred) {
+            return Some((preferred, Mutex::new(model)));
+        }
+
+        // Fall back to `all-MiniLM-L6-v2` if `bge-small-en-v1.5` failed to initialize.
+        if preferred == ConfiguredEmbeddingModel::BgeSmallEnV15 {
+            if let Some(model) =
+                try_init_embedding_model(&cache_dir, ConfiguredEmbeddingModel::AllMiniLmL6V2)
+            {
+                tracing::warn!(
+                    cache_dir = %cache_dir.display(),
+                    "Falling back from bge-small-en-v1.5 to all-MiniLM-L6-v2"
+                );
+                return Some((ConfiguredEmbeddingModel::AllMiniLmL6V2, Mutex::new(model)));
+            }
+        }
+
+        tracing::error!(
+            cache_dir = %cache_dir.display(),
+            "CRITICAL: FastEmbed neural model failed to initialize. Falling back to FNV-1a feature hashing. Semantic vector search is degraded!"
+        );
+        None
+    },
+);
 
 /// A hybrid embedding engine that produces fixed-dimension (384) vectors from text.
 ///
 /// Features:
-/// - Primary: In-process quantized ONNX neural embedding model (`all-MiniLM-L6-v2`) via `fastembed-rs`.
-///   Runs 100% locally on CPU SIMD with zero cloud API costs.
+/// - Primary: In-process quantized ONNX neural embedding model (`bge-small-en-v1.5` or
+///   `all-MiniLM-L6-v2`) via `fastembed-rs`. Runs 100% locally on CPU SIMD with zero cloud API costs.
 /// - Fallback: Deterministic feature hashing (random indexing) with TF-IDF term weighting.
 ///   Ensures 100% availability in offline, test, or constrained environments.
 ///
@@ -130,15 +163,15 @@ impl EmbeddingEngine {
         Self { dim: EMBEDDING_DIM }
     }
 
-    /// Returns `true` if the underlying neural model (`all-MiniLM-L6-v2`) is active,
-    /// or `false` if currently falling back to deterministic FNV-1a feature hashing.
+    /// Returns `true` if an underlying ONNX neural model (`bge-small-en-v1.5` or
+    /// `all-MiniLM-L6-v2`) is active, or `false` if falling back to deterministic FNV-1a hashing.
     pub fn is_neural(&self) -> bool {
         FASTEMBED_MODEL.is_some()
     }
 
-    /// Returns the active embedding model identifier (`DEFAULT_EMBEDDING_MODEL` when the
-    /// ONNX neural model is loaded, or `HASH_FALLBACK_EMBEDDING_MODEL` when falling back
-    /// to deterministic FNV-1a feature hashing).
+    /// Returns the active embedding model identifier (`BGE_SMALL_EMBEDDING_MODEL` or
+    /// `DEFAULT_EMBEDDING_MODEL` when an ONNX neural model is loaded, or
+    /// `HASH_FALLBACK_EMBEDDING_MODEL` when falling back to deterministic FNV-1a hashing).
     ///
     /// // ARCH: ARCHITECTURE.md §8 Vector DB Rules — prevents silent mixing of neural and
     /// // hash-projection vectors under the same model identifier.
@@ -147,10 +180,9 @@ impl EmbeddingEngine {
     /// Never.
     #[must_use]
     pub fn active_model_name(&self) -> &'static str {
-        if self.is_neural() {
-            DEFAULT_EMBEDDING_MODEL
-        } else {
-            HASH_FALLBACK_EMBEDDING_MODEL
+        match &*FASTEMBED_MODEL {
+            Some((configured, _)) => configured.as_model_name(),
+            None => HASH_FALLBACK_EMBEDDING_MODEL,
         }
     }
 
@@ -167,7 +199,7 @@ impl EmbeddingEngine {
         }
     }
 
-    /// Embed a single text string into a fixed-dimension f32 vector.
+    /// Embed a single passage/text string into a fixed-dimension f32 vector.
     pub fn embed(&self, text: &str) -> Vec<f32> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -175,14 +207,19 @@ impl EmbeddingEngine {
         }
 
         // 1. Try local neural embedding via fastembed if available
-        if let Some(ref mutex) = *FASTEMBED_MODEL {
-            if let Ok(mut model) = mutex.lock() {
-                if let Ok(mut embeddings) = model.embed(vec![trimmed], None) {
-                    if let Some(mut vec) = embeddings.pop() {
-                        if vec.len() == self.dim {
-                            l2_normalize(&mut vec);
-                            return vec;
-                        }
+        if let Some((_, ref mutex)) = *FASTEMBED_MODEL {
+            let mut model = match mutex.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    tracing::warn!("FASTEMBED_MODEL mutex was poisoned; recovering inner guard");
+                    poisoned.into_inner()
+                }
+            };
+            if let Ok(mut embeddings) = model.embed(vec![trimmed], None) {
+                if let Some(mut vec) = embeddings.pop() {
+                    if vec.len() == self.dim {
+                        l2_normalize(&mut vec);
+                        return vec;
                     }
                 }
             }
@@ -190,6 +227,20 @@ impl EmbeddingEngine {
 
         // 2. Fallback to deterministic TF-IDF feature hashing
         self.embed_hash_fallback(trimmed)
+    }
+
+    /// Embeds a search query using model-appropriate asymmetric formatting (prepending
+    /// `BGE_QUERY_PREFIX` when `bge-small-en-v1.5` is active; trimmed unchanged otherwise).
+    ///
+    /// // ARCH: ARCHITECTURE.md §3.1, §3.2 — Asymmetric query encoding for BGE passage search.
+    ///
+    /// # Panics
+    /// Never.
+    #[must_use]
+    pub fn embed_query(&self, query: &str) -> Vec<f32> {
+        let formatted =
+            EmbeddingModelRegistry::format_query_for_model(self.active_model_name(), query);
+        self.embed(&formatted)
     }
 
     /// Embed multiple texts — convenience batch method.
@@ -218,21 +269,29 @@ impl EmbeddingEngine {
             );
         }
 
-        if let Some(ref mutex) = *FASTEMBED_MODEL {
-            if let Ok(mut model) = mutex.lock() {
-                if let Ok(embeddings) = model.embed(texts.to_vec(), None) {
-                    if embeddings.len() == texts.len()
-                        && embeddings.iter().all(|v| v.len() == self.dim)
-                    {
-                        let normalized = embeddings
-                            .into_iter()
-                            .map(|mut v| {
-                                l2_normalize(&mut v);
-                                v
-                            })
-                            .collect();
-                        return (normalized, DEFAULT_EMBEDDING_MODEL, DEFAULT_MODEL_VERSION);
-                    }
+        if let Some((configured, ref mutex)) = *FASTEMBED_MODEL {
+            let mut model = match mutex.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    tracing::warn!("FASTEMBED_MODEL mutex was poisoned; recovering inner guard");
+                    poisoned.into_inner()
+                }
+            };
+            if let Ok(embeddings) = model.embed(texts.to_vec(), None) {
+                if embeddings.len() == texts.len() && embeddings.iter().all(|v| v.len() == self.dim)
+                {
+                    let normalized = embeddings
+                        .into_iter()
+                        .map(|mut v| {
+                            l2_normalize(&mut v);
+                            v
+                        })
+                        .collect();
+                    return (
+                        normalized,
+                        configured.as_model_name(),
+                        DEFAULT_MODEL_VERSION,
+                    );
                 }
             }
             tracing::warn!(
@@ -301,70 +360,18 @@ pub fn sigmoid_logit(logit: f32) -> f32 {
     1.0 / (1.0 + (-logit.clamp(-30.0, 30.0)).exp())
 }
 
-/// Returns `true` iff `ORYX_ENABLE_RERANKER` is explicitly set to `"1"` or `"true"`.
-fn is_reranker_env_enabled() -> bool {
-    std::env::var("ORYX_ENABLE_RERANKER").is_ok_and(|raw| {
-        let norm = raw.trim().to_ascii_lowercase();
-        norm == "1" || norm == "true"
-    })
-}
-
-/// Verifies whether `cache_dir` already contains a complete local `refs/main` snapshot
-/// for `model` (`onnx/model.onnx` + tokenizer files) so `TextRerank::try_new` never triggers
-/// unexpected network downloads in offline or CI environments.
-fn has_local_reranker_cache(cache_dir: &Path, model: &RerankerModel) -> bool {
-    let model_info = TextRerank::get_model_info(model);
-    let repo_dir = cache_dir.join(format!(
-        "models--{}",
-        model_info.model_code.replace('/', "--")
-    ));
-    let refs_main = repo_dir.join("refs").join("main");
-    let Ok(rev_raw) = std::fs::read_to_string(&refs_main) else {
-        return false;
-    };
-    let rev = rev_raw.trim();
-    if rev.is_empty() || rev == "." || rev == ".." || rev.contains('/') || rev.contains('\\') {
-        return false;
-    }
-
-    let snap = repo_dir.join("snapshots").join(rev);
-    if !snap.is_dir() {
-        return false;
-    }
-
-    let has_model = snap.join(&model_info.model_file).exists()
-        && model_info
-            .additional_files
-            .iter()
-            .all(|f| snap.join(f).exists());
-    let has_tokenizer = [
-        "tokenizer.json",
-        "config.json",
-        "special_tokens_map.json",
-        "tokenizer_config.json",
-    ]
-    .iter()
-    .all(|f| snap.join(f).exists());
-    has_model && has_tokenizer
-}
-
 /// Globally shared optional in-process ONNX cross-encoder reranker (`BAAI/bge-reranker-base`).
 static FASTEMBED_RERANKER: LazyLock<Option<Mutex<TextRerank>>> = LazyLock::new(|| {
-    if !is_reranker_env_enabled() {
-        return None;
-    }
-
     let cache_dir = resolve_fastembed_cache_dir();
-    let model = RerankerModel::BGERerankerBase;
-    if !has_local_reranker_cache(&cache_dir, &model) {
-        tracing::info!(
+    if !EmbeddingModelRegistry::should_enable_reranker(&cache_dir) {
+        tracing::debug!(
             cache_dir = %cache_dir.display(),
-            model = %model,
-            "ORYX_ENABLE_RERANKER is enabled, but local reranker cache is absent; skipping initialization to avoid network download"
+            "Cross-encoder reranker disabled or local cache absent; skipping initialization to avoid network download"
         );
         return None;
     }
 
+    let model = RerankerModel::BGERerankerBase;
     let options = RerankInitOptions::new(model.clone())
         .with_cache_dir(cache_dir.clone())
         .with_show_download_progress(false);
@@ -391,10 +398,10 @@ static FASTEMBED_RERANKER: LazyLock<Option<Mutex<TextRerank>>> = LazyLock::new(|
 
 /// Optional in-process ONNX cross-encoder reranker (`BAAI/bge-reranker-base`) via `fastembed`.
 ///
-/// Only initializes when `ORYX_ENABLE_RERANKER` is `"1"` or `"true"` AND the local model
-/// cache is already present, ensuring offline tests and CI never initiate network downloads.
-/// When disabled or unavailable, [`OryxReranker::rerank`] returns `None` so callers fall back
-/// cleanly to hybrid RRF ranking.
+/// Activates automatically when the local model cache is already present (unless explicitly
+/// disabled via `ORYX_ENABLE_RERANKER=0`/`false`), ensuring offline tests and CI never initiate
+/// network downloads. When disabled or unavailable, [`OryxReranker::rerank`] returns `None` so
+/// callers fall back cleanly to hybrid RRF ranking.
 ///
 /// // ARCH: ARCHITECTURE.md §3.2, §6 — Cross-encoder reranking stage for Cloud & Local RAG.
 #[derive(Debug, Clone, Copy, Default)]
@@ -626,7 +633,7 @@ mod tests {
         let temp_cache =
             std::env::temp_dir().join(format!("oryx_rerank_cache_check_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_cache).expect("create temp dir");
-        assert!(!has_local_reranker_cache(
+        assert!(!EmbeddingModelRegistry::has_local_reranker_cache(
             &temp_cache,
             &RerankerModel::BGERerankerBase
         ));
@@ -644,7 +651,7 @@ mod tests {
         ] {
             std::fs::write(snap_dir.join(f), b"{}").expect("write tok");
         }
-        assert!(!has_local_reranker_cache(
+        assert!(!EmbeddingModelRegistry::has_local_reranker_cache(
             &temp_cache,
             &RerankerModel::BGERerankerBase
         ));
@@ -652,7 +659,7 @@ mod tests {
         // Adding refs/main pointing to rev123 satisfies the strict cache check.
         std::fs::create_dir_all(repo_dir.join("refs")).expect("create refs dir");
         std::fs::write(repo_dir.join("refs/main"), b"rev123\n").expect("write refs/main");
-        assert!(has_local_reranker_cache(
+        assert!(EmbeddingModelRegistry::has_local_reranker_cache(
             &temp_cache,
             &RerankerModel::BGERerankerBase
         ));
