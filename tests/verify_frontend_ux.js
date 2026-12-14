@@ -730,6 +730,15 @@ async function runTestSuite() {
     // Suite 7: History Timeline Filtering, Inline Diff & Workbench Restore
     // =========================================================================
     console.log('\n--- Suite 7: History Timeline ---');
+    // FIX: Ensure all 4 tab panels are direct children of #main-section (never nested inside #tab-ask-content)
+    const tabPanelIds = ['tab-compress', 'tab-ask-content', 'tab-history-content', 'tab-stats-content'];
+    assert(
+        tabPanelIds.every(id => {
+            const panel = doc.getElementById(id);
+            return panel !== null && panel.parentElement && panel.parentElement.id === 'main-section';
+        }),
+        'Tabs: All 4 tab panels (compress, ask, history, stats) are direct sibling children of #main-section'
+    );
     win.eval('cachedHistoryRecords = []; HistoryState.expandedIds.clear(); applyHistoryFilters();');
     assert(
         doc.querySelector('#history-list .insights-empty') !== null,
