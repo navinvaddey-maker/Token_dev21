@@ -674,8 +674,9 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
     - Batch 3 (Multi-Hop Gap Retrieval, Deterministic Tools & Verify→Repair Loop): Added bounded Hop-2 gap-closing retrieval (`retrieval_hops`, `gaps_closed`) in Cloud Scenario mode, deterministic `NumericReconcilerTool` & `TemporalTimelineTool` surfaced in Deep Blueprint validation checks, model-aware Claude XML vs Standard Markdown handoff (`formatScenarioPromptForProvider`), and 1-click Verify → Grounded Repair Prompt loop in `#verify-modal`.
 
 [2026-12-19] [Antigravity] ARCHITECTURE.md
-  Ask My Doc Prompt Refinement, XML Prose Escaping & Boilerplate Cleanup (v3.15.1):
-    - Ask My Doc Prompt Refinement: Added `ASD-STE100` (Simplified Technical English) directive directly to Scenario (`src/scenario/prompt_builder.rs`) and Regular (`src/scenario/pipeline.rs`) prompts.
+  Ask My Doc Prompt Refinement, Prompt Structure Hardening & XML Prose Escaping (v3.15.1):
+    - Ask My Doc Prompt Refinement & Structure Hardening: Added `ASD-STE100` (Simplified Technical English) directive and unnumbered semantic headers (`# SYSTEM DIRECTIVE`, `# CONSTRAINTS & GAPS`, `# OUTPUT CONTRACT`, `# EXECUTION PROTOCOL`) across Scenario and Regular prompts.
+    - Regular Mode Hardening: Added untrusted `<context>` guard, `# TASK` anchor, and removed redundant `### Citations` and `(Mode: ...)` telemetry.
     - XML Prose Escaping Hygiene: Refined `OryxSecuritySanitizer::escape_xml_body_text` / `escape_xml_inline_text` (`src/utils/security.rs`) and Claude XML handoff (`static/app.js`) to preserve literal `&` and `->` in prompt prose while continuing to neutralize `<` XML fence breakouts (`</content>`, `</chunk>`, `</context>`, `<rules>`).
     - Removed redundant `[CONSTRAINT LOCK]` boilerplate and double-bullet prefixes across `src/scenario/{prompt_builder,pipeline,router}.rs`.
 ```

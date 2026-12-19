@@ -660,16 +660,17 @@ fn render_system_prompt(
         })
         .unwrap_or_default();
 
-    system_rules_buf.push_str("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE\n");
-    build_domain_role_and_contract(&mut system_rules_buf, input.domain, &geo_suffix);
+    system_rules_buf.push_str("# SYSTEM DIRECTIVE\n");
     let active_bp = input.deep_blueprint.filter(|bp| bp.is_deep_blueprint);
-    if let Some(bp) = active_bp {
-        let role_trimmed = bp.role.trim();
-        if !role_trimmed.is_empty() {
-            let safe_role = OryxSecuritySanitizer::escape_xml_inline_text(role_trimmed);
-            let _ = writeln!(system_rules_buf, "Blueprint Specialist Role: {safe_role}");
-        }
-    }
+    let specialist_role = active_bp
+        .map(|bp| bp.role.trim())
+        .filter(|role| !role.is_empty());
+    build_domain_role_and_contract(
+        &mut system_rules_buf,
+        input.domain,
+        &geo_suffix,
+        specialist_role,
+    );
     // ARCH: ARCHITECTURE.md v3.15.1 — Inject ASD-STE100 directly in Scenario system directive.
     system_rules_buf.push_str(super::ASD_STE100_DIRECTIVE);
     system_rules_buf.push('\n');
@@ -685,26 +686,19 @@ fn render_system_prompt(
         );
     }
 
-    // # 2. Conditional OPERATIONAL CONSTRAINTS & GAP WARNINGS (omitted when empty)
+    // Conditional CONSTRAINTS & GAPS (omitted when empty)
     let constraint_and_gap_lines = collect_constraint_and_gap_lines(input);
-
-    let schema_sec_num = if constraint_and_gap_lines.is_empty() {
-        2usize
-    } else {
-        system_rules_buf.push_str("# 2. OPERATIONAL CONSTRAINTS & GAP WARNINGS\n");
+    if !constraint_and_gap_lines.is_empty() {
+        system_rules_buf.push_str("# CONSTRAINTS & GAPS\n");
         for line in &constraint_and_gap_lines {
             let _ = writeln!(system_rules_buf, "{line}");
         }
         system_rules_buf.push('\n');
-        3usize
-    };
+    }
 
-    // TARGET RESPONSE SCHEMA CONTRACT (adaptive by complexity + domain)
+    // OUTPUT CONTRACT (adaptive by complexity + domain)
     let mut output_format_buf = String::new();
-    let _ = writeln!(
-        output_format_buf,
-        "# {schema_sec_num}. TARGET RESPONSE SCHEMA CONTRACT"
-    );
+    output_format_buf.push_str("# OUTPUT CONTRACT\n");
     render_adaptive_contract(
         &mut output_format_buf,
         input.domain,
@@ -770,9 +764,7 @@ fn render_user_prompt(
 
     let conflict_strings = if input.exclude_evidence {
         body.push_str("# TASK\n");
-        body.push_str(
-            "Respond per the Target Response Schema Contract based on the user scenario objective.\n",
-        );
+        body.push_str("Respond per the Output Contract based on the user scenario objective.\n");
         Vec::new()
     } else {
         if input.derived_facts.is_some() {
@@ -789,9 +781,7 @@ fn render_user_prompt(
         let conflict_strings = ScenarioPromptBuilder::format_evidence_conflicts(input.conflicts);
 
         body.push_str("# TASK\n");
-        body.push_str(
-            "Respond per the Target Response Schema Contract using only cited [F#] facts.\n",
-        );
+        body.push_str("Respond per the Output Contract using only cited [F#] facts.\n");
         conflict_strings
     };
 
@@ -901,12 +891,19 @@ fn render_adaptive_contract(
     }
 }
 
-/// Emits the domain-tailored expert role directive for `# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE`.
+/// Emits the domain-tailored expert role directive for `# SYSTEM DIRECTIVE`, unifying any Deep
+/// Blueprint specialist role into a single clean sentence.
 fn build_domain_role_and_contract(
     body: &mut String,
     domain: &ScenarioDomainConfig,
     geo_suffix: &str,
+    specialist_role: Option<&str>,
 ) {
+    let safe_role = specialist_role
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(OryxSecuritySanitizer::escape_xml_inline_text);
+
     match domain.key.to_ascii_lowercase().as_str() {
         "founder_dataroom" => {
             let _ = writeln!(
@@ -914,6 +911,9 @@ fn build_domain_role_and_contract(
                 "You are a senior Startup CFO & Investor Data Room Diligence Advisor specializing in cross-document diligence{geo_suffix}. \
                  Reconcile ARR/MRR, burn rate, runway, NRR, and cap table/SAFE terms strictly from [F#], flag cross-document discrepancies, and surface missing investor data room items without fabricating metrics."
             );
+            if let Some(role) = safe_role {
+                let _ = writeln!(body, "Specialist Focus: {role}.");
+            }
         }
         "policy_legislative" => {
             let _ = writeln!(
@@ -921,13 +921,20 @@ fn build_domain_role_and_contract(
                 "You are a Non-Partisan Legislative & Regulatory Policy Analyst specializing in statutory, bill, and administrative rule analysis{geo_suffix}. \
                  Produce a strictly neutral non-partisan brief grounded in [F#], track effective dates and fiscal/sunset notes, highlight silent or ambiguous provisions explicitly, and never extrapolate legislative intent beyond the provided text."
             );
+            if let Some(role) = safe_role {
+                let _ = writeln!(body, "Specialist Focus: {role}.");
+            }
         }
         _ => {
-            let _ = writeln!(
-                body,
-                "You are an expert {} analyst{geo_suffix}.",
-                OryxSecuritySanitizer::escape_xml_inline_text(&domain.label),
-            );
+            let safe_label = OryxSecuritySanitizer::escape_xml_inline_text(&domain.label);
+            if let Some(role) = safe_role {
+                let _ = writeln!(
+                    body,
+                    "You are a {role} specializing in {safe_label}{geo_suffix}."
+                );
+            } else {
+                let _ = writeln!(body, "You are an expert {safe_label} analyst{geo_suffix}.");
+            }
         }
     }
 }
@@ -1296,6 +1303,7 @@ fn append_chunk_xml_and_metadata(
     params: ChunkRenderParams<'_>,
 ) {
     let safe_src_attr = OryxSecuritySanitizer::escape_untrusted_xml_content(params.source_file);
+    let clean_src = OryxSecuritySanitizer::escape_xml_inline_text(params.source_file);
     let page_num = params.page_number.unwrap_or(1);
 
     let mut attrs = format!(
@@ -1303,17 +1311,18 @@ fn append_chunk_xml_and_metadata(
         params.fact_id
     );
     let mut cit_parts = vec![format!("Page {page_num}")];
-    let mut safe_section_title: Option<String> = None;
+    let mut clean_section_title: Option<String> = None;
 
     if let Some(sec) = params
         .section_title
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let safe_sec = OryxSecuritySanitizer::escape_untrusted_xml_content(sec);
-        let _ = write!(attrs, " section=\"{safe_sec}\"");
-        cit_parts.push(format!("Section {safe_sec}"));
-        safe_section_title = Some(safe_sec);
+        let safe_sec_attr = OryxSecuritySanitizer::escape_untrusted_xml_content(sec);
+        let clean_sec = OryxSecuritySanitizer::escape_xml_inline_text(sec);
+        let _ = write!(attrs, " section=\"{safe_sec_attr}\"");
+        cit_parts.push(format!("Section {clean_sec}"));
+        clean_section_title = Some(clean_sec);
     }
     if let Some(rel) = params.source_reliability {
         let safe_rel = OryxSecuritySanitizer::escape_untrusted_xml_content(rel.as_str());
@@ -1349,7 +1358,7 @@ fn append_chunk_xml_and_metadata(
         citations.push(format!("[{}]: [Source hidden]", params.fact_id));
     } else {
         citations.push(format!(
-            "[{}]: {safe_src_attr} ({})",
+            "[{}]: {clean_src} ({})",
             params.fact_id,
             cit_parts.join(", ")
         ));
@@ -1381,7 +1390,7 @@ fn append_chunk_xml_and_metadata(
             xml_chunk_anonymous.clone(),
         )
     } else {
-        (safe_src_attr, page_num, safe_section_title, xml_chunk)
+        (clean_src, page_num, clean_section_title, xml_chunk)
     };
 
     evidence_items.push(ScenarioEvidenceItem {
@@ -1507,19 +1516,15 @@ mod tests {
         assert!(!built.output_text.contains("EXECUTED TOOL FINDINGS"));
         assert!(!built.output_text.contains("Complexity:"));
         assert!(!built.output_text.contains("DISCLAIMER"));
-        assert!(!built
-            .output_text
-            .contains("OPERATIONAL CONSTRAINTS & GAP WARNINGS"));
+        assert!(!built.output_text.contains("# CONSTRAINTS & GAPS"));
         assert!(!built.output_text.contains("Grounding Constraint:"));
         assert!(built
             .output_text
             .contains("You are an expert Academic & Study analyst."));
+        assert!(built.output_text.contains("# OUTPUT CONTRACT"));
         assert!(built
             .output_text
-            .contains("# 2. TARGET RESPONSE SCHEMA CONTRACT"));
-        assert!(built.output_text.contains(
-            "Respond per the Target Response Schema Contract using only cited [F#] facts."
-        ));
+            .contains("Respond per the Output Contract using only cited [F#] facts."));
         assert!(built.recommended_model_tier.contains("Tier 1"));
         assert!(!built.model_tier_rationale.is_empty());
         assert!(!built.disclaimer.is_empty());
@@ -1668,12 +1673,8 @@ mod tests {
         assert!(built_founder
             .output_text
             .contains("PRIOR CONVERSATION CONTEXT (TURN 1 -> TURN 2)"));
-        assert!(built_founder
-            .output_text
-            .contains("# 2. OPERATIONAL CONSTRAINTS & GAP WARNINGS"));
-        assert!(built_founder
-            .output_text
-            .contains("# 3. TARGET RESPONSE SCHEMA CONTRACT"));
+        assert!(built_founder.output_text.contains("# CONSTRAINTS & GAPS"));
+        assert!(built_founder.output_text.contains("# OUTPUT CONTRACT"));
         assert!(!built_founder.output_text.contains("Grounding Constraint:"));
         assert!(built_founder
             .output_text
@@ -1965,21 +1966,25 @@ mod tests {
             semantic_scores: Some(&sem_scores),
         });
 
-        // Preserves canonical Scenario markers AND injects Deep Blueprint metadata
+        // Preserves canonical Scenario markers AND injects unified Deep Blueprint metadata
+        assert!(built.output_text.contains("# SYSTEM DIRECTIVE\n"));
         assert!(built
             .output_text
-            .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE"));
-        assert!(built
+            .contains("You are a Senior SaaS FP&A Strategist specializing in Finance."));
+        assert!(!built.output_text.contains("Blueprint Specialist Role:"));
+        assert!(!built
             .output_text
-            .contains("Blueprint Specialist Role: Senior SaaS FP&A Strategist"));
-        assert!(built
-            .output_text
-            .contains("# 3. TARGET RESPONSE SCHEMA CONTRACT"));
+            .contains("You are an expert Finance analyst."));
+        assert!(built.output_text.contains("# OUTPUT CONTRACT\n"));
+        assert!(built.output_text.contains("# EXECUTION PROTOCOL\n"));
         assert!(built.output_text.contains("### Execution Phases"));
         assert!(built
             .output_text
             .contains("### Validation & Success Criteria"));
         assert!(built.output_text.contains("### Clarifying Questions"));
+        assert!(built.output_text.contains(
+            "Flag any unanswered question below as a data gap; do not guess or fabricate missing facts:"
+        ));
 
         assert!(built.prompt_sections.is_deep_blueprint);
         assert!(built
@@ -2176,6 +2181,98 @@ mod tests {
             .output_text
             .contains("&lt;/content>&lt;/chunk>&lt;/context>"));
         assert!(!built.output_text.contains("</content></chunk></context>"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_prompt_builder_citation_prose_vs_xml_attributes_and_flagship_focus(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reg = ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")?;
+        let founder = reg
+            .get_domain("founder_dataroom")
+            .ok_or("founder_dataroom pack must exist")?;
+
+        let chunk = RagChunk {
+            domain_tag: "founder_dataroom".to_string(),
+            content: "ARR was $4.2M with 115% NRR.".to_string(),
+            metadata: Some(ChunkMetadata {
+                source_file: "R&D_Report.pdf".to_string(),
+                page_number: Some(3),
+                section_title: Some("P&L Summary".to_string()),
+                source_reliability: Some(SourceReliability::Primary),
+                verification_status: Some(VerificationStatus::Verified),
+                ..Default::default()
+            }),
+        };
+
+        let bp = DeepBlueprintMeta {
+            is_deep_blueprint: true,
+            role: "SaaS Diligence Lead".to_string(),
+            phases: vec![crate::scenario::pipeline::BlueprintPhaseItem {
+                name: "Audit".to_string(),
+                objective: "Check ARR & NRR.".to_string(),
+            }],
+            validation_checks: vec![],
+            success_criteria: vec![],
+            clarifying_questions: vec!["What is gross margin?".to_string()],
+            constraints: vec!["cite [F#]".to_string()],
+            compressed_objective: None,
+            token_original: 10,
+            token_final: 50,
+        };
+
+        let built = ScenarioPromptBuilder::build(&ScenarioPromptInput {
+            domain: founder,
+            rag_chunks: &[chunk],
+            derived_facts: None,
+            parser_summary: "",
+            gaps: &[],
+            executed_tools: &[],
+            conflicts: &[],
+            aggressive_constraints: &bp.constraints,
+            compressed_objective: None,
+            question: "Review ARR and P&L?",
+            geography: None,
+            detail_override: DetailLevelOverride::Auto,
+            complexity: QueryComplexity::StandardAnalysis,
+            continuation: None,
+            hide_sources: false,
+            exclude_evidence: false,
+            deep_blueprint: Some(&bp),
+            semantic_scores: None,
+        });
+
+        // Flagship domain preserves rich role paragraph and appends Specialist Focus
+        assert!(built
+            .output_text
+            .contains("You are a senior Startup CFO & Investor Data Room Diligence Advisor"));
+        assert!(built
+            .output_text
+            .contains("Specialist Focus: SaaS Diligence Lead."));
+        assert!(built.output_text.contains("# CONSTRAINTS & GAPS\n"));
+        assert!(built.output_text.contains("# OUTPUT CONTRACT\n"));
+        assert!(built.output_text.contains("# EXECUTION PROTOCOL\n"));
+        assert!(built.output_text.contains(
+            "Flag any unanswered question below as a data gap; do not guess or fabricate missing facts:"
+        ));
+
+        // Human-readable citations & evidence_items render clean '&' without '&amp;'
+        assert_eq!(built.citations.len(), 1);
+        assert!(built.citations[0]
+            .contains("[F1]: R&D_Report.pdf (Page 3, Section P&L Summary, primary, verified)"));
+        assert!(!built.citations[0].contains("&amp;"));
+        assert_eq!(built.evidence_items[0].filename, "R&D_Report.pdf");
+        assert_eq!(
+            built.evidence_items[0].section_title.as_deref(),
+            Some("P&L Summary")
+        );
+        // XML attributes remain attribute-escaped with '&amp;'
+        assert!(built.evidence_items[0]
+            .xml_chunk
+            .contains("source=\"R&amp;D_Report.pdf\""));
+        assert!(built.evidence_items[0]
+            .xml_chunk
+            .contains("section=\"P&amp;L Summary\""));
         Ok(())
     }
 }

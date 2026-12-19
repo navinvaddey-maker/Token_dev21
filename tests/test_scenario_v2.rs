@@ -402,10 +402,8 @@ async fn test_scenario_aggressive_mode_strips_raw_evidence_and_preserves_contrac
     // Invariants:
     // 1. Must preserve the single-pass System Prompt Contract
     assert!(resp.output_text.contains("=== SYSTEM PROMPT ==="));
-    assert!(resp
-        .output_text
-        .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE"));
-    assert!(resp.output_text.contains("TARGET RESPONSE SCHEMA CONTRACT"));
+    assert!(resp.output_text.contains("# SYSTEM DIRECTIVE\n"));
+    assert!(resp.output_text.contains("# OUTPUT CONTRACT\n"));
 
     // 2. Must contain User Prompt with Compressed Fact Matrix and unified [F1] IDs
     assert!(resp.output_text.contains("=== USER PROMPT ==="));

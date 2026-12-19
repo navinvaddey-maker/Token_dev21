@@ -465,12 +465,8 @@ async fn eval_scenario_compression_benchmark() {
         // Verify Contract Integrity: unified ScenarioPromptBuilder sections must exist in both
         // while orchestrator metadata lives in structured ScenarioResponse fields.
         let contract_valid = comp_resp.output_text.contains("=== SYSTEM PROMPT ===")
-            && comp_resp
-                .output_text
-                .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE")
-            && comp_resp
-                .output_text
-                .contains("TARGET RESPONSE SCHEMA CONTRACT")
+            && comp_resp.output_text.contains("# SYSTEM DIRECTIVE\n")
+            && comp_resp.output_text.contains("# OUTPUT CONTRACT\n")
             && !comp_resp
                 .output_text
                 .contains("RECOMMENDED EXECUTION MODEL")

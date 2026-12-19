@@ -867,15 +867,11 @@ async fn test_9_lean_output_text_separates_orchestrator_metadata() {
     assert!(!resp.output_text.contains("Model Tier:"));
     assert!(!resp.output_text.contains("Complexity:"));
     assert!(!resp.output_text.contains("DISCLAIMER:"));
-    assert!(!resp
-        .output_text
-        .contains("OPERATIONAL CONSTRAINTS & GAP WARNINGS"));
+    assert!(!resp.output_text.contains("# CONSTRAINTS & GAPS"));
     assert!(resp
         .output_text
         .contains("You are an expert Finance analyst."));
-    assert!(resp
-        .output_text
-        .contains("# 2. TARGET RESPONSE SCHEMA CONTRACT"));
+    assert!(resp.output_text.contains("# OUTPUT CONTRACT\n"));
     assert!(resp
         .recommended_model_tier
         .as_deref()

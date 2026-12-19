@@ -442,15 +442,15 @@ async fn d7_scenario_prompt_contract_has_actionable_prompt_structure() {
 
     // Must contain sequential, deduplicated prompt contract sections
     assert!(
-        out.contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE"),
+        out.contains("# SYSTEM DIRECTIVE\n"),
         "Missing role directive section"
     );
     assert!(
-        out.contains("# 2. OPERATIONAL CONSTRAINTS & GAP WARNINGS"),
+        out.contains("# CONSTRAINTS & GAPS\n"),
         "Missing constraints & gap section"
     );
     assert!(
-        out.contains("# 3. TARGET RESPONSE SCHEMA CONTRACT"),
+        out.contains("# OUTPUT CONTRACT\n"),
         "Missing target schema section"
     );
     assert!(

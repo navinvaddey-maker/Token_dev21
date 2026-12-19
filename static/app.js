@@ -5831,17 +5831,11 @@ const OryxPromptComposer = {
                 } else {
                     parts.push(contextXml);
                 }
-                const citLines = checkedItems.map(it => {
-                    if (this.options.hide_sources) return `- [${it.id}]: [Source hidden]`;
-                    const matchingCit = Array.isArray(resp.citations)
-                        ? resp.citations.find(c => String(c).startsWith(`[${it.id}]`))
-                        : null;
-                    return `- ${matchingCit || `[${it.id}]: ${it.filename || 'Doc'} (p.${it.page_number ?? 1})`}`;
-                });
-                if (citLines.length > 0) {
-                    parts.push(`### Citations\n${citLines.join('\n')}`);
-                }
             }
+            const taskText = hasEvidence
+                ? `Respond per the style directives${isDeepBlueprint ? ' and execution protocol' : ''} using only cited [F#] facts.`
+                : 'Respond per the style directives based on the objective.';
+            parts.push(`# TASK\n${taskText}`);
             return parts.filter(Boolean).join('\n\n').trim();
         }
 
@@ -5870,9 +5864,9 @@ const OryxPromptComposer = {
                 ? '# VERIFIED GROUNDING CONTEXT (COMPRESSED FACT MATRIX)'
                 : '# VERIFIED GROUNDING EVIDENCE';
             userParts.push(`${evidenceHeading}\n${contextXml}`);
-            userParts.push('# TASK\nRespond per the Target Response Schema Contract using only cited [F#] facts.');
+            userParts.push('# TASK\nRespond per the Output Contract using only cited [F#] facts.');
         } else if (includedScenarioFormat || includedScenarioPhases) {
-            userParts.push('# TASK\nRespond per the Target Response Schema Contract based on the objective.');
+            userParts.push('# TASK\nRespond per the Output Contract based on the objective.');
         }
 
         const blocks = [];
