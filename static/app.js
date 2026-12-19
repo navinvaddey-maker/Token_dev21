@@ -6014,6 +6014,9 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         let localResp = null;
         const vaultAvailable = typeof OryxLocalVault !== 'undefined';
         const companionOnline = typeof RagWorkspace !== 'undefined' && Boolean(RagWorkspace.localConnected);
+        const ownDataExtensions = (vaultAvailable && Array.isArray(OryxLocalVault.SUPPORTED_EXTENSIONS) && OryxLocalVault.SUPPORTED_EXTENSIONS.length > 0)
+            ? [...OryxLocalVault.SUPPORTED_EXTENSIONS]
+            : ['.pdf', '.docx', '.csv', '.tsv', '.xlsx', '.pptx', '.txt', '.md'];
         const selectedLocalFiles = (typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getSelectedLocalFiles === 'function')
             ? RagWorkspace.getSelectedLocalFiles()
             : [];
@@ -6023,7 +6026,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
                 localResp = await API.localRagRetrieve({
                     query: question,
                     top_k: localTopK,
-                    file_extensions: ['.pdf', '.docx', '.txt', '.md'],
+                    file_extensions: ownDataExtensions,
                 });
                 if (selectedLocalFiles.length > 0 && Array.isArray(localResp?.chunks)) {
                     const selectedSet = new Set(selectedLocalFiles);
@@ -6038,7 +6041,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
                     localResp = await OryxLocalVault.retrieve({
                         query: question,
                         top_k: localTopK,
-                        file_extensions: ['.pdf', '.docx', '.txt', '.md'],
+                        file_extensions: ownDataExtensions,
                         source_files: selectedLocalFiles,
                     });
                     if (typeof window !== 'undefined') {
@@ -6052,7 +6055,7 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
             localResp = await OryxLocalVault.retrieve({
                 query: question,
                 top_k: localTopK,
-                file_extensions: ['.pdf', '.docx', '.txt', '.md'],
+                file_extensions: ownDataExtensions,
                 source_files: selectedLocalFiles,
             });
             if (typeof window !== 'undefined') {

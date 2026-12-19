@@ -1,11 +1,13 @@
-//! Self-contained 6-slice Golden RAG Benchmark (`eval_rag_golden`).
+//! Self-contained 7-slice Golden RAG Benchmark (`eval_rag_golden`).
 //!
 //! // ARCH: ARCHITECTURE.md §3.2 — End-to-end verification of hybrid retrieval (dense + FTS5),
 //! // multi-turn query contextualization, sticky-header/cross-page chunking, bitemporal supersession
-//! // exclusion, negative-query abstention, and deterministic grounding polarity/role checks.
-//! // nrule.md §9 ("Evaluation before claims"): measures `Recall@5`, `MRR`, `NDCG@5`, and
-//! // `Abstention FPR` against in-memory SQLite (`sqlite::memory:`) with real migrations and
-//! // `EmbeddingEngine::new()`.
+//! // exclusion, negative-query abstention, deterministic grounding polarity/role checks, and
+//! // end-to-end `founder_dataroom` diligence evaluation (aliases, cross-scale conflicts, ARR/MRR
+//! // reconciliation, and audit query decomposition).
+//! // nrule.md §9 ("Evaluation before claims"): measures `Recall@5`, `MRR`, `NDCG@5`,
+//! // `Conflict Precision/Recall`, and `Abstention FPR` against in-memory SQLite (`sqlite::memory:`)
+//! // with real migrations and `EmbeddingEngine::new()`.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -17,8 +19,12 @@
 )]
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use sqlx::sqlite::SqlitePoolOptions;
+use token_compress_engine::npae::aggressive::structurer::{
+    EvidenceBundle, PromptBudget, Provenance,
+};
 use token_compress_engine::npae::grounding::verifier::{
     verify_grounding, ClaimIssueKind, VerifyGroundingRequest,
 };
@@ -29,7 +35,15 @@ use token_compress_engine::rag::store::RagStore;
 use token_compress_engine::rag::types::{
     ChunkMetadata, DocumentStatus, RagChunk, RagDocument, RetrievalQuery,
 };
-use token_compress_engine::scenario::ScenarioNamespaceGuard;
+use token_compress_engine::scenario::pipeline::detect_scenario_conflicts;
+use token_compress_engine::scenario::{
+    NumericReconcilerTool, ScenarioAskInput, ScenarioDataSource, ScenarioDomainConfig,
+    ScenarioDomainRegistry, ScenarioEgressGuard, ScenarioModeRouter, ScenarioNamespaceGuard,
+    ScenarioStyleRegistry, ScenarioToolExecutor,
+};
+use token_compress_engine::types::{
+    ChunkMetadata as PipelineChunkMetadata, RagChunk as PipelineRagChunk,
+};
 use token_compress_engine::utils::chunker::{ChunkingOptions, OryxTextChunker};
 
 const TEST_TENANT: &str = "default";
@@ -811,5 +825,456 @@ fn slice_6_adversarial_polarity_and_role_swap_verification() {
     println!(
         "[Slice 6] Adversarial Polarity/Role Swap: negation_flip=PolarityOrRoleMismatch, role_swap=PolarityOrRoleMismatch, accurate=PASSED (score={:.2})",
         accurate_report.grounding_score
+    );
+}
+
+fn build_founder_scenario_router() -> ScenarioModeRouter {
+    ScenarioModeRouter::new(
+        Arc::new(
+            ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")
+                .expect("load config/scenario/domains.json"),
+        ),
+        Arc::new(
+            ScenarioStyleRegistry::load_from_file("config/scenario/styles.json", "prompts/styles")
+                .expect("load config/scenario/styles.json"),
+        ),
+        Arc::new(
+            ScenarioEgressGuard::load_from_file("config/scenario/egress.json")
+                .expect("load config/scenario/egress.json"),
+        ),
+        "prompts/styles".to_string(),
+    )
+}
+
+fn make_pipeline_chunk(source_file: &str, domain_tag: &str, content: &str) -> PipelineRagChunk {
+    PipelineRagChunk {
+        domain_tag: domain_tag.to_string(),
+        content: content.to_string(),
+        metadata: Some(PipelineChunkMetadata {
+            source_file: source_file.to_string(),
+            page_number: Some(1),
+            ..Default::default()
+        }),
+    }
+}
+
+fn has_evidence_conflict_pair(fact_a: &str, fact_b: &str) -> bool {
+    let mut bundle = EvidenceBundle::new();
+    bundle.push_fact(
+        fact_a,
+        Provenance::RagDocument {
+            source_file: "doc_a.pdf".to_string(),
+            page_number: Some(1),
+            score: 0.9,
+        },
+        0.9,
+    );
+    bundle.push_fact(
+        fact_b,
+        Provenance::RagDocument {
+            source_file: "doc_b.pdf".to_string(),
+            page_number: Some(1),
+            score: 0.9,
+        },
+        0.9,
+    );
+    !bundle.pack(&PromptBudget::default()).conflicts.is_empty()
+}
+
+fn has_evidence_conflict_triple(facts: &[&str]) -> bool {
+    let mut bundle = EvidenceBundle::new();
+    for (idx, fact) in facts.iter().enumerate() {
+        bundle.push_fact(
+            fact,
+            Provenance::RagDocument {
+                source_file: format!("doc_{idx}.pdf"),
+                page_number: Some(1),
+                score: 0.9,
+            },
+            0.9,
+        );
+    }
+    !bundle.pack(&PromptBudget::default()).conflicts.is_empty()
+}
+
+fn has_arr_mrr_mismatch_pair(
+    fact_a: &str,
+    fact_b: &str,
+    founder_domain: &ScenarioDomainConfig,
+) -> bool {
+    let chunks = vec![
+        make_pipeline_chunk("board_update_q3.pdf", "business", fact_a),
+        make_pipeline_chunk("financial_model_q3.pdf", "accounting-tax", fact_b),
+    ];
+    NumericReconcilerTool
+        .execute(founder_domain, "Reconcile ARR and MRR", &chunks)
+        .is_some_and(|out| out.contains("ARR/MRR mismatch"))
+}
+
+#[tokio::test]
+async fn slice_7_founder_dataroom_end_to_end_diligence() {
+    let pool = setup_migrated_pool().await;
+    let store = RagStore::new(pool);
+    let engine = EmbeddingEngine::new();
+    let router = build_founder_scenario_router();
+    let founder_domain = router
+        .domain_registry
+        .get_domain("founder_dataroom")
+        .expect("founder_dataroom domain config")
+        .clone();
+
+    // 1. Seed 6-doc Founder Data Room corpus + consumer gaming decoy
+    seed_document_with_chunks(
+        &store,
+        &engine,
+        "doc_founder_pitch",
+        "pitch_deck_q3.pdf",
+        "software",
+        None,
+        &[SeedChunkSpec {
+            chunk_id: "pitch_c1",
+            chunk_index: 0,
+            page_number: 2,
+            section_title: "SaaS Operating KPIs",
+            content: "Q3 2026 ARR reached $4.2M with 91% GRR, $24,000 ACV, net burn of $180K/month, and 18 months of cash runway.",
+        }],
+    )
+    .await;
+
+    seed_document_with_chunks(
+        &store,
+        &engine,
+        "doc_founder_model",
+        "financial_model_q3.pdf",
+        "accounting-tax",
+        None,
+        &[
+            SeedChunkSpec {
+                chunk_id: "model_c1",
+                chunk_index: 0,
+                page_number: 1,
+                section_title: "ARR Schedule & Margins",
+                content: "Q3 2026 ARR totaled $4.8M after $1.1M in Q1 2026 ARR and $1.5M in Q2 2026 ARR, with 72% gross margin and 18% operating margin.",
+            },
+            SeedChunkSpec {
+                chunk_id: "model_c2",
+                chunk_index: 1,
+                page_number: 3,
+                section_title: "India Subsidiary Revenue",
+                content: "FY26 subsidiary revenue for India operations totaled ₹10 crore across commercial contracts.",
+            },
+        ],
+    )
+    .await;
+
+    seed_document_with_chunks(
+        &store,
+        &engine,
+        "doc_founder_safe",
+        "safe_term_sheet.pdf",
+        "legal",
+        None,
+        &[SeedChunkSpec {
+            chunk_id: "safe_c1",
+            chunk_index: 0,
+            page_number: 1,
+            section_title: "Post-Money SAFE Terms",
+            content: "Financing uses a post-money SAFE with a $15M valuation cap, 20% discount rate, pro-rata rights, and an MFN clause.",
+        }],
+    )
+    .await;
+
+    seed_document_with_chunks(
+        &store,
+        &engine,
+        "doc_founder_board",
+        "board_update_q3.pdf",
+        "business",
+        None,
+        &[
+            SeedChunkSpec {
+                chunk_id: "board_c1",
+                chunk_index: 0,
+                page_number: 1,
+                section_title: "Segment ARR & Cash Treasury",
+                content: "Enterprise ARR reached $3.0M and SMB ARR reached $1.2M; cash balance sits at $2M across treasury accounts.",
+            },
+            SeedChunkSpec {
+                chunk_id: "board_c2",
+                chunk_index: 1,
+                page_number: 2,
+                section_title: "MRR Run-Rate Snapshot",
+                content: "Commercial snapshot logs Q3 2026 MRR of $100K alongside annualized ARR of $1.8M.",
+            },
+        ],
+    )
+    .await;
+
+    seed_document_with_chunks(
+        &store,
+        &engine,
+        "doc_founder_soc2",
+        "soc2_security_report.pdf",
+        "cybersecurity",
+        None,
+        &[SeedChunkSpec {
+            chunk_id: "soc2_c1",
+            chunk_index: 0,
+            page_number: 1,
+            section_title: "SOC 2 Type II Attestation",
+            content: "Independent SOC 2 Type II audit report recorded zero critical findings following the annual penetration test.",
+        }],
+    )
+    .await;
+
+    seed_document_with_chunks(
+        &store,
+        &engine,
+        "doc_founder_gaming_decoy",
+        "consumer_gaming_decoy.pdf",
+        "gaming",
+        None,
+        &[SeedChunkSpec {
+            chunk_id: "gaming_c1",
+            chunk_index: 0,
+            page_number: 1,
+            section_title: "Mobile Loot Box Economy",
+            content: "Consumer gaming loot boxes drove seasonal burn, virtual currency revenue spikes, and ARR estimates in mobile RPG titles.",
+        }],
+    )
+    .await;
+
+    let retriever = DocumentRetriever::new(store);
+
+    // 2. End-to-end ScenarioModeRouter check on the canonical Founder audit preset
+    let preset_query = "Audit our pitch deck, financial model, and SAFE/term sheet for ARR, burn, runway, and valuation cap discrepancies. Flag any missing investor KPIs.";
+    let preset_resp = router
+        .handle_ask(ScenarioAskInput {
+            tenant_id: TEST_TENANT,
+            app_mode: "scenario",
+            domain_key: Some("founder_dataroom"),
+            style_key: None,
+            geography: None,
+            question: preset_query,
+            user_id: TEST_USER,
+            user_business_type: "business",
+            compression_mode: Some("balanced"),
+            retriever: &retriever,
+            orchestrator: None,
+            data_source: ScenarioDataSource::Cloud,
+            detail_level: None,
+            document_ids: None,
+            continuation: None,
+        })
+        .await
+        .expect("founder_dataroom preset ScenarioModeRouter execution");
+
+    assert!(
+        !preset_resp.is_empty_knowledge,
+        "founder_dataroom preset must retrieve multi-domain chunks"
+    );
+    let preset_citations_joined = preset_resp.citations.join("\n");
+    for expected_doc in [
+        "pitch_deck_q3.pdf",
+        "financial_model_q3.pdf",
+        "safe_term_sheet.pdf",
+    ] {
+        assert!(
+            preset_citations_joined.contains(expected_doc),
+            "preset citations must include {expected_doc}; got: {preset_citations_joined}"
+        );
+    }
+    assert!(
+        !preset_citations_joined.contains("consumer_gaming_decoy.pdf"),
+        "gaming decoy must be isolated by founder_dataroom aliases: {preset_citations_joined}"
+    );
+    assert!(
+        !preset_resp.conflicts.is_empty(),
+        "ScenarioModeRouter must surface deterministic Q3 2026 ARR conflict ($4.2M vs $4.8M)"
+    );
+
+    // 3. Alias-domain & Founder acronym/synonym IR evaluation (Recall@5, MRR, NDCG@5)
+    let eval_cases: Vec<(&str, &[&str])> = vec![
+        (
+            preset_query,
+            &[
+                "pitch_deck_q3.pdf",
+                "financial_model_q3.pdf",
+                "safe_term_sheet.pdf",
+            ],
+        ),
+        ("What is our GRR and ACV?", &["pitch_deck_q3.pdf"]),
+        (
+            "What is the monthly net burn and cash runway?",
+            &["pitch_deck_q3.pdf"],
+        ),
+        (
+            "What is the SAFE valuation cap and MFN clause?",
+            &["safe_term_sheet.pdf"],
+        ),
+        (
+            "Summarize SOC 2 security findings",
+            &["soc2_security_report.pdf"],
+        ),
+    ];
+
+    let mut sum_recall = 0.0;
+    let mut sum_mrr = 0.0;
+    let mut sum_ndcg = 0.0;
+
+    for (q, expected_docs) in &eval_cases {
+        let resp = router
+            .handle_ask(ScenarioAskInput {
+                tenant_id: TEST_TENANT,
+                app_mode: "scenario",
+                domain_key: Some("founder_dataroom"),
+                style_key: None,
+                geography: None,
+                question: q,
+                user_id: TEST_USER,
+                user_business_type: "business",
+                compression_mode: Some("balanced"),
+                retriever: &retriever,
+                orchestrator: None,
+                data_source: ScenarioDataSource::Cloud,
+                detail_level: None,
+                document_ids: None,
+                continuation: None,
+            })
+            .await
+            .expect("founder_dataroom eval query");
+
+        let mut ranked_docs: Vec<String> = Vec::new();
+        for item in &resp.evidence_items {
+            assert!(
+                !item.filename.contains("consumer_gaming_decoy.pdf"),
+                "gaming decoy leaked into query '{q}': {}",
+                item.filename
+            );
+            if !ranked_docs.contains(&item.filename) {
+                ranked_docs.push(item.filename.clone());
+            }
+        }
+        let gold: HashSet<&str> = expected_docs.iter().copied().collect();
+        let (r5, mrr, ndcg5) = compute_ir_metrics(&ranked_docs, &gold, TOP_K);
+        sum_recall += r5;
+        sum_mrr += mrr;
+        sum_ndcg += ndcg5;
+    }
+
+    let n_eval = eval_cases.len() as f64;
+    let recall_at_5 = sum_recall / n_eval;
+    let mrr = sum_mrr / n_eval;
+    let ndcg_at_5 = sum_ndcg / n_eval;
+    println!(
+        "[Slice 7] Founder Retrieval ({} queries): Recall@5={recall_at_5:.4}, MRR={mrr:.4}, NDCG@5={ndcg_at_5:.4}",
+        eval_cases.len()
+    );
+    assert!(
+        recall_at_5 >= 0.80,
+        "Expected Slice 7 Recall@5 >= 0.80, got {recall_at_5:.4}"
+    );
+    assert!(mrr >= 0.65, "Expected Slice 7 MRR >= 0.65, got {mrr:.4}");
+
+    // 4. Conflict & Reconciliation Precision/Recall (3 TP, 5 TN)
+    let tp_results = [
+        has_evidence_conflict_pair("Q3 2026 ARR was $4.2M", "Q3 2026 ARR was $4.8M"),
+        has_evidence_conflict_pair(
+            "FY26 subsidiary revenue was ₹10 crore",
+            "FY26 subsidiary revenue was ₹1,200 lakh",
+        ),
+        has_arr_mrr_mismatch_pair(
+            "Q3 2026 ARR was $1.8M",
+            "Q3 2026 MRR was $100K",
+            &founder_domain,
+        ),
+    ];
+    let tn_results = [
+        has_evidence_conflict_triple(&[
+            "Cash balance was $2M",
+            "Cash balance was $2,000K",
+            "Cash balance was $2,000,000",
+        ]),
+        has_evidence_conflict_pair("Q1 2026 ARR was $1.1M", "Q2 2026 ARR was $1.5M"),
+        has_evidence_conflict_pair("Gross margin was 72%", "Operating margin was 18%"),
+        has_evidence_conflict_pair("Enterprise ARR was $3.0M", "SMB ARR was $1.2M"),
+        has_evidence_conflict_pair("FY26 ARR was $4.2M", "2026 ARR was $4.2M"),
+    ];
+
+    // Also exercise detect_scenario_conflicts directly on pipeline RagChunks
+    let direct_conflicts = detect_scenario_conflicts(
+        &[
+            make_pipeline_chunk("pitch_deck_q3.pdf", "software", "Q3 2026 ARR was $4.2M."),
+            make_pipeline_chunk(
+                "financial_model_q3.pdf",
+                "accounting-tax",
+                "Q3 2026 ARR was $4.8M.",
+            ),
+        ],
+        None,
+    );
+    assert_eq!(
+        direct_conflicts.len(),
+        1,
+        "detect_scenario_conflicts must flag Q3 2026 ARR mismatch"
+    );
+
+    let tp = tp_results.iter().filter(|&&v| v).count();
+    let fn_count = tp_results.len() - tp;
+    let fp = tn_results.iter().filter(|&&v| v).count();
+    let tn = tn_results.len() - fp;
+    let precision = if tp + fp == 0 {
+        0.0
+    } else {
+        (tp as f64) / ((tp + fp) as f64)
+    };
+    let conflict_recall = if tp + fn_count == 0 {
+        0.0
+    } else {
+        (tp as f64) / ((tp + fn_count) as f64)
+    };
+    println!(
+        "[Slice 7] Conflict TP={tp}, FP={fp}, TN={tn}, FN={fn_count}, Precision={precision:.4}, Recall={conflict_recall:.4}"
+    );
+    assert_eq!(precision, 1.0, "Expected Conflict Precision == 1.0");
+    assert_eq!(conflict_recall, 1.0, "Expected Conflict Recall == 1.0");
+
+    // 5. Abstention FPR check via ScenarioModeRouter
+    let abstention_resp = router
+        .handle_ask(ScenarioAskInput {
+            tenant_id: TEST_TENANT,
+            app_mode: "scenario",
+            domain_key: Some("founder_dataroom"),
+            style_key: None,
+            geography: None,
+            question: "What is the sourdough starter hydration schedule?",
+            user_id: TEST_USER,
+            user_business_type: "business",
+            compression_mode: Some("balanced"),
+            retriever: &retriever,
+            orchestrator: None,
+            data_source: ScenarioDataSource::Cloud,
+            detail_level: None,
+            document_ids: None,
+            continuation: None,
+        })
+        .await
+        .expect("founder_dataroom abstention query");
+
+    let abstention_fp =
+        usize::from(!abstention_resp.is_empty_knowledge || !abstention_resp.citations.is_empty());
+    let abstention_fpr = abstention_fp as f64;
+    println!("[Slice 7] Founder Abstention FPR={abstention_fpr:.4}");
+    assert!(
+        abstention_resp.is_empty_knowledge,
+        "Unrelated culinary query must trigger empty knowledge abstention"
+    );
+    assert!(
+        abstention_resp.citations.is_empty(),
+        "Abstention response must emit zero citations"
+    );
+    assert_eq!(
+        abstention_fpr, 0.0,
+        "Expected Founder Abstention FPR == 0.0"
     );
 }

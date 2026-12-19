@@ -4,14 +4,15 @@
 //! - Incremental folder indexing using `(mtime_secs, file_size)` fast-path + SHA-256
 //!   deduplication persisted locally in `.rag_local_index.json`.
 //! - Local-only extraction for `.pdf` (`pdf-extract`), `.docx` (`zip` + `xml-rs`),
-//!   and UTF-8 `.txt`/`.md` documents, bounded by 50 MiB raw size and 20 MiB extracted text.
+//!   `.csv`/`.tsv`/`.xlsx`/`.pptx` (`rag::extractors`), and UTF-8 `.txt`/`.md` documents,
+//!   bounded by 50 MiB raw size and 20 MiB extracted text.
 //! - Hybrid search combining `all-MiniLM-L6-v2` ONNX embeddings (`EmbeddingEngine`)
 //!   with BM25 lexical scoring via Reciprocal Rank Fusion (RRF, `k = 60.0`).
 //! - Strict JSON IPC request/response contracts with zero cloud egress.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -22,6 +23,7 @@ use zip::ZipArchive;
 
 use super::embed_cache::EmbeddingWindowBudget;
 use super::embeddings::{cosine_similarity, sigmoid_logit, EmbeddingEngine, OryxReranker};
+use super::extractors;
 use super::model_registry::BGE_SMALL_EMBEDDING_MODEL;
 use super::types::{
     SourceReliability, VerificationStatus, DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIM,
@@ -61,7 +63,9 @@ pub const MAX_EXTRACTED_TEXT_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum allowed decompressed size for `word/document.xml` (16 MiB) to prevent decompression bombs.
 pub const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
 /// Default supported local document extensions.
-pub const DEFAULT_LOCAL_EXTENSIONS: [&str; 4] = [".pdf", ".docx", ".txt", ".md"];
+pub const DEFAULT_LOCAL_EXTENSIONS: [&str; 8] = [
+    ".pdf", ".docx", ".txt", ".md", ".csv", ".tsv", ".xlsx", ".pptx",
+];
 /// Default index filename stored inside the watched folder.
 pub const DEFAULT_INDEX_FILENAME: &str = ".rag_local_index.json";
 
@@ -885,7 +889,7 @@ fn normalize_extensions(exts: &[String]) -> Result<HashSet<String>, LocalRagErro
             out.insert(normalized);
         } else {
             return Err(LocalRagError::Validation(format!(
-                "unsupported file extension '{normalized}'; allowed: .pdf, .docx, .txt, .md"
+                "unsupported file extension '{normalized}'; allowed: .pdf, .docx, .txt, .md, .csv, .tsv, .xlsx, .pptx"
             )));
         }
     }
@@ -936,8 +940,9 @@ fn discover_supported_files(root: &Path) -> Result<Vec<(String, String, PathBuf)
     Ok(results)
 }
 
-/// Extracts text pages from `.pdf`, `.docx`, `.txt`, or `.md` bytes completely offline,
-/// enforcing [`MAX_LOCAL_FILE_BYTES`] (50 MiB) and [`MAX_EXTRACTED_TEXT_BYTES`] (20 MiB).
+/// Extracts text pages from `.pdf`, `.docx`, `.txt`, `.md`, `.csv`, `.tsv`, `.xlsx`, or `.pptx`
+/// bytes completely offline, enforcing [`MAX_LOCAL_FILE_BYTES`] (50 MiB) and
+/// [`MAX_EXTRACTED_TEXT_BYTES`] (20 MiB).
 ///
 /// # Errors
 /// Returns `LocalRagError::Extraction` if parsing fails, the input is oversized, or UTF-8 decoding fails.
@@ -957,9 +962,20 @@ pub fn extract_document_pages(
         });
     }
 
+    let map_extract_err = |err: extractors::ExtractError| LocalRagError::Extraction {
+        path: display_path.to_string(),
+        reason: err.to_string(),
+    };
+
     let pages = match ext {
         ".pdf" => extract_pdf_pages(bytes, display_path)?,
         ".docx" => extract_docx_pages(bytes, display_path)?,
+        ".csv" => extractors::extract_csv_or_tsv_pages(bytes, ',', display_path)
+            .map_err(map_extract_err)?,
+        ".tsv" => extractors::extract_csv_or_tsv_pages(bytes, '\t', display_path)
+            .map_err(map_extract_err)?,
+        ".xlsx" => extractors::extract_xlsx_pages(bytes, display_path).map_err(map_extract_err)?,
+        ".pptx" => extractors::extract_pptx_pages(bytes, display_path).map_err(map_extract_err)?,
         ".txt" | ".md" => extract_plain_text_pages(bytes, display_path)?,
         other => {
             return Err(LocalRagError::Extraction {
@@ -969,7 +985,10 @@ pub fn extract_document_pages(
         }
     };
 
-    let total_text_bytes: usize = pages.iter().map(String::len).sum();
+    let total_text_bytes: usize = pages
+        .iter()
+        .map(String::len)
+        .fold(0usize, usize::saturating_add);
     if total_text_bytes > MAX_EXTRACTED_TEXT_BYTES {
         return Err(LocalRagError::Extraction {
             path: display_path.to_string(),
@@ -1059,48 +1078,87 @@ fn extract_pdf_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String>, Lo
 
 /// Extracts logical pages from a `.docx` ZIP archive by parsing `word/document.xml`.
 ///
-/// Respects explicit `<w:br w:type="page"/>` breaks and paragraph `<w:p>` boundaries.
+/// Respects explicit `<w:br w:type="page"/>` breaks and paragraph `<w:p>` boundaries,
+/// omits Word tracked-change deletions (`<w:delText>`), and delegates archive entry-count,
+/// path-traversal, decompression-bomb, DTD/ENTITY/UTF-16, and extracted-byte caps to
+/// `rag::extractors`.
 ///
 /// # Errors
-/// Returns `LocalRagError::Extraction` if the archive or XML is invalid.
+/// Returns `LocalRagError::Extraction` if the archive or XML is invalid, unsafe, or oversized.
+///
+/// # Panics
+/// Never.
 pub fn extract_docx_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String>, LocalRagError> {
+    let map_extract_err = |err: extractors::ExtractError| LocalRagError::Extraction {
+        path: display_path.to_string(),
+        reason: err.to_string(),
+    };
+
+    // FIX: G7 (H2) — enforce shared ZIP magic, archive entry-count, traversal, and XML caps on DOCX.
+    if !extractors::has_zip_magic(bytes) {
+        return Err(LocalRagError::Extraction {
+            path: display_path.to_string(),
+            reason: "invalid docx zip archive: missing PK ZIP signature".to_string(),
+        });
+    }
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|e| LocalRagError::Extraction {
         path: display_path.to_string(),
         reason: format!("invalid docx zip archive: {e}"),
     })?;
+    let entry_set =
+        extractors::validate_zip_container(&archive, display_path).map_err(map_extract_err)?;
+    if !entry_set.contains("word/document.xml") {
+        return Err(LocalRagError::Extraction {
+            path: display_path.to_string(),
+            reason: "missing word/document.xml in docx archive".to_string(),
+        });
+    }
 
-    let mut xml_bytes = Vec::new();
-    {
-        let doc_entry =
-            archive
-                .by_name("word/document.xml")
-                .map_err(|e| LocalRagError::Extraction {
-                    path: display_path.to_string(),
-                    reason: format!("missing word/document.xml: {e}"),
-                })?;
-        doc_entry
-            .take(MAX_DOCX_XML_BYTES + 1)
-            .read_to_end(&mut xml_bytes)
-            .map_err(|e| LocalRagError::Extraction {
-                path: display_path.to_string(),
-                reason: format!("failed reading word/document.xml: {e}"),
-            })?;
-        if xml_bytes.len() > MAX_DOCX_XML_BYTES as usize {
+    let mut total_zip_xml_bytes = 0u64;
+    let xml_bytes = extractors::read_zip_entry_bounded(
+        &mut archive,
+        "word/document.xml",
+        MAX_DOCX_XML_BYTES,
+        &mut total_zip_xml_bytes,
+        display_path,
+    )
+    .map_err(map_extract_err)?;
+
+    parse_docx_document_xml(&xml_bytes, display_path)
+}
+
+fn push_bounded_docx_page(
+    pages: &mut Vec<String>,
+    raw_page: &str,
+    extracted_bytes: &mut usize,
+    display_path: &str,
+) -> Result<(), LocalRagError> {
+    let trimmed = normalize_page_preserving_lines(raw_page);
+    if !trimmed.is_empty() {
+        *extracted_bytes = extracted_bytes.saturating_add(trimmed.len());
+        if *extracted_bytes > MAX_EXTRACTED_TEXT_BYTES {
             return Err(LocalRagError::Extraction {
                 path: display_path.to_string(),
                 reason: format!(
-                    "decompressed word/document.xml exceeds maximum allowed size of {} bytes (potential zip bomb)",
-                    MAX_DOCX_XML_BYTES
+                    "extracted text size exceeds maximum limit of {MAX_EXTRACTED_TEXT_BYTES} bytes"
                 ),
             });
         }
+        pages.push(trimmed);
     }
+    Ok(())
+}
 
+fn parse_docx_document_xml(
+    xml_bytes: &[u8],
+    display_path: &str,
+) -> Result<Vec<String>, LocalRagError> {
     let reader = EventReader::new(BufReader::new(Cursor::new(xml_bytes)));
     let mut pages: Vec<String> = Vec::new();
     let mut current_page = String::new();
     let mut in_text_elem = false;
+    let mut extracted_bytes = 0usize;
 
     for event in reader {
         match event {
@@ -1108,7 +1166,8 @@ pub fn extract_docx_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String
                 name, attributes, ..
             }) => {
                 let local = name.local_name.as_str();
-                if local == "t" || local == "delText" {
+                // Omit `<w:delText>` tracked-change deletions; extract only active `<w:t>` runs.
+                if local == "t" {
                     in_text_elem = true;
                 } else if local == "tab" {
                     current_page.push('\t');
@@ -1117,10 +1176,12 @@ pub fn extract_docx_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String
                         .iter()
                         .any(|a| a.name.local_name == "type" && a.value == "page");
                     if is_page_break {
-                        let trimmed = normalize_page_preserving_lines(&current_page);
-                        if !trimmed.is_empty() {
-                            pages.push(trimmed);
-                        }
+                        push_bounded_docx_page(
+                            &mut pages,
+                            &current_page,
+                            &mut extracted_bytes,
+                            display_path,
+                        )?;
                         current_page.clear();
                     } else {
                         current_page.push('\n');
@@ -1129,13 +1190,25 @@ pub fn extract_docx_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String
             }
             Ok(XmlEvent::EndElement { name }) => {
                 let local = name.local_name.as_str();
-                if local == "t" || local == "delText" {
+                if local == "t" {
                     in_text_elem = false;
                 } else if local == "p" || local == "tr" {
                     current_page.push('\n');
                 }
             }
             Ok(XmlEvent::Characters(text)) if in_text_elem => {
+                if extracted_bytes
+                    .saturating_add(current_page.len())
+                    .saturating_add(text.len())
+                    > MAX_EXTRACTED_TEXT_BYTES
+                {
+                    return Err(LocalRagError::Extraction {
+                        path: display_path.to_string(),
+                        reason: format!(
+                            "extracted text size exceeds maximum limit of {MAX_EXTRACTED_TEXT_BYTES} bytes"
+                        ),
+                    });
+                }
                 current_page.push_str(&text);
             }
             Err(e) => {
@@ -1148,10 +1221,12 @@ pub fn extract_docx_pages(bytes: &[u8], display_path: &str) -> Result<Vec<String
         }
     }
 
-    let tail = normalize_page_preserving_lines(&current_page);
-    if !tail.is_empty() {
-        pages.push(tail);
-    }
+    push_bounded_docx_page(
+        &mut pages,
+        &current_page,
+        &mut extracted_bytes,
+        display_path,
+    )?;
     Ok(pages)
 }
 
@@ -1777,5 +1852,120 @@ mod tests {
             "Off-topic query sharing only stopwords ('what', 'is', 'the', 'for') must score BM25 0.0, got {}",
             scores[0]
         );
+    }
+
+    #[test]
+    fn default_local_extensions_and_tabular_presentation_extraction(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for ext in [
+            ".pdf", ".docx", ".txt", ".md", ".csv", ".tsv", ".xlsx", ".pptx",
+        ] {
+            assert!(
+                DEFAULT_LOCAL_EXTENSIONS.contains(&ext),
+                "missing local extension {ext}"
+            );
+        }
+
+        let csv_pages =
+            extract_document_pages(".csv", b"Metric,Q3\nARR,$4.2M\nBurn,$180K\n", "kpis.csv")?;
+        assert_eq!(csv_pages.len(), 1);
+        assert!(csv_pages[0].contains("| ARR | $4.2M |"));
+
+        let tsv_pages =
+            extract_document_pages(".tsv", b"Term\tValue\nSAFE Cap\t$15M\n", "safe.tsv")?;
+        assert_eq!(tsv_pages.len(), 1);
+        assert!(tsv_pages[0].contains("| SAFE Cap | $15M |"));
+
+        let mut xlsx_buf = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut xlsx_buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            w.start_file("xl/worksheets/sheet1.xml", opts)?;
+            w.write_all(
+                br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ARR</t></is></c><c r="B1"><v>4200000</v></c></row></sheetData></worksheet>"#,
+            )?;
+            w.finish()?;
+        }
+        let xlsx_pages = extract_document_pages(".xlsx", &xlsx_buf.into_inner(), "model.xlsx")?;
+        assert_eq!(xlsx_pages.len(), 1);
+        assert!(xlsx_pages[0].contains("| ARR | 4200000 |"));
+
+        let mut pptx_buf = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut pptx_buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            w.start_file("ppt/slides/slide1.xml", opts)?;
+            w.write_all(
+                br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Q3 ARR $4.2M</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            )?;
+            w.finish()?;
+        }
+        let pptx_pages = extract_document_pages(".pptx", &pptx_buf.into_inner(), "deck.pptx")?;
+        assert_eq!(pptx_pages.len(), 1);
+        assert!(pptx_pages[0].contains("Q3 ARR $4.2M"));
+        Ok(())
+    }
+
+    #[test]
+    fn docx_hardening_rejects_traversal_dtd_utf16_entry_limit_and_omits_del_text(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let make_docx = |extra_entry: Option<(&str, &[u8])>, xml: &[u8]| -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut w = ZipWriter::new(&mut buf);
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                if let Some((name, payload)) = extra_entry {
+                    let _ = w.start_file(name, opts);
+                    let _ = w.write_all(payload);
+                }
+                let _ = w.start_file("word/document.xml", opts);
+                let _ = w.write_all(xml);
+                let _ = w.finish();
+            }
+            buf.into_inner()
+        };
+
+        let safe_xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Active ARR $4.2M</w:t></w:r><w:del><w:r><w:delText>Deleted ARR $9.9M</w:delText></w:r></w:del></w:p></w:body></w:document>"#;
+        let clean_bytes = make_docx(None, safe_xml);
+        let pages = extract_docx_pages(&clean_bytes, "memo.docx")?;
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].contains("Active ARR $4.2M"));
+        assert!(!pages[0].contains("Deleted ARR"));
+
+        // Reject path traversal entry inside DOCX archive
+        let traversal = make_docx(Some(("../evil.xml", b"<x/>")), safe_xml);
+        assert!(extract_docx_pages(&traversal, "traversal.docx").is_err());
+
+        // Reject <!ENTITY / <!DOCTYPE declarations
+        let entity_xml = br#"<!DOCTYPE w:document [<!ENTITY boom "x">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&boom;</w:t></w:r></w:p></w:body></w:document>"#;
+        let entity_docx = make_docx(None, entity_xml);
+        assert!(extract_docx_pages(&entity_docx, "entity.docx").is_err());
+
+        // Reject UTF-16 BOM
+        let mut utf16_xml = vec![0xFFu8, 0xFE];
+        utf16_xml.extend_from_slice(safe_xml);
+        let utf16_docx = make_docx(None, &utf16_xml);
+        assert!(extract_docx_pages(&utf16_docx, "utf16.docx").is_err());
+
+        // Reject archives exceeding MAX_ARCHIVE_ENTRIES
+        let mut many_buf = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut many_buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for idx in 0..=extractors::MAX_ARCHIVE_ENTRIES {
+                w.start_file(format!("word/extra_{idx}.xml"), opts)?;
+                w.write_all(b"<x/>")?;
+            }
+            w.start_file("word/document.xml", opts)?;
+            w.write_all(safe_xml)?;
+            w.finish()?;
+        }
+        assert!(extract_docx_pages(&many_buf.into_inner(), "many.docx").is_err());
+        Ok(())
     }
 }

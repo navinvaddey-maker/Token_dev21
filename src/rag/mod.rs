@@ -1,11 +1,12 @@
 //! Hybrid cloud and local RAG subsystem: ingestion, model registry, caches, store, and retrieval.
 //!
 //! // ARCH: ARCHITECTURE.md §2.1, §3.1–§3.3 — Exposes `model_registry`, `embeddings`, `embed_cache`,
-//! // `fts_query`, `fusion`, `lifecycle`, `query_rewriter`, `ingest`, `reembed`, `store`,
+//! // `extractors`, `fts_query`, `fusion`, `lifecycle`, `query_rewriter`, `ingest`, `reembed`, `store`,
 //! // `retriever`, `local`, `firewall`, `mcp`, and `types`.
 
 pub mod embed_cache;
 pub mod embeddings;
+pub mod extractors;
 pub mod firewall;
 pub mod fts_query;
 pub mod fusion;

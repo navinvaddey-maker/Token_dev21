@@ -16,8 +16,8 @@ use super::middleware::{
 };
 use crate::{data::Repository, domain::AuthContext, errors::AppError, AppState};
 
-/// Streams and validates a bounded `multipart/form-data` PDF upload up to [`MAX_PDF_UPLOAD_BYTES`].
-async fn read_bounded_pdf_upload(
+/// Streams and validates a bounded `multipart/form-data` document upload up to [`MAX_PDF_UPLOAD_BYTES`].
+async fn read_bounded_document_upload(
     multipart: &mut axum::extract::Multipart,
 ) -> Result<(String, String, Vec<u8>), AppError> {
     let mut raw_filename = String::new();
@@ -58,7 +58,7 @@ async fn read_bounded_pdf_upload(
         ));
     }
 
-    let sanitized_filename = crate::rag::ingest::validate_pdf_upload(
+    let sanitized_filename = crate::rag::ingest::validate_document_upload(
         content_type.as_deref(),
         &raw_filename,
         &file_bytes,
@@ -69,8 +69,8 @@ async fn read_bounded_pdf_upload(
     Ok((sanitized_filename, raw_filename, file_bytes))
 }
 
-/// Parameters for a background PDF ingestion task.
-struct BackgroundPdfIngestJob {
+/// Parameters for a background multi-format document ingestion task.
+struct BackgroundDocumentIngestJob {
     permit: tokio::sync::OwnedSemaphorePermit,
     tenant_id: String,
     owner_user_id: String,
@@ -79,8 +79,8 @@ struct BackgroundPdfIngestJob {
     admin_user_id: Option<String>,
 }
 
-/// Spawns bounded background PDF ingestion holding `job.permit` until completion or 65s timeout.
-fn spawn_background_pdf_ingestion(state: &AppState, job: BackgroundPdfIngestJob) {
+/// Spawns bounded background document ingestion holding `job.permit` until completion or 65s timeout.
+fn spawn_background_document_ingestion(state: &AppState, job: BackgroundDocumentIngestJob) {
     let ingester = crate::rag::ingest::DocumentIngester::with_config(
         state.pool.clone(),
         state.npae_config.clone(),
@@ -88,7 +88,7 @@ fn spawn_background_pdf_ingestion(state: &AppState, job: BackgroundPdfIngestJob)
     let config = crate::rag::types::ChunkingConfig::default();
 
     tokio::spawn(async move {
-        let BackgroundPdfIngestJob {
+        let BackgroundDocumentIngestJob {
             permit: _permit,
             tenant_id,
             owner_user_id,
@@ -96,19 +96,47 @@ fn spawn_background_pdf_ingestion(state: &AppState, job: BackgroundPdfIngestJob)
             file_bytes,
             admin_user_id,
         } = job;
-        let ingest_fut =
-            ingester.ingest_pdf_scoped(&tenant_id, &owner_user_id, &filename, &file_bytes, &config);
+        let ingest_fut = ingester.ingest_document_scoped(
+            &tenant_id,
+            &owner_user_id,
+            &filename,
+            &file_bytes,
+            &config,
+        );
         match tokio::time::timeout(std::time::Duration::from_secs(65), ingest_fut).await {
             Ok(Ok(result)) => {
-                if let Some(ref admin_id) = admin_user_id {
-                    tracing::info!(
+                // FIX: G7 (M5) — inspect `result.status` so failed extractions stored as
+                // `DocumentStatus::Failed` are logged as errors, never misreported as complete.
+                if result.status == crate::rag::types::DocumentStatus::Ready {
+                    if let Some(ref admin_id) = admin_user_id {
+                        tracing::info!(
+                            admin_id = %admin_id,
+                            tenant_id = %tenant_id,
+                            owner_id = %owner_user_id,
+                            document_id = %result.document_id,
+                            chunks = result.chunks_created,
+                            domain = ?result.detected_domain,
+                            "Admin RAG upload complete"
+                        );
+                    }
+                } else if let Some(ref admin_id) = admin_user_id {
+                    tracing::error!(
                         admin_id = %admin_id,
                         tenant_id = %tenant_id,
                         owner_id = %owner_user_id,
                         document_id = %result.document_id,
-                        chunks = result.chunks_created,
-                        domain = ?result.detected_domain,
-                        "Admin RAG upload complete"
+                        status = ?result.status,
+                        error = ?result.error,
+                        "Admin RAG upload failed during background extraction"
+                    );
+                } else {
+                    tracing::error!(
+                        tenant_id = %tenant_id,
+                        user_id = %owner_user_id,
+                        document_id = %result.document_id,
+                        status = ?result.status,
+                        error = ?result.error,
+                        "Background RAG document ingestion failed during extraction"
                     );
                 }
             }
@@ -126,7 +154,7 @@ fn spawn_background_pdf_ingestion(state: &AppState, job: BackgroundPdfIngestJob)
                         tenant_id = %tenant_id,
                         user_id = %owner_user_id,
                         error = %e,
-                        "Background RAG PDF ingestion failed"
+                        "Background RAG document ingestion failed"
                     );
                 }
             }
@@ -142,7 +170,7 @@ fn spawn_background_pdf_ingestion(state: &AppState, job: BackgroundPdfIngestJob)
                     tracing::error!(
                         tenant_id = %tenant_id,
                         user_id = %owner_user_id,
-                        "Background RAG PDF ingestion timed out"
+                        "Background RAG document ingestion timed out"
                     );
                 }
             }
@@ -164,7 +192,8 @@ pub(crate) async fn rag_health(State(state): State<AppState>) -> axum::response:
         .into_response()
 }
 
-/// Accepts a user PDF upload and dispatches background ingestion via `POST /api/rag/upload`.
+/// Accepts a user document upload (`.pdf`, `.docx`, `.csv`, `.tsv`, `.xlsx`, `.pptx`, `.txt`, `.md`)
+/// and dispatches background ingestion via `POST /api/rag/upload`.
 pub(crate) async fn rag_upload(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -175,19 +204,21 @@ pub(crate) async fn rag_upload(
         .clone()
         .try_acquire_owned()
         .map_err(|_| {
-            AppError::TooManyRequests("PDF ingestion queue is busy; please retry shortly".into())
+            AppError::TooManyRequests(
+                "Document ingestion queue is busy; please retry shortly".into(),
+            )
         })?;
 
     let (sanitized_filename, _, file_bytes) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        read_bounded_pdf_upload(&mut multipart),
+        read_bounded_document_upload(&mut multipart),
     )
     .await
     .map_err(|_| AppError::Timeout("Upload read timed out".into()))??;
 
-    spawn_background_pdf_ingestion(
+    spawn_background_document_ingestion(
         &state,
-        BackgroundPdfIngestJob {
+        BackgroundDocumentIngestJob {
             permit,
             tenant_id: auth.tenant_id,
             owner_user_id: auth.user_id,
@@ -349,19 +380,21 @@ pub(crate) async fn admin_rag_upload(
         .clone()
         .try_acquire_owned()
         .map_err(|_| {
-            AppError::TooManyRequests("PDF ingestion queue is busy; please retry shortly".into())
+            AppError::TooManyRequests(
+                "Document ingestion queue is busy; please retry shortly".into(),
+            )
         })?;
 
     let (sanitized_filename, _, file_bytes) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        read_bounded_pdf_upload(&mut multipart),
+        read_bounded_document_upload(&mut multipart),
     )
     .await
     .map_err(|_| AppError::Timeout("Upload read timed out".into()))??;
 
-    spawn_background_pdf_ingestion(
+    spawn_background_document_ingestion(
         &state,
-        BackgroundPdfIngestJob {
+        BackgroundDocumentIngestJob {
             permit,
             tenant_id: owner_tenant_id,
             owner_user_id: owner_id.clone(),
@@ -378,7 +411,7 @@ pub(crate) async fn admin_rag_upload(
             "filename": sanitized_filename,
             "owner_user_id": owner_id,
             "uploaded_by": auth.user_id,
-            "message": "PDF accepted. Text extraction and embedding running in the background."
+            "message": "Document accepted. Text extraction and embedding running in the background."
         })),
     )
         .into_response())

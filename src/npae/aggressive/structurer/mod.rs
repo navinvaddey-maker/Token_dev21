@@ -12,10 +12,14 @@ mod render;
 mod templates;
 
 pub use builder::{build, build_with_blueprint};
-pub(crate) use evidence::extract_declarative_user_fact;
 pub use evidence::{
     collect_grounding_facts, derive_requested_items, EvidenceBundle, EvidenceConflict,
     EvidenceItem, EvidenceKind, PackedEvidence, PromptBudget, Provenance,
+};
+pub(crate) use evidence::{
+    currency_code_to_symbol, extract_alpha_words, extract_declarative_user_fact,
+    extract_period_qualifiers, has_opposing_single_kpi_qualifiers, parse_normalized_currency,
+    strip_digit_grouping_commas, CurrencyScale, PeriodQualifiers,
 };
 pub use ingest::{
     split_raw_input, CliStructurer, HttpStructurer, InputMetadata, PromptSource, RawInput,

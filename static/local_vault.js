@@ -1,8 +1,9 @@
 //! static/local_vault.js — Browser & Mobile 3-Tier On-Device Local Folder & RAG Vault
-//! ARCH: §2.1 Ask RAG Data Source Boundary (Own Data) — Keeps raw documents (.pdf, .docx, .txt, .md)
-//! strictly on-device across Desktop Chromium (File System Access API), Mobile/Safari/Firefox (OPFS),
-//! and ephemeral Session Folder fallback, with native ZIP/DOCX parsing, self-hosted pdf.js extraction,
-//! Web Crypto SHA-256 deduplication, and BM25 + phrase-boost local top-k retrieval.
+//! ARCH: §2.1 Ask RAG Data Source Boundary (Own Data) — Keeps raw documents
+//! (.pdf, .docx, .csv, .tsv, .xlsx, .pptx, .txt, .md) strictly on-device across Desktop
+//! Chromium (File System Access API), Mobile/Safari/Firefox (OPFS), and ephemeral Session Folder
+//! fallback, with hardened ZIP/OOXML parsing, RFC-4180 tabular extraction, self-hosted pdf.js
+//! extraction, Web Crypto SHA-256 deduplication, and BM25 + phrase-boost local top-k retrieval.
 
 /**
  * Pure-JS SHA-256 fallback used only in environments lacking `crypto.subtle`.
@@ -87,9 +88,18 @@ function oryxComputeSha256Fallback(bytes) {
 class OryxLocalVaultEngine {
     constructor() {
         this.DEFAULT_FOLDER_NAME = 'Oryx-Docs';
-        this.SUPPORTED_EXTENSIONS = ['.pdf', '.docx', '.txt', '.md'];
+        this.SUPPORTED_EXTENSIONS = ['.pdf', '.docx', '.csv', '.tsv', '.xlsx', '.pptx', '.txt', '.md'];
         this.MAX_FILE_BYTES = 50 * 1024 * 1024;
-        this.MAX_DOCX_XML_BYTES = 16 * 1024 * 1024;
+        this.MAX_OFFICE_XML_BYTES = 16 * 1024 * 1024;
+        this.MAX_DOCX_XML_BYTES = this.MAX_OFFICE_XML_BYTES;
+        this.MAX_TOTAL_ZIP_XML_BYTES = 64 * 1024 * 1024;
+        this.MAX_ARCHIVE_ENTRIES = 2000;
+        this.MAX_TOTAL_EXTRACTED_BYTES = 20 * 1024 * 1024;
+        this.MAX_XLSX_SHEETS = 50;
+        this.MAX_PPTX_SLIDES = 200;
+        this.MAX_TABLE_ROWS_PER_SHEET = 5000;
+        this.MAX_TABLE_COLS = 100;
+        this.CSV_ROWS_PER_PAGE = 200;
         this.MAX_PDF_EXTRACTED_CHARS = 10 * 1024 * 1024;
         this.MAX_CHUNK_BYTES = 7800;
         this.CHUNK_WORDS = 200;
@@ -1070,8 +1080,20 @@ class OryxLocalVaultEngine {
         if (ext === '.txt' || ext === '.md') {
             return this.extractTextPages(new Uint8Array(arrayBuffer));
         }
+        if (ext === '.csv') {
+            return this.extractCsvOrTsvPages(arrayBuffer, ',', fileName);
+        }
+        if (ext === '.tsv') {
+            return this.extractCsvOrTsvPages(arrayBuffer, '\t', fileName);
+        }
         if (ext === '.docx') {
             return await this.extractDocxPages(arrayBuffer);
+        }
+        if (ext === '.xlsx') {
+            return await this.extractXlsxPages(arrayBuffer);
+        }
+        if (ext === '.pptx') {
+            return await this.extractPptxPages(arrayBuffer);
         }
         if (ext === '.pdf') {
             return await this.extractPdfPages(arrayBuffer, fileName);
@@ -1090,27 +1112,79 @@ class OryxLocalVaultEngine {
         return [{ page_number: 1, text }];
     }
 
-    /**
-     * Extracts text from a `.docx` ZIP archive purely in browser memory using EOCD +
-     * Central Directory parsing and streaming `DecompressionStream('deflate-raw')`
-     * with a strict 16 MiB XML bomb cap (`MAX_DOCX_XML_BYTES`).
-     *
-     * # Arguments
-     * * `arrayBuffer` - Raw `.docx` bytes
-     *
-     * # Errors
-     * Throws `Error` on malformed ZIP, unsupported compression, or XML > 16 MiB.
-     */
-    async extractDocxPages(arrayBuffer) {
-        const bytes = ArrayBuffer.isView(arrayBuffer)
-            ? new Uint8Array(arrayBuffer.buffer, arrayBuffer.byteOffset, arrayBuffer.byteLength)
-            : new Uint8Array(arrayBuffer || 0);
-        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (bytes.byteLength < 22) {
-            throw new Error('Invalid DOCX archive (file too small).');
-        }
+    _toUint8Array(input) {
+        return ArrayBuffer.isView(input)
+            ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+            : new Uint8Array(input || 0);
+    }
 
-        // Locate End of Central Directory (signature 0x06054b50)
+    _collapseWhitespace(str) {
+        return String(str || '').replace(/\s+/g, ' ').trim();
+    }
+
+    _basenameOnly(fileName) {
+        const clean = String(fileName || 'table').replace(/\\/g, '/');
+        const idx = clean.lastIndexOf('/');
+        return idx >= 0 ? clean.slice(idx + 1) : clean;
+    }
+
+    _chargeExtractedBytes(budget, addBytes) {
+        budget.bytes += addBytes;
+        if (budget.bytes > this.MAX_TOTAL_EXTRACTED_BYTES) {
+            throw new Error(`Extracted text exceeds ${this.MAX_TOTAL_EXTRACTED_BYTES} byte safety limit.`);
+        }
+    }
+
+    _hasZipMagic(bytes) {
+        return bytes.byteLength >= 4 &&
+            bytes[0] === 0x50 &&
+            bytes[1] === 0x4b &&
+            bytes[2] === 0x03 &&
+            bytes[3] === 0x04;
+    }
+
+    _normalizeArchivePath(rawName, label = 'OOXML') {
+        const name = String(rawName || '');
+        if (!name || name.includes('\0') || name.includes('\\') || name.startsWith('/')) {
+            throw new Error(`Unsafe ${label} archive entry path: ${name}`);
+        }
+        const segments = name.split('/');
+        const clean = [];
+        for (const seg of segments) {
+            if (!seg || seg === '.') continue;
+            if (seg === '..') {
+                throw new Error(`Path traversal rejected in ${label} archive: ${name}`);
+            }
+            clean.push(seg);
+        }
+        if (clean.length === 0) {
+            throw new Error(`Empty ${label} archive entry path.`);
+        }
+        return clean.join('/');
+    }
+
+    _validateSafeXmlBytes(xmlBytes, entryName) {
+        if (xmlBytes.byteLength >= 2 &&
+            ((xmlBytes[0] === 0xff && xmlBytes[1] === 0xfe) ||
+                (xmlBytes[0] === 0xfe && xmlBytes[1] === 0xff))) {
+            throw new Error(`UTF-16 encoded XML in '${entryName}' is not supported.`);
+        }
+        const scanText = new TextDecoder('latin1').decode(xmlBytes).toLowerCase();
+        if (scanText.includes('<!doctype') || scanText.includes('<!entity')) {
+            throw new Error(`Disallowed <!DOCTYPE or <!ENTITY declaration in '${entryName}'.`);
+        }
+    }
+
+    _parseZipArchive(arrayBuffer, label = 'OOXML') {
+        const bytes = this._toUint8Array(arrayBuffer);
+        if (!this._hasZipMagic(bytes)) {
+            throw new Error(`Invalid ${label} archive (missing PK\\x03\\x04 ZIP header).`);
+        }
+        if (bytes.byteLength < 22) {
+            throw new Error(`Invalid ${label} archive (file too small).`);
+        }
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
         const minOffset = Math.max(0, bytes.byteLength - 65557);
         let eocdOffset = -1;
         for (let i = bytes.byteLength - 22; i >= minOffset; i--) {
@@ -1120,22 +1194,31 @@ class OryxLocalVaultEngine {
             }
         }
         if (eocdOffset < 0) {
-            throw new Error('Invalid DOCX archive (missing ZIP End of Central Directory).');
+            throw new Error(`Invalid ${label} archive (missing ZIP End of Central Directory).`);
         }
 
         const totalEntries = view.getUint16(eocdOffset + 10, true);
         const cdOffset = view.getUint32(eocdOffset + 16, true);
+        if (totalEntries === 0xffff || cdOffset === 0xffffffff) {
+            throw new Error(`Unsupported Zip64 directory in ${label} archive.`);
+        }
+        if (totalEntries > this.MAX_ARCHIVE_ENTRIES) {
+            throw new Error(`${label} archive contains ${totalEntries} entries, exceeding ${this.MAX_ARCHIVE_ENTRIES} limit.`);
+        }
         if (cdOffset + 46 > bytes.byteLength) {
-            throw new Error('Invalid DOCX archive (corrupt Central Directory offset).');
+            throw new Error(`Invalid ${label} archive (corrupt Central Directory offset).`);
         }
 
+        const entries = new Map();
+        const nameDecoder = new TextDecoder('utf-8', { fatal: true });
         let cursor = cdOffset;
-        let docEntry = null;
-        const decoder = new TextDecoder('utf-8');
 
         for (let idx = 0; idx < totalEntries; idx++) {
+            if (idx >= this.MAX_ARCHIVE_ENTRIES) {
+                throw new Error(`${label} archive exceeded ${this.MAX_ARCHIVE_ENTRIES} entry limit.`);
+            }
             if (cursor + 46 > bytes.byteLength || view.getUint32(cursor, true) !== 0x02014b50) {
-                break;
+                throw new Error(`Corrupt Central Directory entry in ${label} archive.`);
             }
             const method = view.getUint16(cursor + 10, true);
             const compSize = view.getUint32(cursor + 20, true);
@@ -1147,44 +1230,59 @@ class OryxLocalVaultEngine {
 
             const nameStart = cursor + 46;
             const nameEnd = nameStart + nameLen;
-            if (nameEnd > bytes.byteLength) break;
-            const entryName = decoder.decode(bytes.subarray(nameStart, nameEnd));
-
-            if (entryName === 'word/document.xml') {
-                docEntry = { method, compSize, uncompSize, localHeaderOffset };
-                break;
+            if (nameEnd > bytes.byteLength) {
+                throw new Error(`Truncated entry name in ${label} archive.`);
+            }
+            const rawName = nameDecoder.decode(bytes.subarray(nameStart, nameEnd));
+            const cleanName = this._normalizeArchivePath(rawName, label);
+            if (!entries.has(cleanName)) {
+                entries.set(cleanName, { name: cleanName, method, compSize, uncompSize, localHeaderOffset });
             }
             cursor = nameEnd + extraLen + commentLen;
         }
 
-        if (!docEntry) {
-            throw new Error('DOCX archive does not contain word/document.xml.');
+        return {
+            label,
+            bytes,
+            view,
+            entries,
+            textDecoder: new TextDecoder('utf-8', { fatal: true }),
+            totalZipRead: 0,
+        };
+    }
+
+    async _readZipEntryBounded(zipCtx, entryName, maxBytes = this.MAX_OFFICE_XML_BYTES) {
+        const cleanName = this._normalizeArchivePath(entryName, zipCtx.label);
+        const entry = zipCtx.entries.get(cleanName);
+        if (!entry) {
+            throw new Error(`${zipCtx.label} archive does not contain ${cleanName}.`);
         }
-        if (docEntry.uncompSize > this.MAX_DOCX_XML_BYTES) {
-            throw new Error(`DOCX word/document.xml exceeds ${this.MAX_DOCX_XML_BYTES} byte safety limit.`);
+        if (entry.uncompSize > maxBytes) {
+            throw new Error(`${zipCtx.label} '${cleanName}' exceeds ${maxBytes} byte safety limit.`);
         }
 
-        const lh = docEntry.localHeaderOffset;
+        const { bytes, view } = zipCtx;
+        const lh = entry.localHeaderOffset;
         if (lh + 30 > bytes.byteLength || view.getUint32(lh, true) !== 0x04034b50) {
-            throw new Error('Invalid DOCX local file header.');
+            throw new Error(`Invalid ${zipCtx.label} local file header for '${cleanName}'.`);
         }
         const lhNameLen = view.getUint16(lh + 26, true);
         const lhExtraLen = view.getUint16(lh + 28, true);
         const dataStart = lh + 30 + lhNameLen + lhExtraLen;
-        const dataEnd = dataStart + docEntry.compSize;
+        const dataEnd = dataStart + entry.compSize;
         if (dataEnd > bytes.byteLength) {
-            throw new Error('DOCX entry data extends past end of archive.');
+            throw new Error(`${zipCtx.label} entry '${cleanName}' data extends past end of archive.`);
         }
 
         const compressedPayload = bytes.subarray(dataStart, dataEnd);
         let xmlBytes;
 
-        if (docEntry.method === 0) {
-            if (compressedPayload.byteLength > this.MAX_DOCX_XML_BYTES) {
-                throw new Error(`DOCX word/document.xml exceeds ${this.MAX_DOCX_XML_BYTES} byte safety limit.`);
+        if (entry.method === 0) {
+            if (compressedPayload.byteLength > maxBytes) {
+                throw new Error(`${zipCtx.label} '${cleanName}' exceeds ${maxBytes} byte safety limit.`);
             }
             xmlBytes = compressedPayload;
-        } else if (docEntry.method === 8) {
+        } else if (entry.method === 8) {
             if (typeof DecompressionStream === 'undefined') {
                 throw new Error('DecompressionStream("deflate-raw") is unavailable in this runtime.');
             }
@@ -1201,9 +1299,10 @@ class OryxLocalVaultEngine {
                     if (done) break;
                     if (value && value.byteLength > 0) {
                         totalRead += value.byteLength;
-                        if (totalRead > this.MAX_DOCX_XML_BYTES) {
-                            await reader.cancel('DOCX XML bomb size limit exceeded').catch(err => console.warn('[OryxLocalVault] cleanup warning:', err));
-                            throw new Error(`DOCX word/document.xml decompressed size exceeds ${this.MAX_DOCX_XML_BYTES} byte safety limit.`);
+                        if (totalRead > maxBytes || zipCtx.totalZipRead + totalRead > this.MAX_TOTAL_ZIP_XML_BYTES) {
+                            await reader.cancel('OOXML decompression safety limit exceeded')
+                                .catch(err => console.warn('[OryxLocalVault] cleanup warning:', err));
+                            throw new Error(`${zipCtx.label} '${cleanName}' decompressed size exceeds safety limit.`);
                         }
                         chunks.push(value);
                     }
@@ -1221,21 +1320,647 @@ class OryxLocalVaultEngine {
                 writePos += c.byteLength;
             }
         } else {
-            throw new Error(`Unsupported DOCX ZIP compression method: ${docEntry.method}`);
+            throw new Error(`Unsupported ${zipCtx.label} ZIP compression method: ${entry.method}`);
         }
 
-        const xmlText = decoder.decode(xmlBytes);
+        zipCtx.totalZipRead += xmlBytes.byteLength;
+        if (zipCtx.totalZipRead > this.MAX_TOTAL_ZIP_XML_BYTES) {
+            throw new Error(`${zipCtx.label} cumulative decompressed XML exceeds ${this.MAX_TOTAL_ZIP_XML_BYTES} byte limit.`);
+        }
+
+        this._validateSafeXmlBytes(xmlBytes, cleanName);
+        return zipCtx.textDecoder.decode(xmlBytes);
+    }
+
+    _parseXmlDom(xmlText, entryName) {
+        if (typeof DOMParser === 'undefined') {
+            throw new Error(`DOMParser is unavailable for parsing '${entryName}'.`);
+        }
+        const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+        if (!doc || !doc.documentElement) {
+            throw new Error(`Empty XML document in '${entryName}'.`);
+        }
+        const rootLocal = (doc.documentElement.localName || doc.documentElement.tagName || '').split(':').pop();
+        if (rootLocal === 'parsererror' || doc.getElementsByTagName('parsererror').length > 0) {
+            throw new Error(`Malformed XML in '${entryName}'.`);
+        }
+        return doc;
+    }
+
+    _escapeMarkdownPipeCell(raw) {
+        return String(raw || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/\|/g, '\\|');
+    }
+
+    _formatTablePages(heading, rows, budget, pagesOut) {
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        const maxCols = Math.min(
+            this.MAX_TABLE_COLS,
+            rows.reduce((acc, r) => Math.max(acc, r.length), 0)
+        );
+        if (maxCols === 0) return;
+
+        const cleanHeading = this._collapseWhitespace(heading);
+        const padRow = (row) => {
+            const cells = [];
+            for (let c = 0; c < maxCols; c++) {
+                cells.push(this._escapeMarkdownPipeCell(c < row.length ? row[c] : ''));
+            }
+            return `| ${cells.join(' | ')} |`;
+        };
+
+        const headerLine = padRow(rows[0]);
+        const sepLine = `| ${Array.from({ length: maxCols }, () => '---').join(' | ')} |`;
+        const dataRows = rows.slice(1);
+
+        if (dataRows.length === 0) {
+            const text = `${cleanHeading}\n${headerLine}\n${sepLine}`;
+            this._chargeExtractedBytes(budget, text.length);
+            pagesOut.push(text);
+            return;
+        }
+
+        for (let i = 0; i < dataRows.length; i += this.CSV_ROWS_PER_PAGE) {
+            const slice = dataRows.slice(i, i + this.CSV_ROWS_PER_PAGE);
+            const lines = [cleanHeading, headerLine, sepLine];
+            for (const row of slice) {
+                lines.push(padRow(row));
+            }
+            const pageText = lines.join('\n');
+            this._chargeExtractedBytes(budget, pageText.length);
+            pagesOut.push(pageText);
+        }
+    }
+
+    /**
+     * Parses RFC-4180 CSV or TSV bytes strictly as UTF-8 and formats Markdown pipe tables
+     * with `# Table: <basename>` headers and bounded pagination.
+     *
+     * # Arguments
+     * * `bytes` - Raw CSV/TSV `ArrayBuffer` or `Uint8Array`
+     * * `delimiter` - `','` or `'\t'`
+     * * `fileName` - Source filename for `# Table:` heading
+     *
+     * # Errors
+     * Throws `Error` on NUL bytes, invalid UTF-8, or row/column/extracted-byte limits.
+     */
+    extractCsvOrTsvPages(bytes, delimiter = ',', fileName = 'table.csv') {
+        const u8 = this._toUint8Array(bytes);
+        if (u8.includes(0)) {
+            throw new Error(`Invalid tabular file '${fileName}': NUL bytes are not permitted.`);
+        }
+        let text = new TextDecoder('utf-8', { fatal: true }).decode(u8);
+        if (text.startsWith('\uFEFF')) {
+            text = text.slice(1);
+        }
+
+        const budget = { bytes: 0 };
+        const rows = [];
+        let currentRow = [];
+        let field = '';
+        let inQuotes = false;
+
+        const pushField = () => {
+            if (currentRow.length >= this.MAX_TABLE_COLS) {
+                throw new Error(`Tabular column count exceeds ${this.MAX_TABLE_COLS} limit.`);
+            }
+            this._chargeExtractedBytes(budget, field.length);
+            currentRow.push(field);
+            field = '';
+        };
+
+        const pushRow = () => {
+            if (rows.length >= this.MAX_TABLE_ROWS_PER_SHEET) {
+                throw new Error(`Tabular row count exceeds ${this.MAX_TABLE_ROWS_PER_SHEET} limit.`);
+            }
+            if (currentRow.some(cell => cell.trim().length > 0)) {
+                rows.push(currentRow);
+            }
+            currentRow = [];
+        };
+
+        for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (inQuotes) {
+                if (ch === '"') {
+                    if (i + 1 < text.length && text[i + 1] === '"') {
+                        field += '"';
+                        i++;
+                    } else {
+                        inQuotes = false;
+                    }
+                } else {
+                    field += ch;
+                }
+            } else if (ch === '"' && field.length === 0) {
+                inQuotes = true;
+            } else if (ch === delimiter) {
+                pushField();
+            } else if (ch === '\r') {
+                if (i + 1 < text.length && text[i + 1] === '\n') {
+                    i++;
+                }
+                pushField();
+                pushRow();
+            } else if (ch === '\n') {
+                pushField();
+                pushRow();
+            } else {
+                field += ch;
+            }
+        }
+        if (field.length > 0 || currentRow.length > 0) {
+            pushField();
+            pushRow();
+        }
+
+        if (rows.length === 0) {
+            throw new Error(`Tabular file '${fileName}' contains no non-empty rows.`);
+        }
+
+        const pageTexts = [];
+        const baseName = this._basenameOnly(fileName);
+        this._formatTablePages(`# Table: ${baseName}`, rows, budget, pageTexts);
+        return pageTexts.map((pageText, idx) => ({ page_number: idx + 1, text: pageText }));
+    }
+
+    _parseExcelColIndex(cellRef) {
+        const refStr = String(cellRef || '').trim().toUpperCase();
+        if (!refStr) return null;
+        let idx = 0;
+        let letterCount = 0;
+        for (let i = 0; i < refStr.length; i++) {
+            const code = refStr.charCodeAt(i);
+            if (code >= 65 && code <= 90) {
+                letterCount++;
+                idx = idx * 26 + (code - 64);
+                if (idx > 16384) return null;
+            } else {
+                break;
+            }
+        }
+        return letterCount > 0 ? idx - 1 : null;
+    }
+
+    _extractNodeTextSkippingRph(node) {
+        const parts = [];
+        const walk = (el, inRph) => {
+            for (let i = 0; i < el.childNodes.length; i++) {
+                const child = el.childNodes[i];
+                if (child.nodeType === 3 || child.nodeType === 4) {
+                    if (!inRph && child.nodeValue) {
+                        parts.push(child.nodeValue);
+                    }
+                } else if (child.nodeType === 1) {
+                    const local = (child.localName || child.tagName || '').split(':').pop();
+                    walk(child, inRph || local === 'rPh');
+                }
+            }
+        };
+        walk(node, false);
+        return parts.join('');
+    }
+
+    _parseOoxmlRelationships(relsXml, baseDir, label = 'OOXML') {
+        const doc = this._parseXmlDom(relsXml, `${baseDir}/_rels`);
+        const relEls = doc.getElementsByTagName('*');
+        const map = new Map();
+        for (let i = 0; i < relEls.length; i++) {
+            const el = relEls[i];
+            const local = (el.localName || el.tagName || '').split(':').pop();
+            if (local !== 'Relationship') continue;
+            const targetMode = (el.getAttribute('TargetMode') || '').trim().toLowerCase();
+            if (targetMode === 'external') continue;
+            const id = el.getAttribute('Id') || '';
+            const target = el.getAttribute('Target') || '';
+            const relType = el.getAttribute('Type') || '';
+            if (!id || !target) continue;
+            map.set(id, { target, relType });
+        }
+        return map;
+    }
+
+    _resolveOoxmlTarget(baseDir, rawTarget, label = 'OOXML') {
+        const target = String(rawTarget || '');
+        if (!target || target.includes('\0') || target.includes('\\') || target.includes('..')) {
+            throw new Error(`Unsafe ${label} relationship target: ${target}`);
+        }
+        const candidate = target.startsWith('/')
+            ? target.slice(1)
+            : (baseDir ? `${baseDir}/${target}` : target);
+        return this._normalizeArchivePath(candidate, label);
+    }
+
+    /**
+     * Extracts named worksheets from an `.xlsx` OOXML archive purely in browser memory
+     * using hardened ZIP/XML limits, deduplicated relationships, sparse column indexing,
+     * phonetic-run filtering, and running extracted-byte accounting.
+     *
+     * # Arguments
+     * * `arrayBuffer` - Raw `.xlsx` bytes
+     *
+     * # Errors
+     * Throws `Error` on malformed ZIP/XML, DTD/UTF-16 bombs, limit exceedance, or empty workbook.
+     */
+    async extractXlsxPages(arrayBuffer) {
+        const zipCtx = this._parseZipArchive(arrayBuffer, 'XLSX');
+        const sharedStrings = [];
+        if (zipCtx.entries.has('xl/sharedStrings.xml')) {
+            const sstXml = await this._readZipEntryBounded(zipCtx, 'xl/sharedStrings.xml');
+            const sstDoc = this._parseXmlDom(sstXml, 'xl/sharedStrings.xml');
+            const els = sstDoc.getElementsByTagName('*');
+            for (let i = 0; i < els.length; i++) {
+                const el = els[i];
+                const local = (el.localName || el.tagName || '').split(':').pop();
+                if (local === 'si') {
+                    sharedStrings.push(this._extractNodeTextSkippingRph(el));
+                }
+            }
+        }
+
+        const relMap = zipCtx.entries.has('xl/_rels/workbook.xml.rels')
+            ? this._parseOoxmlRelationships(
+                await this._readZipEntryBounded(zipCtx, 'xl/_rels/workbook.xml.rels'),
+                'xl',
+                'XLSX'
+            )
+            : new Map();
+
+        const sheetSpecs = [];
+        const seenSheetPaths = new Set();
+
+        if (zipCtx.entries.has('xl/workbook.xml')) {
+            const wbXml = await this._readZipEntryBounded(zipCtx, 'xl/workbook.xml');
+            const wbDoc = this._parseXmlDom(wbXml, 'xl/workbook.xml');
+            const els = wbDoc.getElementsByTagName('*');
+            for (let i = 0; i < els.length; i++) {
+                const el = els[i];
+                const local = (el.localName || el.tagName || '').split(':').pop();
+                if (local !== 'sheet') continue;
+                const name = this._collapseWhitespace(el.getAttribute('name') || `Sheet ${sheetSpecs.length + 1}`);
+                const rid = el.getAttribute('r:id') ||
+                    el.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') ||
+                    '';
+                const rel = relMap.get(rid);
+                if (!rel) continue;
+                const resolved = this._resolveOoxmlTarget('xl', rel.target, 'XLSX');
+                if (!resolved.startsWith('xl/') || !zipCtx.entries.has(resolved)) continue;
+                if (seenSheetPaths.has(resolved)) continue;
+                seenSheetPaths.add(resolved);
+                sheetSpecs.push({ name, path: resolved });
+                if (sheetSpecs.length >= this.MAX_XLSX_SHEETS) break;
+            }
+        }
+
+        if (sheetSpecs.length === 0) {
+            const fallbackPaths = Array.from(zipCtx.entries.keys())
+                .filter(name => /^xl\/worksheets\/sheet\d+\.xml$/i.test(name))
+                .sort((a, b) => {
+                    const na = Number((a.match(/sheet(\d+)\.xml/i) || [0, 0])[1]);
+                    const nb = Number((b.match(/sheet(\d+)\.xml/i) || [0, 0])[1]);
+                    return na - nb;
+                });
+            for (const p of fallbackPaths.slice(0, this.MAX_XLSX_SHEETS)) {
+                sheetSpecs.push({ name: `Sheet ${sheetSpecs.length + 1}`, path: p });
+            }
+        }
+
+        const budget = { bytes: 0 };
+        const rawPageTexts = [];
+
+        for (const spec of sheetSpecs) {
+            const sheetXml = await this._readZipEntryBounded(zipCtx, spec.path);
+            const sheetDoc = this._parseXmlDom(sheetXml, spec.path);
+            const rowEls = sheetDoc.getElementsByTagName('*');
+            const rows = [];
+
+            for (let i = 0; i < rowEls.length; i++) {
+                const rowEl = rowEls[i];
+                const rowLocal = (rowEl.localName || rowEl.tagName || '').split(':').pop();
+                if (rowLocal !== 'row') continue;
+                if (rows.length >= this.MAX_TABLE_ROWS_PER_SHEET) {
+                    throw new Error(`XLSX sheet '${spec.name}' exceeds ${this.MAX_TABLE_ROWS_PER_SHEET} row limit.`);
+                }
+
+                const rowCells = [];
+                let nextCol = 0;
+                for (let j = 0; j < rowEl.childNodes.length; j++) {
+                    const cEl = rowEl.childNodes[j];
+                    if (cEl.nodeType !== 1) continue;
+                    const cLocal = (cEl.localName || cEl.tagName || '').split(':').pop();
+                    if (cLocal !== 'c') continue;
+
+                    const rAttr = cEl.getAttribute('r');
+                    let colIdx;
+                    if (rAttr !== null && rAttr !== '') {
+                        colIdx = this._parseExcelColIndex(rAttr);
+                        if (colIdx === null) {
+                            throw new Error(`Invalid XLSX cell coordinate '${rAttr}' in '${spec.name}'.`);
+                        }
+                    } else {
+                        colIdx = nextCol;
+                    }
+                    nextCol = colIdx + 1;
+                    if (colIdx >= this.MAX_TABLE_COLS) {
+                        continue;
+                    }
+
+                    const cType = (cEl.getAttribute('t') || 'n').trim();
+                    let rawVal = '';
+                    let hasVal = false;
+                    let inlineText = '';
+
+                    for (let k = 0; k < cEl.childNodes.length; k++) {
+                        const child = cEl.childNodes[k];
+                        if (child.nodeType !== 1) continue;
+                        const childLocal = (child.localName || child.tagName || '').split(':').pop();
+                        if (childLocal === 'v' && cType !== 'inlineStr') {
+                            rawVal = child.textContent || '';
+                            hasVal = true;
+                        } else if (childLocal === 'is' && cType === 'inlineStr') {
+                            inlineText += this._extractNodeTextSkippingRph(child);
+                        }
+                    }
+
+                    let cellVal = '';
+                    if (cType === 'inlineStr') {
+                        cellVal = inlineText;
+                    } else if (cType === 's') {
+                        if (hasVal) {
+                            const sIdx = Number.parseInt(rawVal.trim(), 10);
+                            if (Number.isFinite(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length) {
+                                cellVal = sharedStrings[sIdx];
+                            }
+                        }
+                    } else if (cType === 'b') {
+                        if (hasVal) {
+                            const trimmed = rawVal.trim();
+                            if (trimmed === '1' || trimmed.toLowerCase() === 'true') cellVal = 'TRUE';
+                            else if (trimmed === '0' || trimmed.toLowerCase() === 'false') cellVal = 'FALSE';
+                        }
+                    } else if (hasVal) {
+                        cellVal = rawVal;
+                    }
+
+                    this._chargeExtractedBytes(budget, cellVal.length);
+                    while (rowCells.length <= colIdx) {
+                        rowCells.push('');
+                    }
+                    rowCells[colIdx] = cellVal;
+                }
+
+                if (rowCells.some(cell => cell.trim().length > 0)) {
+                    rows.push(rowCells);
+                }
+            }
+
+            if (rows.length > 0) {
+                this._formatTablePages(`# Sheet: ${spec.name}`, rows, budget, rawPageTexts);
+            }
+        }
+
+        if (rawPageTexts.length === 0) {
+            throw new Error('XLSX workbook contains no non-empty worksheets.');
+        }
+
+        return rawPageTexts.map((text, idx) => ({ page_number: idx + 1, text }));
+    }
+
+    _resolvePptxNotesTarget(rawTarget, relType) {
+        const typeLower = String(relType || '').toLowerCase();
+        const target = String(rawTarget || '');
+        if (!target || target.includes('\0') || target.includes('\\')) return null;
+
+        let resolved;
+        if (target.startsWith('../notesSlides/')) {
+            resolved = `ppt/${target.slice(3)}`;
+        } else if (target.startsWith('/ppt/notesSlides/')) {
+            resolved = target.slice(1);
+        } else if (target.startsWith('notesSlides/')) {
+            resolved = `ppt/${target}`;
+        } else {
+            return null;
+        }
+
+        if (typeLower && !typeLower.endsWith('notesslide')) {
+            return null;
+        }
+        const normalized = this._normalizeArchivePath(resolved, 'PPTX notes');
+        if (!normalized.startsWith('ppt/notesSlides/')) {
+            return null;
+        }
+        return normalized;
+    }
+
+    _extractPptxTextFromParagraphs(containerEl, skipTables = true) {
+        const paragraphs = [];
+        const walkForParagraphs = (el) => {
+            if (!el || el.nodeType !== 1) return;
+            const local = (el.localName || el.tagName || '').split(':').pop();
+            if (skipTables && local === 'tbl') {
+                return;
+            }
+            if (local === 'p') {
+                const runs = [];
+                const pEls = el.getElementsByTagName('*');
+                for (let j = 0; j < pEls.length; j++) {
+                    const sub = pEls[j];
+                    const subLocal = (sub.localName || sub.tagName || '').split(':').pop();
+                    if (subLocal === 't') {
+                        runs.push(sub.textContent || '');
+                    } else if (subLocal === 'br') {
+                        runs.push('\n');
+                    }
+                }
+                const joined = this._collapseWhitespace(runs.join(''));
+                if (joined) paragraphs.push(joined);
+                return;
+            }
+            for (let i = 0; i < el.childNodes.length; i++) {
+                walkForParagraphs(el.childNodes[i]);
+            }
+        };
+        walkForParagraphs(containerEl);
+        return paragraphs;
+    }
+
+    /**
+     * Extracts numerically sorted slides (`slide1`, `slide2`, ..., `slide10`), titles,
+     * `<a:tbl>` tables, and matching `notesSlides/` speaker notes from a `.pptx` archive.
+     *
+     * # Arguments
+     * * `arrayBuffer` - Raw `.pptx` bytes
+     *
+     * # Errors
+     * Throws `Error` on malformed ZIP/XML, DTD/UTF-16 bombs, or empty deck.
+     */
+    async extractPptxPages(arrayBuffer) {
+        const zipCtx = this._parseZipArchive(arrayBuffer, 'PPTX');
+        const slideEntries = Array.from(zipCtx.entries.keys())
+            .map(name => {
+                const m = name.match(/^ppt\/slides\/slide(\d+)\.xml$/i);
+                return m ? { num: Number.parseInt(m[1], 10), path: name } : null;
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.num - b.num)
+            .slice(0, this.MAX_PPTX_SLIDES);
+
+        if (slideEntries.length === 0) {
+            throw new Error('PPTX archive contains no slides.');
+        }
+
+        const budget = { bytes: 0 };
+        const pages = [];
+
+        for (const slide of slideEntries) {
+            const slideXml = await this._readZipEntryBounded(zipCtx, slide.path);
+            const slideDoc = this._parseXmlDom(slideXml, slide.path);
+
+            let slideTitle = '';
+            const bodyLines = [];
+            const allEls = slideDoc.getElementsByTagName('*');
+
+            for (let i = 0; i < allEls.length; i++) {
+                const el = allEls[i];
+                const local = (el.localName || el.tagName || '').split(':').pop();
+                if (local === 'sp') {
+                    let isTitle = false;
+                    const phEls = el.getElementsByTagName('*');
+                    for (let j = 0; j < phEls.length; j++) {
+                        const ph = phEls[j];
+                        const phLocal = (ph.localName || ph.tagName || '').split(':').pop();
+                        if (phLocal === 'ph') {
+                            const phType = (ph.getAttribute('type') || '').trim();
+                            if (phType === 'title' || phType === 'ctrTitle') {
+                                isTitle = true;
+                            }
+                        }
+                    }
+                    const spParas = this._extractPptxTextFromParagraphs(el, true);
+                    if (isTitle && !slideTitle && spParas.length > 0) {
+                        slideTitle = spParas[0];
+                        this._chargeExtractedBytes(budget, slideTitle.length);
+                        for (const extra of spParas.slice(1)) {
+                            this._chargeExtractedBytes(budget, extra.length);
+                            bodyLines.push(extra);
+                        }
+                    } else {
+                        for (const para of spParas) {
+                            this._chargeExtractedBytes(budget, para.length);
+                            bodyLines.push(para);
+                        }
+                    }
+                } else if (local === 'tbl') {
+                    const tblRows = [];
+                    for (let r = 0; r < el.childNodes.length; r++) {
+                        const trEl = el.childNodes[r];
+                        if (trEl.nodeType !== 1) continue;
+                        if ((trEl.localName || trEl.tagName || '').split(':').pop() !== 'tr') continue;
+                        if (tblRows.length >= this.MAX_TABLE_ROWS_PER_SHEET) {
+                            throw new Error(`PPTX slide ${slide.num} table exceeds ${this.MAX_TABLE_ROWS_PER_SHEET} row limit.`);
+                        }
+                        const rowCells = [];
+                        for (let c = 0; c < trEl.childNodes.length; c++) {
+                            const tcEl = trEl.childNodes[c];
+                            if (tcEl.nodeType !== 1) continue;
+                            if ((tcEl.localName || tcEl.tagName || '').split(':').pop() !== 'tc') continue;
+                            if (rowCells.length >= this.MAX_TABLE_COLS) break;
+                            const tcParas = this._extractPptxTextFromParagraphs(tcEl, false);
+                            rowCells.push(this._escapeMarkdownPipeCell(tcParas.join(' ')));
+                        }
+                        if (rowCells.length > 0) {
+                            tblRows.push(rowCells);
+                        }
+                    }
+                    if (tblRows.length > 0) {
+                        const cols = tblRows.reduce((m, r) => Math.max(m, r.length), 0);
+                        const formatRow = (r) => {
+                            const padded = [];
+                            for (let k = 0; k < cols; k++) {
+                                padded.push(k < r.length ? r[k] : '');
+                            }
+                            return `| ${padded.join(' | ')} |`;
+                        };
+                        const headerLine = formatRow(tblRows[0]);
+                        const sepLine = `| ${Array.from({ length: cols }, () => '---').join(' | ')} |`;
+                        this._chargeExtractedBytes(budget, headerLine.length + sepLine.length);
+                        bodyLines.push(headerLine);
+                        bodyLines.push(sepLine);
+                        for (const dataRow of tblRows.slice(1)) {
+                            const rowLine = formatRow(dataRow);
+                            this._chargeExtractedBytes(budget, rowLine.length);
+                            bodyLines.push(rowLine);
+                        }
+                    }
+                }
+            }
+
+            // Speaker notes via matching slide rels (restricted strictly to ppt/notesSlides/)
+            const relsPath = `ppt/slides/_rels/slide${slide.num}.xml.rels`;
+            const noteParas = [];
+            if (zipCtx.entries.has(relsPath)) {
+                const relsXml = await this._readZipEntryBounded(zipCtx, relsPath);
+                const relMap = this._parseOoxmlRelationships(relsXml, 'ppt/slides', 'PPTX');
+                for (const rel of relMap.values()) {
+                    const notesPath = this._resolvePptxNotesTarget(rel.target, rel.relType);
+                    if (notesPath && zipCtx.entries.has(notesPath)) {
+                        const notesXml = await this._readZipEntryBounded(zipCtx, notesPath);
+                        const notesDoc = this._parseXmlDom(notesXml, notesPath);
+                        const extracted = this._extractPptxTextFromParagraphs(notesDoc.documentElement, false);
+                        for (const np of extracted) {
+                            this._chargeExtractedBytes(budget, np.length);
+                            noteParas.push(np);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (slideTitle || bodyLines.length > 0 || noteParas.length > 0) {
+                const heading = slideTitle
+                    ? `# Slide ${slide.num}: ${this._collapseWhitespace(slideTitle)}`
+                    : `# Slide ${slide.num}`;
+                const parts = [heading, ...bodyLines];
+                if (noteParas.length > 0) {
+                    parts.push(`Notes: ${noteParas.join(' ')}`);
+                }
+                const pageText = parts.join('\n');
+                pages.push({ page_number: slide.num, text: pageText });
+            }
+        }
+
+        if (pages.length === 0) {
+            throw new Error('PPTX archive contains no non-empty slides.');
+        }
+        return pages;
+    }
+
+    /**
+     * Extracts text from a `.docx` ZIP archive purely in browser memory using hardened
+     * EOCD + Central Directory parsing and streaming `DecompressionStream('deflate-raw')`
+     * with entry-count, traversal, XML bomb (`MAX_OFFICE_XML_BYTES`), and extracted-byte caps.
+     *
+     * # Arguments
+     * * `arrayBuffer` - Raw `.docx` bytes
+     *
+     * # Errors
+     * Throws `Error` on malformed ZIP, DTD/UTF-16 bombs, unsupported compression, or limit exceed.
+     */
+    async extractDocxPages(arrayBuffer) {
+        const zipCtx = this._parseZipArchive(arrayBuffer, 'DOCX');
+        const xmlText = await this._readZipEntryBounded(zipCtx, 'word/document.xml', this.MAX_DOCX_XML_BYTES);
         const paragraphs = this._extractDocxParagraphsFromXml(xmlText);
         if (paragraphs.length === 0) {
             return [{ page_number: 1, text: '' }];
         }
 
-        // Partition paragraphs into ~450-word logical pages for clear page citations
+        // Partition paragraphs into ~450-word logical pages while enforcing MAX_TOTAL_EXTRACTED_BYTES
+        const budget = { bytes: 0 };
         const pages = [];
         let pageBuf = [];
         let wordAcc = 0;
         let pageNum = 1;
         for (const para of paragraphs) {
+            this._chargeExtractedBytes(budget, para.length);
             const pWords = para.split(/\s+/).filter(Boolean).length;
             if (wordAcc > 0 && wordAcc + pWords > 450) {
                 pages.push({ page_number: pageNum++, text: pageBuf.join('\n') });
@@ -1252,51 +1977,51 @@ class OryxLocalVaultEngine {
     }
 
     /**
-     * Extracts clean paragraph text from `word/document.xml` using `DOMParser`
-     * with a safe XML entity fallback when `DOMParser` namespace behavior differs.
+     * Extracts clean paragraph text from `word/document.xml` using shared `_parseXmlDom`
+     * when `DOMParser` is available, omitting `<w:del>` / `<w:delText>` tracked deletions,
+     * and falling back to bounded tag parsing only in runtimes lacking `DOMParser`.
      */
     _extractDocxParagraphsFromXml(xmlText) {
         const paragraphs = [];
         if (typeof DOMParser !== 'undefined') {
-            try {
-                const parser = new DOMParser();
-                const doc = parser.parseFromString(xmlText, 'application/xml');
-                const hasParserError = Boolean(doc.querySelector('parsererror'));
-                if (!hasParserError && doc.documentElement) {
-                    const allEls = doc.getElementsByTagName('*');
-                    let currentPara = [];
-                    let inParagraph = false;
-                    const flush = () => {
-                        const joined = currentPara.join('').replace(/\s+/g, ' ').trim();
-                        if (joined) paragraphs.push(joined);
-                        currentPara = [];
-                    };
+            const doc = this._parseXmlDom(xmlText, 'word/document.xml');
+            let currentPara = [];
+            const flush = () => {
+                const joined = currentPara.join('').replace(/\s+/g, ' ').trim();
+                if (joined) paragraphs.push(joined);
+                currentPara = [];
+            };
 
-                    for (let i = 0; i < allEls.length; i++) {
-                        const el = allEls[i];
-                        const local = (el.localName || el.tagName || '').split(':').pop();
-                        if (local === 'p') {
-                            if (inParagraph) flush();
-                            inParagraph = true;
-                        } else if (local === 't') {
-                            currentPara.push(el.textContent || '');
-                        } else if (local === 'tab') {
-                            currentPara.push(' ');
-                        } else if (local === 'br' || local === 'cr') {
-                            currentPara.push('\n');
-                        }
-                    }
+            const walk = (el, inDel) => {
+                if (!el || el.nodeType !== 1) return;
+                const local = (el.localName || el.tagName || '').split(':').pop();
+                const nextInDel = inDel || local === 'del' || local === 'delText';
+                if (local === 'p') {
                     flush();
-                    if (paragraphs.length > 0) {
-                        return paragraphs;
-                    }
+                } else if (local === 't' && !nextInDel) {
+                    currentPara.push(el.textContent || '');
+                    return;
+                } else if (local === 'tab' && !nextInDel) {
+                    currentPara.push(' ');
+                    return;
+                } else if ((local === 'br' || local === 'cr') && !nextInDel) {
+                    currentPara.push('\n');
+                    return;
                 }
-            } catch (err) {
-                console.warn('[OryxLocalVault] DOMParser DOCX parse fallback:', err);
-            }
+                for (let i = 0; i < el.childNodes.length; i++) {
+                    walk(el.childNodes[i], nextInDel);
+                }
+                if (local === 'p') {
+                    flush();
+                }
+            };
+
+            walk(doc.documentElement, false);
+            flush();
+            return paragraphs;
         }
 
-        // Safe fallback regex extraction over <w:p> and <w:t>
+        // Fallback extraction used strictly when runtime lacks DOMParser
         const decodeEntities = (s) => s
             .replace(/&lt;/g, '<')
             .replace(/&gt;/g, '>')
@@ -1304,7 +2029,8 @@ class OryxLocalVaultEngine {
             .replace(/&apos;/g, "'")
             .replace(/&amp;/g, '&');
 
-        const pMatches = xmlText.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [xmlText];
+        const withoutDel = String(xmlText || '').replace(/<w:del\b[\s\S]*?<\/w:del>/g, '');
+        const pMatches = withoutDel.match(/<w:p\b[\s\S]*?<\/w:p>/g) || [withoutDel];
         for (const pBlock of pMatches) {
             const runs = [];
             const tRegex = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g;

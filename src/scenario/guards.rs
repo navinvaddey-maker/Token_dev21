@@ -13,9 +13,13 @@ use tracing::{info, warn};
 use crate::utils::text::OryxTextMatcher;
 
 /// High-signal 3-character domain acronyms retained in topical relevance filtering.
+// FIX: G3 — Expand founder/diligence financial & SaaS KPI acronyms (without duplicates) so
+// queries mentioning GRR, ACV, FCF, TAM/SAM/SOM, MFN, IRR, etc. survive lexical filtering.
 const HIGH_SIGNAL_3CHAR_ACRONYMS: &[&str] = &[
     "arr", "mrr", "nrr", "roi", "eps", "tax", "fee", "cap", "sla", "nda", "msa", "gst", "vat",
-    "act", "sec", "law", "ipo", "kpi", "cac", "ltv", "gmv",
+    "act", "sec", "law", "ipo", "kpi", "cac", "ltv", "gmv", "grr", "acv", "fcf", "tam", "sam",
+    "som", "icp", "mom", "qoq", "yoy", "mfn", "rsu", "iso", "nso", "irr", "dpi", "dso", "dpo",
+    "nps", "roe", "roa", "ebt", "nav", "apr", "apy",
 ];
 
 /// High-signal 2-character domain tokens retained in topical relevance filtering and fact derivation.
@@ -242,7 +246,9 @@ pub(crate) const GENERIC_QUERY_META_WORDS: &[&str] = &[
     "pdf",
 ];
 
-/// Returns concise whole-word financial synonyms for core finance/business query terms.
+/// Returns concise whole-word financial and founder-diligence synonyms for query terms.
+// FIX: G3 — Map founder data-room KPIs via `founder_diligence_synonyms` without exceeding
+// clippy's function line limit.
 fn financial_synonyms(term: &str) -> &'static [&'static str] {
     match term {
         "revenue" | "revenues" => &[
@@ -276,6 +282,75 @@ fn financial_synonyms(term: &str) -> &'static [&'static str] {
             "arr",
         ],
         "growth" => &["growth", "yoy", "cagr", "expansion"],
+        _ => founder_diligence_synonyms(term),
+    }
+}
+
+/// Returns concise whole-word founder data-room and venture diligence synonyms for query terms.
+fn founder_diligence_synonyms(term: &str) -> &'static [&'static str] {
+    match term {
+        "burn" => &[
+            "burn",
+            "cash burn",
+            "net burn",
+            "gross burn",
+            "burn rate",
+            "monthly burn",
+            "opex",
+        ],
+        "runway" => &[
+            "runway",
+            "cash runway",
+            "months of cash",
+            "months of runway",
+            "liquidity",
+            "cash balance",
+        ],
+        "valuation" => &[
+            "valuation",
+            "valuation cap",
+            "pre-money",
+            "post-money",
+            "409a",
+            "enterprise value",
+        ],
+        "dilution" => &[
+            "dilution",
+            "fully diluted",
+            "ownership",
+            "option pool",
+            "esop",
+            "pro rata",
+            "anti-dilution",
+        ],
+        "churn" => &[
+            "churn",
+            "logo churn",
+            "revenue churn",
+            "attrition",
+            "retention",
+            "nrr",
+            "grr",
+        ],
+        "nrr" => &[
+            "nrr",
+            "net revenue retention",
+            "net dollar retention",
+            "ndr",
+            "net expansion",
+            "expansion revenue",
+            "retention",
+        ],
+        "grr" => &[
+            "grr",
+            "gross revenue retention",
+            "gross retention",
+            "churn",
+            "retention",
+        ],
+        "cac" => &["cac", "customer acquisition cost", "acquisition cost"],
+        "ltv" => &["ltv", "lifetime value", "clv", "ltv:cac", "unit economics"],
+        "acv" => &["acv", "annual contract value", "contract value"],
         _ => &[],
     }
 }
@@ -402,7 +477,10 @@ impl ScenarioNamespaceGuard {
         if permitted_namespaces.contains(&"all".to_string()) {
             return true;
         }
-        let domain = chunk_domain.unwrap_or("general").to_lowercase();
+        let domain = chunk_domain.unwrap_or("general").trim().to_lowercase();
+        if domain.is_empty() {
+            return false;
+        }
         let filename = chunk_filename.unwrap_or("").to_lowercase();
 
         permitted_namespaces.iter().any(|p| {
@@ -411,7 +489,11 @@ impl ScenarioNamespaceGuard {
                 return true;
             }
 
-            if (p_lower.starts_with(&domain) || domain.starts_with(&p_lower))
+            // FIX: M2 — Require an underscore word boundary (`legal` <-> `legal_docs_india`) so
+            // short prefixes like `"eco"` or `""` never accidentally match `"ecommerce"`.
+            let underscore_boundary_match = p_lower.starts_with(&format!("{domain}_"))
+                || domain.starts_with(&format!("{p_lower}_"));
+            if underscore_boundary_match
                 && (filename.is_empty() || filename.contains(&p_lower) || !p_lower.contains('_'))
             {
                 return true;
@@ -635,5 +717,152 @@ mod tests {
         assert_eq!(matched[1], "ip");
         assert_eq!(matched[2], "arr");
         assert_eq!(matched[3], "eu");
+    }
+
+    #[test]
+    fn test_founder_acronyms_retained_and_unique() {
+        let mut seen = HashSet::new();
+        for acronym in HIGH_SIGNAL_3CHAR_ACRONYMS {
+            assert!(
+                seen.insert(*acronym),
+                "duplicate 3-char acronym in HIGH_SIGNAL_3CHAR_ACRONYMS: {acronym}"
+            );
+        }
+        for tok in ["grr", "acv", "fcf", "mfn", "irr", "tam", "sam", "som"] {
+            assert!(
+                is_high_signal_acronym(tok),
+                "expected founder acronym '{tok}' to be retained"
+            );
+        }
+        let terms = extract_query_terms("Compare GRR, ACV, FCF, MFN, IRR, TAM, SAM, and SOM");
+        for tok in ["grr", "acv", "fcf", "mfn", "irr", "tam", "sam", "som"] {
+            assert!(
+                terms.contains(&tok.to_string()),
+                "missing extracted acronym '{tok}' in {terms:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_founder_financial_synonyms_matching() {
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is monthly burn?",
+                "Monthly opex sits at $180K while burn rate improves.",
+                None
+            ),
+            vec!["burn".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is our burn?",
+                "Operating expenses (opex) total $180K per month.",
+                None
+            ),
+            vec!["opex".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is our runway?",
+                "Treasury balance provides 18 months of cash at current spend.",
+                None
+            ),
+            vec!["months of cash".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is cash runway?",
+                "Treasury balance provides 18 months of cash at current spend.",
+                None
+            ),
+            vec!["cash".to_string(), "months of cash".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is NRR?",
+                "Enterprise cohort achieved 124% net dollar retention.",
+                None
+            ),
+            vec!["net dollar retention".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is current valuation?",
+                "Latest 409A appraisal sets pre-money terms and valuation cap at $20M.",
+                None
+            ),
+            vec!["valuation".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is SAFE valuation?",
+                "Pre-money terms and 409A strike price were approved.",
+                None
+            ),
+            vec!["pre-money".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "Explain dilution impact",
+                "Fully diluted cap table reserves 12% for the ESOP pool.",
+                None
+            ),
+            vec!["fully diluted".to_string()]
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "Check founder dilution",
+                "Reserved 10% for ESOP grants post-financing.",
+                None
+            ),
+            vec!["esop".to_string()]
+        );
+
+        // Tightened synonyms must NOT cross-match distinct metrics or generic words
+        let no_matches: [String; 0] = [];
+        assert_eq!(
+            extract_matched_query_terms("What is CAC?", "Customer LTV is $48,000.", None),
+            no_matches
+        );
+        assert_eq!(
+            extract_matched_query_terms("What is ACV?", "ARR is $2M.", None),
+            no_matches
+        );
+        assert_eq!(
+            extract_matched_query_terms("What is NRR?", "European expansion plan starts Q4.", None),
+            no_matches
+        );
+        assert_eq!(
+            extract_matched_query_terms(
+                "What is NRR?",
+                "Strong expansion revenue boosted Q4 cohort net expansion.",
+                None
+            ),
+            vec!["net expansion".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_namespace_guard_underscore_boundary_blocks_short_prefixes_and_empty_domain() {
+        assert!(!ScenarioNamespaceGuard::is_chunk_permitted(
+            Some(""),
+            None,
+            &["ecommerce".to_string()]
+        ));
+        assert!(!ScenarioNamespaceGuard::is_chunk_permitted(
+            Some("eco"),
+            None,
+            &["ecommerce".to_string()]
+        ));
+        assert!(ScenarioNamespaceGuard::is_chunk_permitted(
+            Some("ecommerce"),
+            None,
+            &["ecommerce".to_string()]
+        ));
+        assert!(ScenarioNamespaceGuard::is_chunk_permitted(
+            Some("legal"),
+            None,
+            &["legal_docs".to_string()]
+        ));
     }
 }

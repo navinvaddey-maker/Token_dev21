@@ -19,7 +19,9 @@ use super::registry::{
 };
 use crate::npae::aggressive::rag_context::DerivedFact;
 use crate::npae::aggressive::structurer::{
-    EvidenceBundle, EvidenceConflict, PromptBudget, Provenance,
+    currency_code_to_symbol, extract_alpha_words, extract_period_qualifiers,
+    has_opposing_single_kpi_qualifiers, parse_normalized_currency, strip_digit_grouping_commas,
+    CurrencyScale, EvidenceBundle, EvidenceConflict, PeriodQualifiers, PromptBudget, Provenance,
 };
 use crate::npae::grounding::verifier::{sanitize_untrusted_fact, NumberedFact};
 use crate::rag::types::{SourceReliability, VerificationStatus};
@@ -778,92 +780,40 @@ enum ReconcilerUnit {
     Percent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ReconcilerScale {
-    None,
-    Thousand,
-    Million,
-    Billion,
-    Lakh,
-    Crore,
-}
-
-impl ReconcilerScale {
-    const fn from_token(raw: Option<&str>) -> Self {
-        let Some(tok) = raw else {
-            return Self::None;
-        };
-        if tok.eq_ignore_ascii_case("k") || tok.eq_ignore_ascii_case("thousand") {
-            Self::Thousand
-        } else if tok.eq_ignore_ascii_case("m")
-            || tok.eq_ignore_ascii_case("mn")
-            || tok.eq_ignore_ascii_case("million")
-        {
-            Self::Million
-        } else if tok.eq_ignore_ascii_case("b")
-            || tok.eq_ignore_ascii_case("bn")
-            || tok.eq_ignore_ascii_case("billion")
-        {
-            Self::Billion
-        } else if tok.eq_ignore_ascii_case("l")
-            || tok.eq_ignore_ascii_case("lakh")
-            || tok.eq_ignore_ascii_case("lakhs")
-        {
-            Self::Lakh
-        } else if tok.eq_ignore_ascii_case("cr")
-            || tok.eq_ignore_ascii_case("crore")
-            || tok.eq_ignore_ascii_case("crores")
-        {
-            Self::Crore
-        } else {
-            Self::None
-        }
-    }
-
-    const fn suffix(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Thousand => "K",
-            Self::Million => "M",
-            Self::Billion => "B",
-            Self::Lakh => "L",
-            Self::Crore => "Cr",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct ExtractedNumericFigure {
     chunk_idx: usize,
+    cents: Option<i128>,
     value: f64,
+    scale: CurrencyScale,
     labels: HashSet<String>,
+    periods: PeriodQualifiers,
+    words: HashSet<String>,
 }
 
 static RECONCILER_CURRENCY_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)([-+]?)\s*([$₹€£])\s*([-+]?\d+(?:\.\d+)?)(?:\s*(thousand|million|billion|crores?|lakhs?|mn|bn|cr|[kmb])\b)?",
+        r"(?i)([-+]?[$₹€£¥])[ \t]*(\d+(?:\.\d+)?)(?:([kmbl])\b|[ \t]+(thousands?|millions?|billions?|crores?|lakhs?|mn|bn|cr)\b)?",
+    )
+    .ok()
+});
+
+static RECONCILER_PREFIX_CODE_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)([-+]?)(USD|INR|Rs|EUR|GBP|JPY)[ \t]+(\d+(?:\.\d+)?)(?:([kmbl])\b|[ \t]+(thousands?|millions?|billions?|crores?|lakhs?|mn|bn|cr)\b)?",
+    )
+    .ok()
+});
+
+static RECONCILER_SUFFIX_CODE_RE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)([-+]?\d+(?:\.\d+)?)(?:([kmbl])\b|[ \t]+(thousands?|millions?|billions?|crores?|lakhs?|mn|bn|cr)\b)?[ \t]+(USD|INR|Rs|EUR|GBP|JPY)\b",
     )
     .ok()
 });
 
 static RECONCILER_PERCENT_RE: LazyLock<Option<regex::Regex>> =
     LazyLock::new(|| regex::Regex::new(r"([-+]?\d+(?:\.\d+)?)\s*%").ok());
-
-/// Removes digit-grouping commas (`10,000` -> `10000`) while leaving prose punctuation intact.
-fn strip_digit_grouping_commas_for_reconciler(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == ','
-            && out.chars().last().is_some_and(|p| p.is_ascii_digit())
-            && chars.peek().is_some_and(char::is_ascii_digit)
-        {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
 
 fn is_metric_label_stopword(w: &str) -> bool {
     matches!(
@@ -949,37 +899,112 @@ fn ceil_char_boundary_idx(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Extracts normalized metric/label tokens from the local clause surrounding `(start..end)`.
-fn extract_nearby_metric_labels(text: &str, start: usize, end: usize) -> HashSet<String> {
+fn is_figure_token_marker(tok: &str) -> bool {
+    tok.contains(['$', '₹', '€', '£', '¥', '%'])
+}
+
+fn collect_clause_words_left(left_bound: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut has_label = false;
+    for raw in left_bound.split_whitespace().rev().take(6) {
+        if is_figure_token_marker(raw) {
+            break;
+        }
+        let lower = raw
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if has_label
+            && matches!(
+                lower.as_str(),
+                "and" | "vs" | "versus" | "while" | "whereas"
+            )
+        {
+            break;
+        }
+        words.push(raw);
+        if lower.len() >= 3
+            && !lower.chars().all(|c| c.is_ascii_digit())
+            && !lower.starts_with("fy")
+            && !is_metric_label_stopword(&lower)
+        {
+            has_label = true;
+        }
+    }
+    words.reverse();
+    words
+}
+
+fn collect_clause_words_right(right_bound: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for raw in right_bound.split_whitespace().take(5) {
+        if is_figure_token_marker(raw) {
+            break;
+        }
+        let lower = raw
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "and" | "vs" | "versus" | "while" | "whereas" | "with"
+        ) {
+            break;
+        }
+        words.push(raw);
+    }
+    words
+}
+
+/// Extracts local clause bounds around `(start..end)`, stopping at sentence/comma/colon
+/// delimiters, falling back first to the enclosing sentence (`\n`, `;`, `.`) before
+/// `chunk_periods` (`H1`, `M2`, `L1`).
+///
+/// # Panics
+/// Never.
+fn extract_local_clause_context(
+    text: &str,
+    start: usize,
+    end: usize,
+    chunk_periods: &PeriodQualifiers,
+) -> (HashSet<String>, PeriodQualifiers, HashSet<String>) {
     let mut labels = HashSet::new();
     let raw_left = floor_char_boundary_idx(text, start.saturating_sub(64));
     let raw_right = ceil_char_boundary_idx(text, end.saturating_add(48));
 
     let left_slice = text.get(raw_left..start).unwrap_or("");
-    let left_bound = left_slice
-        .rfind(['\n', ';', '.'])
+    let left_base = left_slice
+        .rfind(['\n', ';', '.', ','])
         .map_or(left_slice, |pos| &left_slice[pos + 1..]);
+    let left_bound = match left_base.rfind(':') {
+        Some(pos)
+            if left_base[pos + 1..]
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.len() >= 2 && !is_metric_label_stopword(&w.to_ascii_lowercase())) =>
+        {
+            &left_base[pos + 1..]
+        }
+        _ => left_base,
+    };
 
     let right_slice = text.get(end..raw_right).unwrap_or("");
     let right_bound = right_slice
-        .find(['\n', ';', '.'])
+        .find(['\n', ';', '.', ',', ':'])
         .map_or(right_slice, |pos| &right_slice[..pos]);
 
-    let left_tokens: Vec<&str> = left_bound
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let right_tokens: Vec<&str> = right_bound
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    let left_clause_words = collect_clause_words_left(left_bound);
+    let right_clause_words = collect_clause_words_right(right_bound);
 
-    for raw in left_tokens
-        .iter()
-        .rev()
-        .take(5)
-        .chain(right_tokens.iter().take(4))
-    {
+    let mut local_phrase = left_clause_words.join(" ");
+    if !right_clause_words.is_empty() {
+        if !local_phrase.is_empty() {
+            local_phrase.push(' ');
+        }
+        local_phrase.push_str(&right_clause_words.join(" "));
+    }
+
+    for raw in local_phrase.split(|c: char| !c.is_alphanumeric()) {
+        if raw.is_empty() {
+            continue;
+        }
         let lower = raw.to_ascii_lowercase();
         if lower.len() < 3
             || lower.chars().all(|c| c.is_ascii_digit())
@@ -991,19 +1016,44 @@ fn extract_nearby_metric_labels(text: &str, start: usize, end: usize) -> HashSet
         add_canonical_metric_synonyms(&mut labels, &lower);
         labels.insert(lower);
     }
-    labels
+
+    let mut periods = extract_period_qualifiers(&local_phrase);
+    if periods == PeriodQualifiers::default() {
+        // M2: Fall back to the enclosing sentence (`\n`, `;`, `.`) before chunk-wide periods
+        // so `"In Q1 2026, ARR was $1.2M. In Q2 2026, MRR was $200K."` keeps Q1 and Q2 isolated.
+        let sent_left_slice = text.get(..start).unwrap_or("");
+        let sent_start = sent_left_slice
+            .rfind(['\n', ';', '.'])
+            .map_or(0, |pos| pos + 1);
+        let sent_right_slice = text.get(end..).unwrap_or("");
+        let sent_end = sent_right_slice
+            .find(['\n', ';', '.'])
+            .map_or(text.len(), |pos| end + pos);
+        let sentence = text.get(sent_start..sent_end).unwrap_or("");
+        periods = extract_period_qualifiers(sentence);
+        if periods == PeriodQualifiers::default() {
+            periods = chunk_periods.clone();
+        }
+    }
+    let words = extract_alpha_words(&local_phrase);
+
+    (labels, periods, words)
 }
 
+/// Formats a currency value `val` scaled into `scale` (`$18.0M`, `$100.0K`, `₹1.0Cr`, `$1200`).
+///
+/// # Panics
+/// Never.
 fn format_reconciler_currency(
     sym: char,
     val: f64,
-    scale: ReconcilerScale,
+    scale: CurrencyScale,
     use_two_dec: bool,
 ) -> String {
     let suf = scale.suffix();
     let sign = if val < 0.0 { "-" } else { "" };
     let abs_val = val.abs();
-    if scale == ReconcilerScale::None {
+    if scale == CurrencyScale::None {
         if use_two_dec {
             format!("{sign}{sym}{abs_val:.2}")
         } else {
@@ -1014,51 +1064,117 @@ fn format_reconciler_currency(
     }
 }
 
+/// Chooses the largest shared display scale across two currency amounts without truncating
+/// the smaller figure to zero (`G2`).
+///
+/// # Panics
+/// Never.
+fn choose_currency_display_scale(
+    sym: char,
+    first_cents: Option<i128>,
+    second_cents: Option<i128>,
+    fallback_scale: CurrencyScale,
+) -> CurrencyScale {
+    let (Some(a), Some(b)) = (first_cents, second_cents) else {
+        return fallback_scale;
+    };
+    let min_abs = a.unsigned_abs().min(b.unsigned_abs());
+    if sym == '₹' {
+        if min_abs >= 1_000_000_000 {
+            CurrencyScale::Crore
+        } else if min_abs >= 10_000_000 {
+            CurrencyScale::Lakh
+        } else if min_abs >= 100_000 {
+            CurrencyScale::Thousand
+        } else {
+            CurrencyScale::None
+        }
+    } else if min_abs >= 100_000_000_000 {
+        CurrencyScale::Billion
+    } else if min_abs >= 100_000_000 {
+        CurrencyScale::Million
+    } else if min_abs >= 100_000 {
+        CurrencyScale::Thousand
+    } else {
+        CurrencyScale::None
+    }
+}
+
+/// Chooses a natural display scale for a single currency base value (`G2`).
+///
+/// # Panics
+/// Never.
+fn choose_single_currency_scale(sym: char, abs_base: f64) -> CurrencyScale {
+    if sym == '₹' {
+        if abs_base >= 10_000_000.0 {
+            CurrencyScale::Crore
+        } else if abs_base >= 100_000.0 {
+            CurrencyScale::Lakh
+        } else if abs_base >= 1_000.0 {
+            CurrencyScale::Thousand
+        } else {
+            CurrencyScale::None
+        }
+    } else if abs_base >= 1_000_000_000.0 {
+        CurrencyScale::Billion
+    } else if abs_base >= 1_000_000.0 {
+        CurrencyScale::Million
+    } else if abs_base >= 1_000.0 {
+        CurrencyScale::Thousand
+    } else {
+        CurrencyScale::None
+    }
+}
+
 fn format_reconciler_highlight(
     unit: ReconcilerUnit,
-    scale: ReconcilerScale,
-    first: f64,
-    second: f64,
+    first: &ExtractedNumericFigure,
+    second: &ExtractedNumericFigure,
 ) -> Option<String> {
-    if !first.is_finite() || !second.is_finite() || first.abs() <= 1e-9 {
+    if !first.value.is_finite() || !second.value.is_finite() || first.value.abs() <= 1e-9 {
         return None;
     }
-    let delta = second - first;
-    let pct_variance = (delta / first) * 100.0;
+    let delta = second.value - first.value;
+    let pct_variance = (delta / first.value) * 100.0;
     if !delta.is_finite() || !pct_variance.is_finite() {
         return None;
     }
 
     match unit {
         ReconcilerUnit::Currency(sym) => {
-            let use_two_dec = scale == ReconcilerScale::None
-                && (first.fract().abs() > 1e-6 || second.fract().abs() > 1e-6);
-            let left = format_reconciler_currency(sym, first, scale, use_two_dec);
-            let right = format_reconciler_currency(sym, second, scale, use_two_dec);
+            let scale = choose_currency_display_scale(sym, first.cents, second.cents, first.scale);
+            let div = scale.multiplier();
+            let first_scaled = first.value / div;
+            let second_scaled = second.value / div;
+            let delta_scaled = delta / div;
+            let use_two_dec = scale == CurrencyScale::None
+                && (first_scaled.fract().abs() > 1e-6 || second_scaled.fract().abs() > 1e-6);
+            let left = format_reconciler_currency(sym, first_scaled, scale, use_two_dec);
+            let right = format_reconciler_currency(sym, second_scaled, scale, use_two_dec);
             let suf = scale.suffix();
-            let delta_str = if scale == ReconcilerScale::None {
+            let delta_str = if scale == CurrencyScale::None {
                 if use_two_dec {
-                    format!("{delta:+.2}")
+                    format!("{delta_scaled:+.2}")
                 } else {
-                    format!("{delta:+.0}")
+                    format!("{delta_scaled:+.0}")
                 }
             } else {
-                format!("{delta:+.1}{suf}")
+                format!("{delta_scaled:+.1}{suf}")
             };
             Some(format!(
                 "{left} vs {right} (delta {delta_str}, {pct_variance:+.1}%)"
             ))
         }
         ReconcilerUnit::Percent => {
-            let left = if first.fract().abs() > 1e-6 {
-                format!("{first:.1}%")
+            let left = if first.value.fract().abs() > 1e-6 {
+                format!("{:.1}%", first.value)
             } else {
-                format!("{first:.0}%")
+                format!("{:.0}%", first.value)
             };
-            let right = if second.fract().abs() > 1e-6 {
-                format!("{second:.1}%")
+            let right = if second.value.fract().abs() > 1e-6 {
+                format!("{:.1}%", second.value)
             } else {
-                format!("{second:.0}%")
+                format!("{:.0}%", second.value)
             };
             Some(format!(
                 "{left} vs {right} (delta {delta:+.1}pp, {pct_variance:+.1}%)"
@@ -1067,7 +1183,260 @@ fn format_reconciler_highlight(
     }
 }
 
-type ReconcilerBucketMap = BTreeMap<(ReconcilerUnit, ReconcilerScale), Vec<ExtractedNumericFigure>>;
+type ReconcilerBucketMap = BTreeMap<ReconcilerUnit, Vec<ExtractedNumericFigure>>;
+
+/// Returns `true` when `[start..end)` is part of a hyphenated currency range (`$1M-2M` or
+/// `$1M-$2M`) or preceded immediately by alphanumeric characters (`FUSD`) (`M1`, `M4`).
+///
+/// # Panics
+/// Never.
+fn should_skip_currency_match(
+    normalized: &str,
+    start: usize,
+    end: usize,
+    require_word_start: bool,
+    has_leading_minus: bool,
+) -> bool {
+    if let Some(before) = normalized.get(..start) {
+        let prev_alnum = before.chars().last().is_some_and(char::is_alphanumeric);
+        if require_word_start && prev_alnum {
+            return true;
+        }
+        if has_leading_minus && prev_alnum {
+            return true;
+        }
+    }
+    if let Some(after) = normalized.get(end..) {
+        if let Some(after_hyphen) = after.strip_prefix('-') {
+            if after_hyphen
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '$' | '₹' | '€' | '£' | '¥'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inserts a matched currency figure into `chunk_figures` when not overlapping an earlier match.
+///
+/// # Panics
+/// Never.
+#[allow(clippy::too_many_arguments)]
+fn push_reconciler_currency_match(
+    normalized: &str,
+    chunk_idx: usize,
+    start: usize,
+    end: usize,
+    sym: char,
+    num_str: &str,
+    scale_tok: Option<&str>,
+    chunk_periods: &PeriodQualifiers,
+    matched_spans: &mut Vec<(usize, usize)>,
+    chunk_figures: &mut Vec<(usize, ReconcilerUnit, ExtractedNumericFigure)>,
+) {
+    if matched_spans.iter().any(|&(s, e)| start < e && end > s) {
+        return;
+    }
+    let Some(norm) = parse_normalized_currency(sym, num_str, scale_tok) else {
+        return;
+    };
+    let Ok(raw_val) = num_str.parse::<f64>() else {
+        return;
+    };
+    let val = raw_val * norm.scale.multiplier();
+    if !val.is_finite() {
+        return;
+    }
+    let display_scale = if norm.scale == CurrencyScale::None {
+        choose_single_currency_scale(sym, val.abs())
+    } else {
+        norm.scale
+    };
+    let (labels, periods, words) =
+        extract_local_clause_context(normalized, start, end, chunk_periods);
+    matched_spans.push((start, end));
+    chunk_figures.push((
+        start,
+        ReconcilerUnit::Currency(sym),
+        ExtractedNumericFigure {
+            chunk_idx,
+            cents: Some(norm.cents),
+            value: val,
+            scale: display_scale,
+            labels,
+            periods,
+            words,
+        },
+    ));
+}
+
+/// Collects prefix/suffix currency-code matches (`USD 2M`, `2M USD`, `INR 10 crore`) (`M1`).
+///
+/// # Panics
+/// Never.
+fn collect_chunk_code_currency_matches(
+    normalized: &str,
+    chunk_idx: usize,
+    chunk_periods: &PeriodQualifiers,
+    matched_spans: &mut Vec<(usize, usize)>,
+    chunk_figures: &mut Vec<(usize, ReconcilerUnit, ExtractedNumericFigure)>,
+) {
+    if let Some(prefix_re) = RECONCILER_PREFIX_CODE_RE.as_ref() {
+        for caps in prefix_re.captures_iter(normalized) {
+            let Some(full_match) = caps.get(0) else {
+                continue;
+            };
+            let pre_sign = caps.get(1).map_or("", |m| m.as_str());
+            let Some(sym) = caps
+                .get(2)
+                .and_then(|m| currency_code_to_symbol(m.as_str()))
+            else {
+                continue;
+            };
+            let Some(num_str) = caps.get(3).map(|m| m.as_str()) else {
+                continue;
+            };
+            let has_leading_minus = pre_sign == "-";
+            if should_skip_currency_match(
+                normalized,
+                full_match.start(),
+                full_match.end(),
+                true,
+                has_leading_minus,
+            ) {
+                continue;
+            }
+            let signed_num = if has_leading_minus {
+                format!("-{num_str}")
+            } else {
+                num_str.to_string()
+            };
+            let scale_tok = caps.get(4).or_else(|| caps.get(5)).map(|m| m.as_str());
+            push_reconciler_currency_match(
+                normalized,
+                chunk_idx,
+                full_match.start(),
+                full_match.end(),
+                sym,
+                &signed_num,
+                scale_tok,
+                chunk_periods,
+                matched_spans,
+                chunk_figures,
+            );
+        }
+    }
+
+    if let Some(suffix_re) = RECONCILER_SUFFIX_CODE_RE.as_ref() {
+        for caps in suffix_re.captures_iter(normalized) {
+            let Some(full_match) = caps.get(0) else {
+                continue;
+            };
+            let Some(num_str) = caps.get(1).map(|m| m.as_str()) else {
+                continue;
+            };
+            let scale_tok = caps.get(2).or_else(|| caps.get(3)).map(|m| m.as_str());
+            let Some(sym) = caps
+                .get(4)
+                .and_then(|m| currency_code_to_symbol(m.as_str()))
+            else {
+                continue;
+            };
+            let has_leading_minus = num_str.starts_with('-');
+            if should_skip_currency_match(
+                normalized,
+                full_match.start(),
+                full_match.end(),
+                true,
+                has_leading_minus,
+            ) {
+                continue;
+            }
+            push_reconciler_currency_match(
+                normalized,
+                chunk_idx,
+                full_match.start(),
+                full_match.end(),
+                sym,
+                num_str,
+                scale_tok,
+                chunk_periods,
+                matched_spans,
+                chunk_figures,
+            );
+        }
+    }
+}
+
+/// Collects symbol and prefix/suffix currency-code matches for one chunk into `chunk_figures`.
+///
+/// # Panics
+/// Never.
+fn collect_chunk_currency_matches(
+    normalized: &str,
+    chunk_idx: usize,
+    currency_re: &regex::Regex,
+    chunk_periods: &PeriodQualifiers,
+    matched_spans: &mut Vec<(usize, usize)>,
+    chunk_figures: &mut Vec<(usize, ReconcilerUnit, ExtractedNumericFigure)>,
+) {
+    for caps in currency_re.captures_iter(normalized) {
+        let Some(full_match) = caps.get(0) else {
+            continue;
+        };
+        let Some(sym_tok) = caps.get(1).map(|m| m.as_str()) else {
+            continue;
+        };
+        let Some(sym) = sym_tok
+            .chars()
+            .find(|c| matches!(c, '$' | '₹' | '€' | '£' | '¥'))
+        else {
+            continue;
+        };
+        let Some(num_str) = caps.get(2).map(|m| m.as_str()) else {
+            continue;
+        };
+        let has_leading_minus = sym_tok.starts_with('-');
+        if should_skip_currency_match(
+            normalized,
+            full_match.start(),
+            full_match.end(),
+            false,
+            has_leading_minus,
+        ) {
+            continue;
+        }
+        let signed_num = if has_leading_minus {
+            format!("-{num_str}")
+        } else {
+            num_str.to_string()
+        };
+        let scale_tok = caps.get(3).or_else(|| caps.get(4)).map(|m| m.as_str());
+        push_reconciler_currency_match(
+            normalized,
+            chunk_idx,
+            full_match.start(),
+            full_match.end(),
+            sym,
+            &signed_num,
+            scale_tok,
+            chunk_periods,
+            matched_spans,
+            chunk_figures,
+        );
+    }
+
+    collect_chunk_code_currency_matches(
+        normalized,
+        chunk_idx,
+        chunk_periods,
+        matched_spans,
+        chunk_figures,
+    );
+}
 
 fn collect_reconciler_buckets(
     chunks: &[RagChunk],
@@ -1077,44 +1446,23 @@ fn collect_reconciler_buckets(
     let mut buckets: ReconcilerBucketMap = BTreeMap::new();
 
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let normalized = strip_digit_grouping_commas_for_reconciler(&chunk.content);
-        for caps in currency_re.captures_iter(&normalized) {
-            let Some(full_match) = caps.get(0) else {
-                continue;
-            };
-            let pre_sign = caps.get(1).map_or("", |m| m.as_str());
-            let Some(sym) = caps.get(2).and_then(|m| m.as_str().chars().next()) else {
-                continue;
-            };
-            let Some(num_str) = caps.get(3).map(|m| m.as_str()) else {
-                continue;
-            };
-            let Ok(mut val) = num_str.parse::<f64>() else {
-                continue;
-            };
-            if pre_sign == "-" && val > 0.0 {
-                val = -val;
-            }
-            if !val.is_finite() {
-                continue;
-            }
-            let scale = match caps.get(4) {
-                Some(scale_m) if normalized[scale_m.end()..].starts_with('-') => {
-                    ReconcilerScale::None
-                }
-                Some(scale_m) => ReconcilerScale::from_token(Some(scale_m.as_str())),
-                None => ReconcilerScale::None,
-            };
-            let labels =
-                extract_nearby_metric_labels(&normalized, full_match.start(), full_match.end());
-            buckets
-                .entry((ReconcilerUnit::Currency(sym), scale))
-                .or_default()
-                .push(ExtractedNumericFigure {
-                    chunk_idx,
-                    value: val,
-                    labels,
-                });
+        let normalized = strip_digit_grouping_commas(&chunk.content);
+        let chunk_periods = extract_period_qualifiers(&normalized);
+        let mut matched_spans: Vec<(usize, usize)> = Vec::new();
+        let mut chunk_figures: Vec<(usize, ReconcilerUnit, ExtractedNumericFigure)> = Vec::new();
+
+        collect_chunk_currency_matches(
+            &normalized,
+            chunk_idx,
+            currency_re,
+            &chunk_periods,
+            &mut matched_spans,
+            &mut chunk_figures,
+        );
+
+        chunk_figures.sort_by_key(|(start, _, _)| *start);
+        for (_, unit, fig) in chunk_figures {
+            buckets.entry(unit).or_default().push(fig);
         }
 
         for caps in percent_re.captures_iter(&normalized) {
@@ -1130,15 +1478,23 @@ fn collect_reconciler_buckets(
             if !val.is_finite() {
                 continue;
             }
-            let labels =
-                extract_nearby_metric_labels(&normalized, full_match.start(), full_match.end());
+            let (labels, periods, words) = extract_local_clause_context(
+                &normalized,
+                full_match.start(),
+                full_match.end(),
+                &chunk_periods,
+            );
             buckets
-                .entry((ReconcilerUnit::Percent, ReconcilerScale::None))
+                .entry(ReconcilerUnit::Percent)
                 .or_default()
                 .push(ExtractedNumericFigure {
                     chunk_idx,
+                    cents: None,
                     value: val,
+                    scale: CurrencyScale::None,
                     labels,
+                    periods,
+                    words,
                 });
         }
     }
@@ -1146,47 +1502,60 @@ fn collect_reconciler_buckets(
     buckets
 }
 
+/// Returns `true` when `a` and `b` represent an annualized `ARR` figure paired with a monthly
+/// `MRR` figure so raw variance is deferred to [`reconcile_arr_mrr_pairs`] (`G2`).
+///
+/// # Panics
+/// Never.
+fn is_arr_mrr_cross_cadence_pair(a: &ExtractedNumericFigure, b: &ExtractedNumericFigure) -> bool {
+    let lhs_annual = a.labels.contains("arr") && !a.labels.contains("mrr");
+    let lhs_monthly = a.labels.contains("mrr") && !a.labels.contains("arr");
+    let rhs_annual = b.labels.contains("arr") && !b.labels.contains("mrr");
+    let rhs_monthly = b.labels.contains("mrr") && !b.labels.contains("arr");
+    (lhs_annual && rhs_monthly) || (lhs_monthly && rhs_annual)
+}
+
+/// Pairs figures strictly sharing `>= 1` metric label within the same normalized `ReconcilerUnit`
+/// bucket (`G2`), eliminating unlabelled/unrelated cross-chunk false variances.
+///
+/// # Panics
+/// Never.
 fn reconcile_bucket_pairs(
     unit: ReconcilerUnit,
-    scale: ReconcilerScale,
     figures: &[ExtractedNumericFigure],
     highlights: &mut Vec<String>,
     seen_highlights: &mut HashSet<String>,
 ) {
     let mut label_pairs: Vec<(usize, usize, usize)> = Vec::new();
-    let mut fallback_pairs: Vec<(usize, usize, usize)> = Vec::new();
 
     for i in 0..figures.len() {
         for j in (i + 1)..figures.len() {
             let a = &figures[i];
             let b = &figures[j];
-            if (a.value - b.value).abs() <= 1e-6 || a.value.abs() <= 1e-9 {
+            let equivalent = match (a.cents, b.cents) {
+                (Some(ca), Some(cb)) => ca == cb,
+                _ => (a.value - b.value).abs() <= 1e-6,
+            };
+            if equivalent || a.value.abs() <= 1e-9 || is_arr_mrr_cross_cadence_pair(a, b) {
                 continue;
             }
             let shared = a.labels.intersection(&b.labels).count();
-            let cross_chunk = usize::from(a.chunk_idx != b.chunk_idx);
-            if shared > 0 {
-                label_pairs.push((shared, cross_chunk, i * figures.len() + j));
-            } else if a.labels.is_empty() || b.labels.is_empty() || cross_chunk == 1 {
-                fallback_pairs.push((0, cross_chunk, i * figures.len() + j));
+            if shared == 0 {
+                continue;
             }
+            let cross_chunk = usize::from(a.chunk_idx != b.chunk_idx);
+            label_pairs.push((shared, cross_chunk, i * figures.len() + j));
         }
     }
 
-    let candidates = if label_pairs.is_empty() {
-        fallback_pairs.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.2.cmp(&y.2)));
-        fallback_pairs
-    } else {
-        label_pairs.sort_by(|x, y| {
-            y.0.cmp(&x.0)
-                .then_with(|| y.1.cmp(&x.1))
-                .then_with(|| x.2.cmp(&y.2))
-        });
-        label_pairs
-    };
+    label_pairs.sort_by(|x, y| {
+        y.0.cmp(&x.0)
+            .then_with(|| y.1.cmp(&x.1))
+            .then_with(|| x.2.cmp(&y.2))
+    });
 
     let mut used_indices: HashSet<usize> = HashSet::new();
-    for (_, _, encoded_pair) in candidates {
+    for (_, _, encoded_pair) in label_pairs {
         if highlights.len() >= 4 {
             break;
         }
@@ -1195,9 +1564,7 @@ fn reconcile_bucket_pairs(
         if used_indices.contains(&i) || used_indices.contains(&j) {
             continue;
         }
-        if let Some(formatted) =
-            format_reconciler_highlight(unit, scale, figures[i].value, figures[j].value)
-        {
+        if let Some(formatted) = format_reconciler_highlight(unit, &figures[i], &figures[j]) {
             if seen_highlights.insert(formatted.clone()) {
                 used_indices.insert(i);
                 used_indices.insert(j);
@@ -1207,8 +1574,118 @@ fn reconcile_bucket_pairs(
     }
 }
 
+/// Checks deterministic `ARR` vs `MRR × 12` consistency across compatible periods and segments
+/// within the same currency bucket, emitting an `ARR/MRR mismatch` highlight when divergence
+/// exceeds 2.0% (`G2`).
+///
+/// # Panics
+/// Never.
+fn reconcile_arr_mrr_pairs(
+    sym: char,
+    figures: &[ExtractedNumericFigure],
+    highlights: &mut Vec<String>,
+    seen_highlights: &mut HashSet<String>,
+) {
+    let arr_indices: Vec<usize> = figures
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.labels.contains("arr") && !f.labels.contains("mrr"))
+        .map(|(i, _)| i)
+        .collect();
+    let mrr_indices: Vec<usize> = figures
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.labels.contains("mrr") && !f.labels.contains("arr"))
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+    for &arr_idx in &arr_indices {
+        for &mrr_idx in &mrr_indices {
+            let arr_fig = &figures[arr_idx];
+            let mrr_fig = &figures[mrr_idx];
+            if arr_fig.periods.are_periods_distinct(&mrr_fig.periods)
+                || has_opposing_single_kpi_qualifiers("arr", &arr_fig.words, &mrr_fig.words)
+            {
+                continue;
+            }
+            let cross_chunk = usize::from(arr_fig.chunk_idx != mrr_fig.chunk_idx);
+            candidates.push((cross_chunk, arr_idx, mrr_idx));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut seen_annual = HashSet::new();
+    let mut seen_monthly = HashSet::new();
+    for (_, arr_idx, mrr_idx) in candidates {
+        if highlights.len() >= 4 {
+            break;
+        }
+        if seen_annual.contains(&arr_idx) || seen_monthly.contains(&mrr_idx) {
+            continue;
+        }
+        let arr_fig = &figures[arr_idx];
+        let mrr_fig = &figures[mrr_idx];
+        let implied_arr = mrr_fig.value * 12.0;
+        if !arr_fig.value.is_finite() || !implied_arr.is_finite() || implied_arr <= 1e-9 {
+            continue;
+        }
+        let pct_signed = ((arr_fig.value - implied_arr) / implied_arr) * 100.0;
+        if !pct_signed.is_finite() {
+            continue;
+        }
+        seen_annual.insert(arr_idx);
+        seen_monthly.insert(mrr_idx);
+        if pct_signed.abs() <= 2.0 {
+            continue;
+        }
+
+        let arr_str = format_reconciler_currency(
+            sym,
+            arr_fig.value / arr_fig.scale.multiplier(),
+            arr_fig.scale,
+            arr_fig.scale == CurrencyScale::None && arr_fig.value.fract().abs() > 1e-6,
+        );
+        let mrr_str = format_reconciler_currency(
+            sym,
+            mrr_fig.value / mrr_fig.scale.multiplier(),
+            mrr_fig.scale,
+            mrr_fig.scale == CurrencyScale::None && mrr_fig.value.fract().abs() > 1e-6,
+        );
+        let implied_scale = choose_single_currency_scale(sym, implied_arr.abs());
+        let implied_div = implied_scale.multiplier();
+        let implied_str = format_reconciler_currency(
+            sym,
+            implied_arr / implied_div,
+            implied_scale,
+            implied_scale == CurrencyScale::None && implied_arr.fract().abs() > 1e-6,
+        );
+        let delta_scaled = (arr_fig.value - implied_arr) / implied_div;
+        let delta_sign = if delta_scaled < 0.0 { "-" } else { "+" };
+        let delta_suf = implied_scale.suffix();
+        let delta_str = if implied_scale == CurrencyScale::None {
+            format!("{delta_sign}{sym}{:.0}", delta_scaled.abs())
+        } else {
+            format!("{delta_sign}{sym}{:.1}{delta_suf}", delta_scaled.abs())
+        };
+
+        let highlight = format!(
+            "ARR/MRR mismatch: {arr_str} ARR vs {mrr_str} MRR (implied {implied_str} ARR, delta {delta_str}, {pct_signed:+.1}%)"
+        );
+        if seen_highlights.insert(highlight.clone()) {
+            highlights.push(highlight);
+        }
+    }
+}
+
 /// Deterministic offline numeric reconciliation tool computing absolute deltas and percentage
-/// variances across comparable currency (`$`, `₹`, `€`, `£`) and percentage figures in chunks.
+/// variances across comparable currency (`$`, `₹`, `€`, `£`, `¥` and `USD`/`INR`/`Rs`/`EUR`/`GBP`/`JPY`)
+/// and percentage figures in chunks.
 ///
 /// // ARCH: ARCHITECTURE.md §2.1 — Executes offline without network calls or filename exposure
 /// // (`hide_sources` safe).
@@ -1236,11 +1713,14 @@ impl ScenarioToolExecutor for NumericReconcilerTool {
         let mut highlights: Vec<String> = Vec::new();
         let mut seen_highlights: HashSet<String> = HashSet::new();
 
-        for ((unit, scale), figures) in buckets {
+        for (unit, figures) in buckets {
             if highlights.len() >= 4 || figures.len() < 2 {
                 continue;
             }
-            reconcile_bucket_pairs(unit, scale, &figures, &mut highlights, &mut seen_highlights);
+            reconcile_bucket_pairs(unit, &figures, &mut highlights, &mut seen_highlights);
+            if let ReconcilerUnit::Currency(sym) = unit {
+                reconcile_arr_mrr_pairs(sym, &figures, &mut highlights, &mut seen_highlights);
+            }
         }
 
         if highlights.is_empty() {
@@ -2424,6 +2904,176 @@ mod tests {
         assert!(tool
             .execute(&domain, "Compare revenue", &incomparable)
             .is_none());
+    }
+
+    #[test]
+    fn test_numeric_reconciler_cross_scale_and_strict_pairing() {
+        let tool = NumericReconcilerTool;
+        let domain = sample_domain("finance", vec![]);
+
+        let cross_scale = vec![
+            make_chunk("Q3 2026 ARR was $2M.", "a.pdf"),
+            make_chunk("Q3 2026 ARR was $2,400K.", "b.pdf"),
+        ];
+        let out = tool
+            .execute(&domain, "Reconcile ARR", &cross_scale)
+            .expect("expected cross-scale variance");
+        assert!(
+            out.contains("$2.0M vs $2.4M (delta +0.4M, +20.0%)"),
+            "unexpected cross-scale variance output: {out}"
+        );
+
+        let equiv_usd = vec![
+            make_chunk("Q3 2026 ARR was $2M.", "a.pdf"),
+            make_chunk("Q3 2026 ARR was $2,000K.", "b.pdf"),
+        ];
+        assert!(
+            tool.execute(&domain, "Reconcile ARR", &equiv_usd).is_none(),
+            "$2M vs $2,000K must emit no variance"
+        );
+
+        let equiv_inr = vec![
+            make_chunk("FY26 revenue was ₹1 Cr.", "a.pdf"),
+            make_chunk("FY26 revenue was ₹100L.", "b.pdf"),
+        ];
+        assert!(
+            tool.execute(&domain, "Reconcile revenue", &equiv_inr)
+                .is_none(),
+            "₹1 Cr vs ₹100L must emit no variance"
+        );
+
+        let unrelated = vec![
+            make_chunk("ARR was $1.5M.", "a.pdf"),
+            make_chunk("Valuation cap was $12M.", "b.pdf"),
+        ];
+        assert!(
+            tool.execute(&domain, "Check metrics", &unrelated).is_none(),
+            "Unrelated cross-chunk metrics without shared label must not be paired"
+        );
+
+        // H1: Cross-punctuation single-letter tokens must never attach as scale words
+        let punct_b = vec![
+            make_chunk(
+                "Tranche A allocation: $50,000; B allocation: $50,000.",
+                "a.pdf",
+            ),
+            make_chunk(
+                "Tranche A allocation $50,000, B allocation $75,000.",
+                "b.pdf",
+            ),
+        ];
+        let punct_out = tool
+            .execute(&domain, "Reconcile tranches", &punct_b)
+            .unwrap_or_default();
+        assert!(
+            punct_out.contains("$50.0K vs $75.0K"),
+            "Must detect tranche variance without corrupting B: {punct_out}"
+        );
+        assert!(
+            !punct_out.contains('B'),
+            "Must not turn $50,000 into $50,000B: {punct_out}"
+        );
+
+        // M1: Currency code matching (USD vs $)
+        let code_vs_sym = vec![
+            make_chunk("Q3 2026 ARR was USD 2M.", "a.pdf"),
+            make_chunk("Q3 2026 ARR was $2.4M.", "b.pdf"),
+        ];
+        let code_out = tool
+            .execute(&domain, "Reconcile ARR", &code_vs_sym)
+            .unwrap_or_default();
+        assert!(
+            code_out.contains("$2.0M vs $2.4M (delta +0.4M, +20.0%)"),
+            "unexpected USD vs $ output: {code_out}"
+        );
+
+        // M4: Hyphenated currency ranges ($1M-2M and $1M - $2M)
+        let range_chunks = vec![
+            make_chunk("Series A check size was $1M - $2M round.", "a.pdf"),
+            make_chunk("Series A check size was $1M - $3M round.", "b.pdf"),
+        ];
+        let range_out = tool
+            .execute(&domain, "Check size", &range_chunks)
+            .unwrap_or_default();
+        assert!(
+            range_out.contains("$2.0M vs $3.0M"),
+            "unexpected range output: {range_out}"
+        );
+        assert!(
+            !range_out.contains("-$2") && !range_out.contains("-$3"),
+            "Range hyphen must not flip $2M/$3M negative: {range_out}"
+        );
+        let attached_range = vec![
+            make_chunk("Series A check size was $1M-2M.", "a.pdf"),
+            make_chunk("Series A check size was $1M-2M.", "b.pdf"),
+        ];
+        assert!(
+            tool.execute(&domain, "Check size", &attached_range)
+                .is_none(),
+            "$1M-2M must not corrupt $1M into $1"
+        );
+    }
+
+    #[test]
+    fn test_numeric_reconciler_arr_vs_mrr_annualization() {
+        let tool = NumericReconcilerTool;
+        let domain = sample_domain("finance", vec![]);
+
+        let consistent = vec![
+            make_chunk("Q3 2026 ARR was $1.2M.", "a.pdf"),
+            make_chunk("Q3 2026 MRR was $100K.", "b.pdf"),
+        ];
+        assert!(
+            tool.execute(&domain, "Reconcile ARR and MRR", &consistent)
+                .is_none(),
+            "Consistent $1.2M ARR vs $100K MRR must emit no mismatch"
+        );
+
+        let mismatch = vec![
+            make_chunk("Q3 2026 ARR was $1.8M.", "a.pdf"),
+            make_chunk("Q3 2026 MRR was $100K.", "b.pdf"),
+        ];
+        let out = tool
+            .execute(&domain, "Reconcile ARR and MRR", &mismatch)
+            .expect("expected ARR/MRR mismatch");
+        assert!(
+            out.contains("ARR/MRR mismatch: $1.8M ARR vs $100.0K MRR (implied $1.2M ARR, delta +$0.6M, +50.0%)"),
+            "unexpected ARR/MRR mismatch output: {out}"
+        );
+
+        let distinct_periods = vec![
+            make_chunk("Q1 2026 ARR was $1.8M.", "a.pdf"),
+            make_chunk("Q2 2026 MRR was $100K.", "b.pdf"),
+        ];
+        assert!(
+            tool.execute(&domain, "Reconcile ARR and MRR", &distinct_periods)
+                .is_none(),
+            "Distinct periods Q1 vs Q2 must not emit ARR/MRR mismatch"
+        );
+
+        // M2: Sentence-scoped period fallback across comma-separated clauses in one chunk
+        let two_sentences = vec![make_chunk(
+            "In Q1 2026, ARR was $1.2M. In Q2 2026, MRR was $200K.",
+            "a.pdf",
+        )];
+        assert!(
+            tool.execute(&domain, "Reconcile ARR and MRR", &two_sentences)
+                .is_none(),
+            "Separate sentences for Q1 vs Q2 must not trigger ARR/MRR mismatch"
+        );
+
+        // L1: Colon-separated summary header must isolate ARR label while preserving sentence period
+        let colon_summary = vec![
+            make_chunk("Q3 2026 ARR and MRR summary: ARR was $1.8M.", "a.pdf"),
+            make_chunk("MRR was $100K.", "b.pdf"),
+        ];
+        let colon_out = tool
+            .execute(&domain, "Reconcile ARR and MRR", &colon_summary)
+            .unwrap_or_default();
+        assert!(
+            colon_out.contains("ARR/MRR mismatch: $1.8M ARR vs $100.0K MRR"),
+            "unexpected colon summary output: {colon_out}"
+        );
     }
 
     #[test]

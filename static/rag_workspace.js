@@ -22,7 +22,7 @@ const RagWorkspace = {
             uploadBtn.addEventListener('click', () => {
                 if (this.dataSource !== 'cloud') return;
                 if (!State.token) {
-                    showToast('Please sign in to upload PDFs to your Knowledge Base.', 'error');
+                    showToast('Please sign in to upload documents to your Knowledge Base.', 'error');
                     if (typeof openAuthModal === 'function') openAuthModal();
                     return;
                 }
@@ -292,7 +292,7 @@ const RagWorkspace = {
                     const empty = document.createElement('div');
                     empty.className = 'rag-empty-note';
                     empty.textContent = vaultStatus.writable
-                        ? 'Folder is empty. Click + Add Files to import .pdf, .docx, .txt, or .md.'
+                        ? 'Folder is empty. Click + Add Files to import .pdf, .docx, .csv, .tsv, .xlsx, .pptx, .txt, or .md.'
                         : 'No supported files indexed in this folder. Add files on disk and click ↻ Resync.';
                     filesListEl.appendChild(empty);
                 } else {
@@ -695,7 +695,7 @@ const RagWorkspace = {
             meta.className = 'rag-doc-meta';
             const title = document.createElement('div');
             title.className = 'rag-doc-name';
-            title.textContent = doc.filename || 'Document.pdf';
+            title.textContent = doc.filename || 'Document';
 
             const sub = document.createElement('div');
             sub.className = 'rag-doc-sub';
@@ -731,8 +731,10 @@ const RagWorkspace = {
     },
 
     async uploadPdf(file) {
-        if (!file.name.toLowerCase().endsWith('.pdf')) {
-            return showToast('Only .pdf files are supported in Knowledge Base.', 'error');
+        const allowedExts = ['.pdf', '.docx', '.csv', '.tsv', '.xlsx', '.pptx', '.txt', '.md'];
+        const lowerName = String(file?.name || '').toLowerCase();
+        if (!allowedExts.some(ext => lowerName.endsWith(ext))) {
+            return showToast(`Unsupported file format. Supported: ${allowedExts.join(', ')}.`, 'error');
         }
         try {
             showToast(`Uploading ${file.name}...`, 'success');

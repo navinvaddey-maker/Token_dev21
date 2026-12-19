@@ -1590,7 +1590,9 @@ mod tests {
         assert!(founder
             .tool_allowlist
             .contains(&"internal_metric_extractor".to_string()));
-        assert_eq!(founder.gap_rule_specs.len(), 2);
+        assert_eq!(founder.min_similarity, Some(0.38));
+        assert_eq!(founder.gap_rule_specs.len(), 7);
+        assert_eq!(founder.gap_check_rules.len(), 7);
 
         let policy = reg
             .get_domain("policy_legislative")
@@ -1984,5 +1986,118 @@ mod tests {
         assert!(built.evidence_items[0]
             .matched_terms
             .contains(&"margin".to_string()));
+    }
+
+    #[test]
+    fn test_founder_dataroom_aliases_gap_rules_and_direct_lookup_precision(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::scenario::guards::ScenarioNamespaceGuard;
+        use crate::scenario::pipeline::ScenarioGapCheck;
+
+        let reg = ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")?;
+        let founder = reg
+            .get_domain("founder_dataroom")
+            .ok_or("founder_dataroom pack must exist")?;
+
+        assert_eq!(founder.min_similarity, Some(0.38));
+        assert_eq!(founder.gap_rule_specs.len(), 7);
+        assert_eq!(founder.gap_check_rules.len(), 7);
+        for spec in &founder.gap_rule_specs {
+            assert!(
+                founder.gap_check_rules.contains(&spec.id),
+                "gap_check_rules missing spec id {}",
+                spec.id
+            );
+        }
+
+        // Verify every non-fallback alias matches a real domain in config/unified.json
+        let unified_raw = std::fs::read_to_string("config/unified.json")?;
+        let unified_json: serde_json::Value = serde_json::from_str(&unified_raw)?;
+        let mut unified_domains = std::collections::HashSet::new();
+        if let Some(taxonomy) = unified_json
+            .get("domain_taxonomy")
+            .and_then(|v| v.as_array())
+        {
+            for entry in taxonomy {
+                if let Some(d) = entry.get("domain").and_then(|v| v.as_str()) {
+                    unified_domains.insert(d.to_string());
+                }
+            }
+        }
+        for alias in &founder.document_domain_aliases {
+            if alias != "general" {
+                assert!(
+                    unified_domains.contains(alias),
+                    "alias '{alias}' must exist in config/unified.json domain_taxonomy"
+                );
+            }
+        }
+
+        // Previously vetoed startup domains pass namespace guard; unrelated consumer domains stay isolated
+        let mut permitted = vec![founder.rag_namespace.clone()];
+        permitted.extend(founder.document_domain_aliases.iter().cloned());
+        for allowed in [
+            "software",
+            "ai-ml",
+            "accounting-tax",
+            "sales-revops",
+            "cybersecurity",
+            "hr-recruiting",
+            "biotech",
+        ] {
+            assert!(
+                ScenarioNamespaceGuard::is_chunk_permitted(Some(allowed), None, &permitted),
+                "expected startup dataroom domain '{allowed}' to be permitted"
+            );
+        }
+        for excluded in ["gaming", "hospitality-culinary", "travel", "nutrition"] {
+            assert!(
+                !ScenarioNamespaceGuard::is_chunk_permitted(Some(excluded), None, &permitted),
+                "expected consumer domain '{excluded}' to remain isolated"
+            );
+        }
+
+        // Direct lookup with period ("What is Q3 ARR?") must not falsely spam all 7 rules
+        let (ok_direct, direct_gaps) = ScenarioGapCheck::evaluate_contextual(
+            "What is Q3 ARR?",
+            founder,
+            None,
+            &[],
+            QueryComplexity::DirectLookup,
+        );
+        assert!(
+            ok_direct && direct_gaps.is_empty(),
+            "expected 0 gap findings on 'What is Q3 ARR?', got: {direct_gaps:?}"
+        );
+
+        // Compact FY26 phrasing satisfies reporting_period_check cleanly
+        let (ok_fy26, fy26_gaps) = ScenarioGapCheck::evaluate_contextual(
+            "FY26 ARR was $4.2M",
+            founder,
+            None,
+            &[],
+            QueryComplexity::DirectLookup,
+        );
+        assert!(
+            ok_fy26 && fy26_gaps.is_empty(),
+            "expected 0 gap findings on 'FY26 ARR was $4.2M', got: {fy26_gaps:?}"
+        );
+
+        // Diligence question missing period and unit economics surfaces only relevant gaps
+        let (ok_diligence, diligence_gaps) = ScenarioGapCheck::evaluate_contextual(
+            "Evaluate our investor deck unit economics and retention.",
+            founder,
+            None,
+            &[],
+            QueryComplexity::StandardAnalysis,
+        );
+        assert!(!ok_diligence);
+        let ids: Vec<&str> = diligence_gaps.iter().map(|g| g.rule_id.as_str()).collect();
+        assert!(ids.contains(&"kpi_completeness"));
+        assert!(ids.contains(&"reporting_period_check"));
+        assert!(ids.contains(&"unit_economics_check"));
+        assert!(ids.contains(&"customer_concentration_check"));
+        assert!(!ids.contains(&"cap_table_consistency"));
+        Ok(())
     }
 }

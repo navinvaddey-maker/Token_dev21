@@ -2174,7 +2174,7 @@ async function runTestSuite() {
             'Suite 15 (M1): Failed extraction during importFilesToFolder does not leave orphaned file in dirHandle'
         );
 
-        // (c) API.localRagRetrieve receives ['.pdf', '.docx'] (never .txt/.md) when Tier 3 Companion is online
+        // (c) API.localRagRetrieve receives canonical 8-extension filter when Tier 3 Companion is online
         const origLocalRagRetrieve = win.API.localRagRetrieve;
         let capturedCompanionReq = null;
         win.API.localRagRetrieve = async (req) => {
@@ -2191,15 +2191,13 @@ async function runTestSuite() {
         });
         win.RagWorkspace.localConnected = false;
         win.API.localRagRetrieve = origLocalRagRetrieve;
+        const expectedOwnExts = ['.pdf', '.docx', '.csv', '.tsv', '.xlsx', '.pptx', '.txt', '.md'];
         assert(
             capturedCompanionReq !== null &&
             Array.isArray(capturedCompanionReq.file_extensions) &&
-            capturedCompanionReq.file_extensions.length === 2 &&
-            capturedCompanionReq.file_extensions.includes('.pdf') &&
-            capturedCompanionReq.file_extensions.includes('.docx') &&
-            !capturedCompanionReq.file_extensions.includes('.txt') &&
-            !capturedCompanionReq.file_extensions.includes('.md'),
-            'Suite 15 (H1): Tier 3 Desktop Companion receives strict [".pdf", ".docx"] filter'
+            capturedCompanionReq.file_extensions.length === expectedOwnExts.length &&
+            expectedOwnExts.every(ext => capturedCompanionReq.file_extensions.includes(ext)),
+            'Suite 15 (H1): Tier 3 Desktop Companion receives canonical 8-extension filter'
         );
 
         // (d) Read-only OS folder hides ✕ file delete buttons
@@ -4708,6 +4706,279 @@ async function runTestSuite() {
         win.State.role = prevRole;
         win.State.businessType = prevBusinessType;
         win.updateUserBar();
+    }
+
+    // =========================================================================
+    // Suite 21: Browser Vault Multi-Format Parity & Security Caps (Fix 6B)
+    // =========================================================================
+    console.log('\n--- Suite 21: Browser Vault Multi-Format & Security Caps ---');
+    {
+        const vault = win.OryxLocalVault;
+        const requiredExts = ['.pdf', '.docx', '.csv', '.tsv', '.xlsx', '.pptx', '.txt', '.md'];
+        const hasAllExts = Boolean(vault) &&
+            requiredExts.every(ext => Array.isArray(vault.SUPPORTED_EXTENSIONS) && vault.SUPPORTED_EXTENSIONS.includes(ext));
+
+        const userRagAccept = doc.getElementById('user-rag-file-input')?.getAttribute('accept') || '';
+        const localRagAccept = doc.getElementById('local-rag-file-input')?.getAttribute('accept') || '';
+        const compressAccept = doc.getElementById('file-input')?.getAttribute('accept') || '';
+        const acceptValid = requiredExts.every(ext => userRagAccept.includes(ext) && localRagAccept.includes(ext)) &&
+            compressAccept === '.pdf,.txt,.md';
+
+        assert(
+            hasAllExts && acceptValid,
+            'Suite 21.1: OryxLocalVault.SUPPORTED_EXTENSIONS & RAG upload inputs support all 8 formats while #file-input remains untouched'
+        );
+
+        // 21.2 CSV & TSV RFC-4180 extraction
+        const csvPayload = new TextEncoder().encode(
+            '\uFEFFMetric,Note,Value\r\n"ARR, Q3","Line 1\nLine ""2"" | pipe",$4.2M\r\n'
+        );
+        const csvPages = await vault._extractPagesByExtension('.csv', csvPayload.buffer, 'founder_kpis.csv');
+        const csvText = csvPages[0]?.text || '';
+        assert(
+            csvPages.length === 1 &&
+            csvText.startsWith('# Table: founder_kpis.csv\n| Metric | Note | Value |\n| --- | --- | --- |') &&
+            csvText.includes('| ARR, Q3 | Line 1 Line "2" \\| pipe | $4.2M |'),
+            'Suite 21.2: CSV parser strips BOM, handles quoted commas/newlines/escaped-quotes/pipes, and formats Markdown table'
+        );
+
+        const tsvPayload = new TextEncoder().encode('Period\tARR\nQ3 2026\t$4.2M\n');
+        const tsvPages = await vault._extractPagesByExtension('.tsv', tsvPayload.buffer, 'metrics.tsv');
+        assert(
+            tsvPages.length === 1 &&
+            tsvPages[0].text.includes('# Table: metrics.tsv') &&
+            tsvPages[0].text.includes('| Q3 2026 | $4.2M |'),
+            'Suite 21.2b: TSV parser emits # Table heading and Markdown pipe rows'
+        );
+
+        // Helper: Build valid uncompressed (method=0) ZIP archive in pure JS for JSDOM tests
+        const makeStoredZip = (entries) => {
+            const te = new TextEncoder();
+            const fileRecords = [];
+            let offset = 0;
+
+            for (const entry of entries) {
+                const nameBytes = te.encode(entry.name);
+                const data = entry.data instanceof Uint8Array ? entry.data : te.encode(entry.data);
+                const lh = new Uint8Array(30 + nameBytes.length);
+                const lv = new DataView(lh.buffer);
+                lv.setUint32(0, 0x04034b50, true);
+                lv.setUint16(4, 20, true);
+                lv.setUint16(8, 0, true); // stored
+                lv.setUint32(18, data.length, true);
+                lv.setUint32(22, data.length, true);
+                lv.setUint16(26, nameBytes.length, true);
+                lh.set(nameBytes, 30);
+
+                fileRecords.push({ nameBytes, data, lh, offset });
+                offset += lh.length + data.length;
+            }
+
+            const cdParts = [];
+            let cdSize = 0;
+            for (const rec of fileRecords) {
+                const ch = new Uint8Array(46 + rec.nameBytes.length);
+                const cv = new DataView(ch.buffer);
+                cv.setUint32(0, 0x02014b50, true);
+                cv.setUint16(4, 20, true);
+                cv.setUint16(6, 20, true);
+                cv.setUint16(10, 0, true);
+                cv.setUint32(20, rec.data.length, true);
+                cv.setUint32(24, rec.data.length, true);
+                cv.setUint16(28, rec.nameBytes.length, true);
+                cv.setUint32(42, rec.offset, true);
+                ch.set(rec.nameBytes, 46);
+                cdParts.push(ch);
+                cdSize += ch.length;
+            }
+
+            const eocd = new Uint8Array(22);
+            const ev = new DataView(eocd.buffer);
+            ev.setUint32(0, 0x06054b50, true);
+            ev.setUint16(8, fileRecords.length, true);
+            ev.setUint16(10, fileRecords.length, true);
+            ev.setUint32(12, cdSize, true);
+            ev.setUint32(16, offset, true);
+
+            const out = new Uint8Array(offset + cdSize + 22);
+            let pos = 0;
+            for (const rec of fileRecords) {
+                out.set(rec.lh, pos);
+                pos += rec.lh.length;
+                out.set(rec.data, pos);
+                pos += rec.data.length;
+            }
+            for (const ch of cdParts) {
+                out.set(ch, pos);
+                pos += ch.length;
+            }
+            out.set(eocd, pos);
+            return out;
+        };
+
+        // 21.3 Multi-sheet XLSX with sharedStrings (<rPh> filtered), sparse columns (A1, C1), inlineStr, empty boolean, dup sheet & external rel
+        const xlsxBytes = makeStoredZip([
+            {
+                name: 'xl/sharedStrings.xml',
+                data: '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+                    '<si><t>Metric</t><rPh sb="0" eb="1"><t>PhoneticNoise</t></rPh></si>' +
+                    '<si><t>Q3 ARR</t></si>' +
+                    '<si><t>Note</t></si>' +
+                    '</sst>'
+            },
+            {
+                name: 'xl/workbook.xml',
+                data: '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+                    '<sheets>' +
+                    '<sheet name="P&amp;L" sheetId="1" r:id="rId1"/>' +
+                    '<sheet name="P&amp;L Duplicate" sheetId="2" r:id="rId1"/>' +
+                    '<sheet name="Cap Table" sheetId="3" r:id="rId2"/>' +
+                    '<sheet name="External" sheetId="4" r:id="rIdExt"/>' +
+                    '</sheets></workbook>'
+            },
+            {
+                name: 'xl/_rels/workbook.xml.rels',
+                data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+                    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet2.xml"/>' +
+                    '<Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://evil.example.com" TargetMode="External"/>' +
+                    '</Relationships>'
+            },
+            {
+                name: 'xl/worksheets/sheet1.xml',
+                data: '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' +
+                    '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>2</v></c></row>' +
+                    '<row r="2"><c r="A2" t="s"><v>1</v></c><c r="C2" t="inlineStr"><is><t>Audited</t><rPh sb="0" eb="1"><t>Ignored</t></rPh></is></c></row>' +
+                    '<row r="3"><c r="A3" t="n"><v>4200000</v></c><c r="B3" t="b"/><c r="C3" t="b"><v>1</v></c></row>' +
+                    '</sheetData></worksheet>'
+            },
+            {
+                name: 'xl/worksheets/sheet2.xml',
+                data: '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' +
+                    '<row r="1"><c r="A1" t="inlineStr"><is><t>Valuation Cap</t></is></c></row>' +
+                    '<row r="2"><c r="A2" t="inlineStr"><is><t>$15M</t></is></c></row>' +
+                    '</sheetData></worksheet>'
+            }
+        ]);
+
+        const xlsxPages = await vault.extractXlsxPages(xlsxBytes.buffer);
+        assert(
+            xlsxPages.length === 2 &&
+            xlsxPages[0].text.startsWith('# Sheet: P&L') &&
+            !xlsxPages[0].text.includes('PhoneticNoise') &&
+            !xlsxPages[0].text.includes('Ignored') &&
+            xlsxPages[0].text.includes('| Metric |  | Note |') &&
+            xlsxPages[0].text.includes('| Q3 ARR |  | Audited |') &&
+            xlsxPages[0].text.includes('| 4200000 |  | TRUE |') &&
+            xlsxPages[1].text.startsWith('# Sheet: Cap Table') &&
+            xlsxPages[1].text.includes('| $15M |'),
+            'Suite 21.3: XLSX extracts named sheets in order, filters <rPh>, preserves sparse columns, and deduplicates sheet targets'
+        );
+
+        // 21.4 PPTX numeric slide ordering (1, 2, 10), title, <a:tbl> table, and notesSlides/ notes
+        const slideXml = (title, body) =>
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+            `<p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>${title}</a:t></a:r></a:p></p:txBody></p:sp>` +
+            `<p:sp><p:txBody><a:p><a:r><a:t>${body}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`;
+        const slide1TableXml =
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+            '<p:cSld><p:spTree>' +
+            '<p:sp><p:nvSpPr><p:nvPr><p:ph type="ctrTitle"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Q3 KPIs</a:t></a:r></a:p></p:txBody></p:sp>' +
+            '<p:graphicFrame><a:tbl>' +
+            '<a:tr><a:tc><a:txBody><a:p><a:r><a:t>KPI</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>Value</a:t></a:r></a:p></a:txBody></a:tc></a:tr>' +
+            '<a:tr><a:tc><a:txBody><a:p><a:r><a:t>ARR</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>$4.2M</a:t></a:r></a:p></a:txBody></a:tc></a:tr>' +
+            '</a:tbl></p:graphicFrame>' +
+            '</p:spTree></p:cSld></p:sld>';
+        const pptxBytes = makeStoredZip([
+            { name: 'ppt/slides/slide10.xml', data: slideXml('Slide Ten', 'Exit $100M') },
+            { name: 'ppt/slides/slide2.xml', data: slideXml('Runway', '18 months') },
+            { name: 'ppt/slides/slide1.xml', data: slide1TableXml },
+            {
+                name: 'ppt/slides/_rels/slide1.xml.rels',
+                data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>' +
+                    '</Relationships>'
+            },
+            {
+                name: 'ppt/notesSlides/notesSlide1.xml',
+                data: '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Board approved Q3 baseline.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>'
+            }
+        ]);
+
+        const pptxPages = await vault.extractPptxPages(pptxBytes.buffer);
+        assert(
+            pptxPages.length === 3 &&
+            pptxPages[0].page_number === 1 &&
+            pptxPages[1].page_number === 2 &&
+            pptxPages[2].page_number === 10 &&
+            pptxPages[0].text.includes('# Slide 1: Q3 KPIs') &&
+            pptxPages[0].text.includes('| ARR | $4.2M |') &&
+            pptxPages[0].text.includes('Notes: Board approved Q3 baseline.'),
+            'Suite 21.4: PPTX sorts slides numerically (1, 2, 10) and extracts title, <a:tbl> rows, and speaker notes'
+        );
+
+        // 21.5 Security caps: <!ENTITY, UTF-16 BOM, ../ traversal, empty PK\x05\x06, and NUL-byte CSV rejected
+        const expectsReject = async (fn) => {
+            try {
+                await fn();
+                return false;
+            } catch (_err) {
+                return true;
+            }
+        };
+
+        const dtdXlsx = makeStoredZip([
+            { name: 'xl/worksheets/sheet1.xml', data: '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "y">]><worksheet/>' }
+        ]);
+        const utf16Xlsx = makeStoredZip([
+            { name: 'xl/worksheets/sheet1.xml', data: new Uint8Array([0xff, 0xfe, 0x3c, 0x00]) }
+        ]);
+        const traversalXlsx = makeStoredZip([
+            { name: '../evil.xml', data: '<x/>' },
+            { name: 'xl/worksheets/sheet1.xml', data: '<worksheet/>' }
+        ]);
+        const emptyZip = new Uint8Array([0x50, 0x4b, 0x05, 0x06, ...new Array(18).fill(0)]);
+        const nulCsv = new Uint8Array([65, 82, 82, 0, 10]);
+
+        const secRejected = await Promise.all([
+            expectsReject(() => vault.extractXlsxPages(dtdXlsx.buffer)),
+            expectsReject(() => vault.extractXlsxPages(utf16Xlsx.buffer)),
+            expectsReject(() => vault.extractXlsxPages(traversalXlsx.buffer)),
+            expectsReject(() => vault.extractXlsxPages(emptyZip.buffer)),
+            expectsReject(() => vault.extractCsvOrTsvPages(nulCsv.buffer, ',', 'bad.csv'))
+        ]);
+
+        assert(
+            secRejected.every(Boolean),
+            'Suite 21.5: Browser Vault rejects <!ENTITY/<!DOCTYPE, UTF-16 BOM, ../ traversal, PK\\x05\\x06 empty ZIP, and NUL-byte CSV'
+        );
+
+        // 21.6 Cloud upload guard accepts .xlsx/.pptx/.csv and rejects .exe
+        const origRagUpload = win.API.ragUpload;
+        const origLoadDocs = win.RagWorkspace.loadDocuments;
+        const uploadedNames = [];
+        win.API.ragUpload = async (file) => {
+            uploadedNames.push(file.name);
+            return { document_id: 'doc-1', status: 'processing' };
+        };
+        win.RagWorkspace.loadDocuments = async () => {};
+        try {
+            await win.RagWorkspace.uploadPdf({ name: 'financials.xlsx' });
+            await win.RagWorkspace.uploadPdf({ name: 'pitch.pptx' });
+            await win.RagWorkspace.uploadPdf({ name: 'kpis.csv' });
+            await win.RagWorkspace.uploadPdf({ name: 'malware.exe' });
+        } finally {
+            win.API.ragUpload = origRagUpload;
+            win.RagWorkspace.loadDocuments = origLoadDocs;
+        }
+        assert(
+            uploadedNames.length === 3 &&
+            uploadedNames.includes('financials.xlsx') &&
+            uploadedNames.includes('pitch.pptx') &&
+            uploadedNames.includes('kpis.csv') &&
+            !uploadedNames.includes('malware.exe'),
+            'Suite 21.6: RagWorkspace.uploadPdf accepts .xlsx/.pptx/.csv and rejects .exe'
+        );
     }
 
     // Final Summary

@@ -658,14 +658,14 @@
                                         style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
                                         <strong style="font-size:0.76rem;color:var(--text-muted);">Cloud Knowledge
                                             Base</strong>
-                                        <input type="file" id="user-rag-file-input" accept=".pdf"
+                                        <input type="file" id="user-rag-file-input" accept=".pdf,.docx,.csv,.tsv,.xlsx,.pptx,.txt,.md"
                                             class="visually-hidden">
                                         <button type="button" id="user-rag-upload-btn" class="copy-btn"
                                             style="padding:0.25rem 0.65rem;font-size:0.74rem;min-block-size:1.85rem;">+
-                                            Upload PDF</button>
+                                            Upload File</button>
                                     </div>
                                     <div id="user-rag-docs-list">
-                                        <div class="rag-empty-note">Sign in to upload &amp; manage your own PDFs.</div>
+                                        <div class="rag-empty-note">Sign in to upload &amp; manage your own documents (PDF, DOCX, CSV, TSV, XLSX, PPTX, TXT, MD).</div>
                                     </div>
                                 </div>
 
@@ -715,7 +715,7 @@
                                     </div>
 
                                     <div id="local-rag-connected-controls" class="local-folder-connected" style="display:none;">
-                                        <input type="file" id="local-rag-file-input" multiple accept=".pdf,.docx,.txt,.md" class="visually-hidden">
+                                        <input type="file" id="local-rag-file-input" multiple accept=".pdf,.docx,.csv,.tsv,.xlsx,.pptx,.txt,.md" class="visually-hidden">
                                         <input type="file" id="local-rag-dir-input" webkitdirectory multiple class="visually-hidden">
                                         <div class="local-folder-actions local-folder-actions-wrap">
                                             <button type="button" id="local-rag-add-files-btn" class="copy-btn"
@@ -1183,7 +1183,7 @@
                 <h2 id="privacy-modal-title" class="tc-headline" style="font-size: 1.15rem; margin: 0;">Local-First Privacy &amp; On-Device Folder</h2>
                 <button type="button" class="btn-ghost" data-action="closePrivacyLocalModal" aria-label="Close Local Privacy Info">✕</button>
             </div>
-            <p class="privacy-modal-lead">Keep sensitive Legal, Finance, and Healthcare documents 100% on your device across Windows, macOS, iOS, and Android. Raw <code>.pdf</code>, <code>.docx</code>, <code>.txt</code>, and <code>.md</code> files never leave your browser or device storage.</p>
+            <p class="privacy-modal-lead">Keep sensitive Legal, Finance, and Healthcare documents 100% on your device across Windows, macOS, iOS, and Android. Raw <code>.pdf</code>, <code>.docx</code>, <code>.csv</code>, <code>.tsv</code>, <code>.xlsx</code>, <code>.pptx</code>, <code>.txt</code>, and <code>.md</code> files never leave your browser or device storage.</p>
             <div class="privacy-status-row">
                 <span class="privacy-status-label" id="privacy-local-status-label">On-Device Vault Posture</span>
                 <span id="privacy-local-status-pill" class="rag-status-pill status-processing">checking</span>
@@ -1222,7 +1222,7 @@
                 </div>
                 <div class="privacy-step-card">
                     <strong>2. Zero File Upload</strong>
-                    <span>PDF, DOCX, TXT, and MD are parsed locally; only top-k snippets assemble prompts.</span>
+                    <span>PDF, DOCX, CSV, TSV, XLSX, PPTX, TXT, and MD are parsed locally; only top-k snippets assemble prompts.</span>
                 </div>
                 <div class="privacy-step-card">
                     <strong>3. Verify AI Replies</strong>
@@ -1266,9 +1266,9 @@
 
     <script src="oryx_dom_utils.js?v=20261203-oryx4"></script>
     <script src="mock_api.js?v=20261203-oryx4"></script>
-    <script src="local_vault.js?v=20261204-ask3"></script>
-    <script src="rag_workspace.js?v=20261204-ask3"></script>
-    <script src="app.js?v=20261212-skin2"></script>
+    <script src="local_vault.js?v=20261219-multiformat1"></script>
+    <script src="rag_workspace.js?v=20261219-multiformat1"></script>
+    <script src="app.js?v=20261219-multiformat1"></script>
 </body>
 
 </html>
