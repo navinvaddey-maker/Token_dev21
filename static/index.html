@@ -664,6 +664,24 @@
                                             style="padding:0.25rem 0.65rem;font-size:0.74rem;min-block-size:1.85rem;">+
                                             Upload File</button>
                                     </div>
+                                    <div id="rag-collections-bar" style="display:flex;flex-direction:column;gap:0.4rem;">
+                                        <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+                                            <label for="rag-collection-select" class="visually-hidden">Collection filter</label>
+                                            <select id="rag-collection-select" data-change="selectRagCollection" aria-label="RAG Collection"
+                                                style="flex:1;min-width:0;font-size:0.74rem;padding:0.25rem 0.45rem;border-radius:var(--radius-sm,6px);border:1px solid var(--border-color);background:var(--input-bg,var(--surface-bg));color:var(--body-text);">
+                                                <option value="">All Documents</option>
+                                            </select>
+                                            <button type="button" id="rag-create-collection-btn" class="btn-ghost"
+                                                data-action="createRagCollection" style="padding:0.22rem 0.5rem;font-size:0.72rem;min-block-size:1.7rem;">+ Collection</button>
+                                            <button type="button" id="rag-delete-collection-btn" class="btn-ghost"
+                                                data-action="deleteRagCollection" disabled style="padding:0.22rem 0.5rem;font-size:0.72rem;min-block-size:1.7rem;">Delete</button>
+                                        </div>
+                                        <label for="rag-include-superseded-toggle"
+                                            style="display:flex;align-items:center;gap:0.4rem;font-size:0.72rem;color:var(--text-muted);cursor:pointer;user-select:none;">
+                                            <input type="checkbox" id="rag-include-superseded-toggle" data-change="toggleIncludeSuperseded">
+                                            <span>Include superseded versions (diff)</span>
+                                        </label>
+                                    </div>
                                     <div id="user-rag-docs-list">
                                         <div class="rag-empty-note">Sign in to upload &amp; manage your own documents (PDF, DOCX, CSV, TSV, XLSX, PPTX, TXT, MD).</div>
                                     </div>
@@ -1265,10 +1283,10 @@
     </dialog>
 
     <script src="oryx_dom_utils.js?v=20261203-oryx4"></script>
-    <script src="mock_api.js?v=20261203-oryx4"></script>
-    <script src="local_vault.js?v=20261219-multiformat1"></script>
-    <script src="rag_workspace.js?v=20261219-multiformat1"></script>
-    <script src="app.js?v=20261219-multiformat1"></script>
+    <script src="mock_api.js?v=20261219-collections1"></script>
+    <script src="local_vault.js?v=20261219-collections1"></script>
+    <script src="rag_workspace.js?v=20261219-collections1"></script>
+    <script src="app.js?v=20261219-collections1"></script>
 </body>
 
 </html>

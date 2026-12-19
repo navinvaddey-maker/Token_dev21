@@ -292,6 +292,7 @@ async fn slice_1_hybrid_precision_acronyms_and_paraphrase() {
                     document_ids: None,
                     top_k: TOP_K,
                     min_similarity: 0.05,
+                    ..Default::default()
                 },
                 None,
             )
@@ -405,6 +406,7 @@ async fn slice_2_multiturn_coreference_retrieval() {
                 document_ids: None,
                 top_k: TOP_K,
                 min_similarity: 0.05,
+                ..Default::default()
             },
             None,
         )
@@ -613,6 +615,7 @@ async fn slice_4_bitemporal_supersession_exclusion() {
                 document_ids: None,
                 top_k: TOP_K,
                 min_similarity: 0.05,
+                ..Default::default()
             },
             None,
         )
@@ -725,6 +728,7 @@ async fn slice_5_abstention_negative_queries() {
                     document_ids: None,
                     top_k: TOP_K,
                     min_similarity: 0.42,
+                    ..Default::default()
                 },
                 None,
                 &dense_filter,
@@ -1065,6 +1069,7 @@ async fn slice_7_founder_dataroom_end_to_end_diligence() {
             detail_level: None,
             document_ids: None,
             continuation: None,
+            include_superseded: false,
         })
         .await
         .expect("founder_dataroom preset ScenarioModeRouter execution");
@@ -1140,6 +1145,7 @@ async fn slice_7_founder_dataroom_end_to_end_diligence() {
                 detail_level: None,
                 document_ids: None,
                 continuation: None,
+                include_superseded: false,
             })
             .await
             .expect("founder_dataroom eval query");
@@ -1257,6 +1263,7 @@ async fn slice_7_founder_dataroom_end_to_end_diligence() {
             detail_level: None,
             document_ids: None,
             continuation: None,
+            include_superseded: false,
         })
         .await
         .expect("founder_dataroom abstention query");

@@ -1334,10 +1334,14 @@ impl RagStore {
             .await
     }
 
-    /// Retrieve chunks matching query using SQLite FTS5 BM25 lexical search scoped to `tenant_id`.
+    /// Retrieve chunks matching query using SQLite FTS5 BM25 lexical search scoped to
+    /// `(tenant_id, user_id)`, excluding superseded documents.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on database failure.
+    ///
+    /// # Panics
+    /// Never.
     pub async fn search_fts_scoped(
         &self,
         tenant_id: &str,
@@ -1345,6 +1349,37 @@ impl RagStore {
         user_id: &str,
         document_ids: Option<&[String]>,
         limit: usize,
+    ) -> Result<Vec<SearchResult>, sqlx::Error> {
+        self.search_fts_scoped_with_lifecycle(
+            tenant_id,
+            query_text,
+            user_id,
+            document_ids,
+            limit,
+            false,
+        )
+        .await
+    }
+
+    /// Retrieve chunks matching query using SQLite FTS5 BM25 lexical search scoped to
+    /// `(tenant_id, user_id)` with configurable superseded-document lifecycle filtering.
+    ///
+    /// // ARCH: ARCHITECTURE.md §3.2 — Excludes superseded documents unless `include_superseded` is
+    /// // `true`, preserving `(tenant_id, user_id, status = 'ready')` isolation on both branches.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on database failure or invalid lifecycle alias.
+    ///
+    /// # Panics
+    /// Never.
+    pub async fn search_fts_scoped_with_lifecycle(
+        &self,
+        tenant_id: &str,
+        query_text: &str,
+        user_id: &str,
+        document_ids: Option<&[String]>,
+        limit: usize,
+        include_superseded: bool,
     ) -> Result<Vec<SearchResult>, sqlx::Error> {
         if let Some(doc_ids) = document_ids {
             if doc_ids.is_empty() {
@@ -1355,8 +1390,13 @@ impl RagStore {
         let Some(match_expr) = FtsQueryBuilder::build_bm25_match_expr(query_text) else {
             return Ok(vec![]);
         };
-        let active_clause =
-            DocumentLifecycleFilter::active_only_sql_clause("d").map_err(sqlx::Error::Protocol)?;
+        let lifecycle_clause = if include_superseded {
+            String::new()
+        } else {
+            let active_clause = DocumentLifecycleFilter::active_only_sql_clause("d")
+                .map_err(sqlx::Error::Protocol)?;
+            format!(" AND {active_clause}")
+        };
 
         let clamped_limit = limit.clamp(1, 200);
         let limit_i64 = i64::try_from(clamped_limit).unwrap_or(200);
@@ -1376,7 +1416,7 @@ impl RagStore {
                      FROM rag_chunks_fts f
                      JOIN rag_chunks c ON f.chunk_id = c.id
                      JOIN rag_documents d ON c.document_id = d.id
-                     WHERE d.user_id = $1 AND d.tenant_id = $2 AND d.status = 'ready' AND {active_clause}
+                     WHERE d.user_id = $1 AND d.tenant_id = $2 AND d.status = 'ready'{lifecycle_clause}
                        AND d.id IN ({in_clause}) AND rag_chunks_fts MATCH $3
                      ORDER BY bm25(rag_chunks_fts) ASC
                      LIMIT $4"
@@ -1415,7 +1455,7 @@ impl RagStore {
                  FROM rag_chunks_fts f
                  JOIN rag_chunks c ON f.chunk_id = c.id
                  JOIN rag_documents d ON c.document_id = d.id
-                 WHERE d.user_id = $1 AND d.tenant_id = $2 AND d.status = 'ready' AND {active_clause}
+                 WHERE d.user_id = $1 AND d.tenant_id = $2 AND d.status = 'ready'{lifecycle_clause}
                    AND rag_chunks_fts MATCH $3
                  ORDER BY bm25(rag_chunks_fts) ASC
                  LIMIT $4"
@@ -1572,7 +1612,7 @@ impl RagStore {
 
     /// Hybrid (dense + BM25, RRF) search scoped to `(tenant_id, user_id)` and filtered on the
     /// dense side by `(embedding_model, model_version)`, applying separate `dense_filter` and
-    /// `sparse_filter` predicates and returning channel provenance + raw dense cosine scores.
+    /// `sparse_filter` predicates and excluding superseded documents.
     ///
     /// # Errors
     /// Returns `sqlx::Error` on database failure.
@@ -1598,6 +1638,52 @@ impl RagStore {
         FDense: Fn(&SearchResult) -> bool + Sync,
         FSparse: Fn(&SearchResult) -> bool + Sync,
     {
+        self.search_hybrid_split_filtered_scoped_for_model_with_lifecycle(
+            tenant_id,
+            query_text,
+            query_embedding,
+            user_id,
+            document_ids,
+            top_k,
+            min_similarity,
+            embedding_model,
+            model_version,
+            false,
+            dense_filter,
+            sparse_filter,
+        )
+        .await
+    }
+
+    /// Hybrid (dense + BM25, RRF) search scoped to `(tenant_id, user_id)` and filtered on the
+    /// dense side by `(embedding_model, model_version)`, with configurable `include_superseded`
+    /// lifecycle filtering on both dense and FTS5 channels.
+    ///
+    /// # Errors
+    /// Returns `sqlx::Error` on database failure.
+    ///
+    /// # Panics
+    /// Never.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_hybrid_split_filtered_scoped_for_model_with_lifecycle<FDense, FSparse>(
+        &self,
+        tenant_id: &str,
+        query_text: &str,
+        query_embedding: &[f32],
+        user_id: &str,
+        document_ids: Option<&[String]>,
+        top_k: usize,
+        min_similarity: f32,
+        embedding_model: &str,
+        model_version: &str,
+        include_superseded: bool,
+        dense_filter: &FDense,
+        sparse_filter: &FSparse,
+    ) -> Result<Vec<DetailedSearchResult>, sqlx::Error>
+    where
+        FDense: Fn(&SearchResult) -> bool + Sync,
+        FSparse: Fn(&SearchResult) -> bool + Sync,
+    {
         /// Sparse over-fetch multiplier when a filter is active.
         const SPARSE_FILTER_OVERFETCH: usize = 10;
         self.hybrid_inner_scoped_detailed(
@@ -1611,6 +1697,7 @@ impl RagStore {
             top_k.saturating_mul(SPARSE_FILTER_OVERFETCH),
             embedding_model,
             model_version,
+            include_superseded,
             dense_filter,
             sparse_filter,
         )
@@ -1685,6 +1772,7 @@ impl RagStore {
                 sparse_fetch_limit,
                 DEFAULT_EMBEDDING_MODEL,
                 DEFAULT_MODEL_VERSION,
+                false,
                 filter,
                 filter,
             )
@@ -1707,6 +1795,7 @@ impl RagStore {
         sparse_fetch_limit: usize,
         embedding_model: &str,
         model_version: &str,
+        include_superseded: bool,
         dense_filter: &FDense,
         sparse_filter: &FSparse,
     ) -> Result<Vec<DetailedSearchResult>, sqlx::Error>
@@ -1715,7 +1804,7 @@ impl RagStore {
         FSparse: Fn(&SearchResult) -> bool + Sync,
     {
         let dense_results = self
-            .search_filtered_scoped_for_model(
+            .search_filtered_scoped_for_model_with_lifecycle(
                 tenant_id,
                 query_embedding,
                 user_id,
@@ -1724,18 +1813,20 @@ impl RagStore {
                 min_similarity,
                 embedding_model,
                 model_version,
+                include_superseded,
                 dense_filter,
             )
             .await?;
         // UNVERIFIED/pre-existing: sparse errors are downgraded to "no sparse hits" here and in
         // search_fts (FTS table may be absent on old DBs). Left unchanged in P0; dense errors propagate.
         let sparse_results: Vec<SearchResult> = self
-            .search_fts_scoped(
+            .search_fts_scoped_with_lifecycle(
                 tenant_id,
                 query_text,
                 user_id,
                 document_ids,
                 sparse_fetch_limit,
+                include_superseded,
             )
             .await
             .unwrap_or_default()
@@ -3098,5 +3189,154 @@ mod tests {
             .expect("chunked fts search");
         assert_eq!(fts.len(), 1);
         assert_eq!(fts[0].chunk.document_id, "big_doc_last");
+    }
+
+    #[tokio::test]
+    async fn test_include_superseded_returns_both_versions_across_dense_and_fts_scoped(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        let store = RagStore::new(pool);
+        let now = chrono::Utc::now();
+
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, email, tenant_id) VALUES ('u_diff', 'u_diff', 'x', 'diff@t.local', 't_diff'), ('u_other', 'u_other', 'x', 'other@t.local', 't_diff')",
+        )
+        .execute(&store.pool())
+        .await?;
+
+        let mut vec_unit = vec![0.0_f32; EMBEDDING_DIM];
+        vec_unit[0] = 1.0;
+
+        for (doc_id, uid, tid, filename, superseding) in [
+            ("doc_v1", "u_diff", "t_diff", "msa_v1.pdf", None::<&str>),
+            ("doc_v2", "u_diff", "t_diff", "msa_v2.pdf", Some("doc_v1")),
+            (
+                "doc_other_tenant",
+                "u_diff",
+                "t_other",
+                "msa_other_tenant.pdf",
+                None,
+            ),
+            (
+                "doc_other_user",
+                "u_other",
+                "t_diff",
+                "msa_other_user.pdf",
+                None,
+            ),
+        ] {
+            let doc = RagDocument {
+                id: doc_id.to_string(),
+                user_id: uid.to_string(),
+                filename: filename.to_string(),
+                domain: Some("legal_docs".to_string()),
+                content_hash: format!("h_{doc_id}"),
+                page_count: Some(1),
+                chunk_count: Some(1),
+                status: DocumentStatus::Ready,
+                created_at: now,
+                updated_at: now,
+                collection_id: None,
+                effective_date: None,
+                version_label: None,
+                supersedes_document_id: superseding.map(str::to_string),
+            };
+            store.insert_document_with_tenant(&doc, tid).await?;
+            let content = match doc_id {
+                "doc_v1" => "Liability cap in Master Services Agreement v1 is $2M.",
+                "doc_v2" => "Liability cap in Master Services Agreement v2 is $5M.",
+                _ => "Liability cap in cross-tenant Master Services Agreement is $99M.",
+            };
+            store
+                .insert_chunks(&[RagChunk {
+                    id: format!("c_{doc_id}"),
+                    document_id: doc_id.to_string(),
+                    chunk_index: 0,
+                    content: content.to_string(),
+                    embedding: Some(vec_unit.clone()),
+                    metadata: Some(ChunkMetadata {
+                        page_number: Some(1),
+                        section_title: Some("Liability".to_string()),
+                        source_reliability: Some(SourceReliability::Primary),
+                        verification_status: Some(VerificationStatus::Verified),
+                        ..Default::default()
+                    }),
+                    token_count: Some(12),
+                    created_at: now,
+                    embedding_model: DEFAULT_EMBEDDING_MODEL.to_string(),
+                    model_version: DEFAULT_MODEL_VERSION.to_string(),
+                }])
+                .await?;
+        }
+
+        // Default (include_superseded = false): returns only active v2 on both dense and FTS5
+        let active_only = store
+            .search_hybrid_split_filtered_scoped_for_model_with_lifecycle(
+                "t_diff",
+                "Liability cap Master Services Agreement",
+                &vec_unit,
+                "u_diff",
+                None,
+                10,
+                0.2,
+                DEFAULT_EMBEDDING_MODEL,
+                DEFAULT_MODEL_VERSION,
+                false,
+                &|_| true,
+                &|_| true,
+            )
+            .await?;
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].result.chunk.document_id, "doc_v2");
+
+        // Version-diff mode (include_superseded = true): returns both v1 and v2, still scoped strictly
+        let with_superseded_hybrid = store
+            .search_hybrid_split_filtered_scoped_for_model_with_lifecycle(
+                "t_diff",
+                "Liability cap Master Services Agreement",
+                &vec_unit,
+                "u_diff",
+                None,
+                10,
+                0.2,
+                DEFAULT_EMBEDDING_MODEL,
+                DEFAULT_MODEL_VERSION,
+                true,
+                &|_| true,
+                &|_| true,
+            )
+            .await?;
+        let hybrid_ids: Vec<&str> = with_superseded_hybrid
+            .iter()
+            .map(|d| d.result.chunk.document_id.as_str())
+            .collect();
+        assert_eq!(hybrid_ids.len(), 2);
+        assert!(hybrid_ids.contains(&"doc_v1"));
+        assert!(hybrid_ids.contains(&"doc_v2"));
+        assert!(!hybrid_ids.contains(&"doc_other_tenant"));
+        assert!(!hybrid_ids.contains(&"doc_other_user"));
+
+        let fts_with_superseded = store
+            .search_fts_scoped_with_lifecycle(
+                "t_diff",
+                "Liability cap Master Services Agreement",
+                "u_diff",
+                None,
+                10,
+                true,
+            )
+            .await?;
+        let fts_ids: Vec<&str> = fts_with_superseded
+            .iter()
+            .map(|r| r.chunk.document_id.as_str())
+            .collect();
+        assert_eq!(fts_ids.len(), 2);
+        assert!(fts_ids.contains(&"doc_v1"));
+        assert!(fts_ids.contains(&"doc_v2"));
+        Ok(())
     }
 }

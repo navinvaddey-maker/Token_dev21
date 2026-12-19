@@ -4981,6 +4981,110 @@ async function runTestSuite() {
         );
     }
 
+    // =========================================================================
+    // Suite 22: Collections UI & include_superseded Version-Diff Toggle (Fix 7)
+    // =========================================================================
+    console.log('\n--- Suite 22: Collections UI & include_superseded Controls ---');
+    {
+        const colSelect = doc.getElementById('rag-collection-select');
+        const colCreateBtn = doc.getElementById('rag-create-collection-btn');
+        const colDeleteBtn = doc.getElementById('rag-delete-collection-btn');
+        const supersededToggle = doc.getElementById('rag-include-superseded-toggle');
+
+        assert(
+            Boolean(colSelect && colCreateBtn && colDeleteBtn && supersededToggle) &&
+            colDeleteBtn.disabled === true &&
+            colSelect.value === '' &&
+            supersededToggle.checked === false,
+            'Suite 22.1: #rag-collection-select, collection buttons, and #rag-include-superseded-toggle exist with safe defaults'
+        );
+
+        const prevToken22 = win.State.token;
+        const origListCols = win.API.ragListCollections;
+        const origListDocs = win.API.ragList;
+        try {
+            win.State.token = 'suite22-token';
+            win.API.ragListCollections = async () => ([
+                { id: 'col-series-a', name: 'Series A Data Room' },
+                { id: 'col-xss', name: '<script>alert(1)</script>' },
+            ]);
+            win.API.ragList = async () => ([
+                {
+                    id: 'doc-1',
+                    filename: 'pitch_deck_q3.pdf',
+                    domain: 'software',
+                    status: 'ready',
+                    page_count: 12,
+                    chunk_count: 24,
+                    collection_id: 'col-series-a',
+                },
+                {
+                    id: 'doc-2',
+                    filename: 'general_memo.pdf',
+                    domain: 'business',
+                    status: 'ready',
+                    page_count: 4,
+                    chunk_count: 6,
+                    collection_id: null,
+                },
+            ]);
+
+            await win.RagWorkspace.loadDocuments();
+            const optionValues = Array.from(colSelect.options).map(o => o.value);
+            const optionLabels = Array.from(colSelect.options).map(o => o.textContent);
+            assert(
+                optionValues.includes('col-series-a') &&
+                optionLabels.includes('Series A Data Room') &&
+                optionLabels.includes('<script>alert(1)</script>') &&
+                colSelect.querySelectorAll('script').length === 0,
+                'Suite 22.2: Collections populate #rag-collection-select safely using textContent'
+            );
+
+            // Select collection and enable include_superseded in Cloud mode
+            colSelect.value = 'col-series-a';
+            colSelect.dispatchEvent(new win.Event('change', { bubbles: true }));
+            supersededToggle.checked = true;
+            supersededToggle.dispatchEvent(new win.Event('change', { bubbles: true }));
+
+            const visibleAfterFilter = doc.querySelectorAll('#user-rag-docs-list .rag-doc-item').length;
+            win.RagWorkspace.setDataSource('cloud');
+            const cloudPayload = await win.buildScenarioAskPayload({
+                appMode: 'Scenario',
+                domainVal: 'founder_dataroom',
+                question: 'Audit Q3 ARR changes across versions',
+                mode: 'balanced',
+            });
+
+            assert(
+                visibleAfterFilter === 1 &&
+                colDeleteBtn.disabled === false &&
+                cloudPayload.collection_id === 'col-series-a' &&
+                cloudPayload.include_superseded === true,
+                'Suite 22.3: Cloud payload forwards collection_id & include_superseded=true and filters visible docs'
+            );
+
+            // Switch to Own Data mode -> payload must omit both collection_id and include_superseded
+            win.RagWorkspace.setDataSource('own');
+            const ownPayload = await win.buildScenarioAskPayload({
+                appMode: 'Scenario',
+                domainVal: 'founder_dataroom',
+                question: 'Local check',
+                mode: 'balanced',
+                skipLocalRetrieve: true,
+            });
+            assert(
+                !Object.prototype.hasOwnProperty.call(ownPayload, 'collection_id') &&
+                !Object.prototype.hasOwnProperty.call(ownPayload, 'include_superseded'),
+                'Suite 22.4: Own Data payload strictly omits collection_id and include_superseded'
+            );
+        } finally {
+            win.API.ragListCollections = origListCols;
+            win.API.ragList = origListDocs;
+            win.State.token = prevToken22;
+            await win.RagWorkspace.handleLogout();
+        }
+    }
+
     // Final Summary
     console.log('\n======================================================');
     console.log(` Results: ${passed} PASSED | ${failed} FAILED`);

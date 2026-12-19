@@ -335,6 +335,7 @@ pub(crate) async fn rag_search(
         document_ids: doc_ids,
         top_k: params.top_k.unwrap_or(5).clamp(1, 20),
         min_similarity: 0.25,
+        include_superseded: false,
     };
 
     let retriever = crate::rag::retriever::DocumentRetriever::new((*state.rag_store).clone());

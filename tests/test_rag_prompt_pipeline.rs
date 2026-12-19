@@ -252,6 +252,7 @@ async fn test_2_retrieval_dedup_diversity_comparison_and_sibling_expansion() {
                 document_ids: None,
                 top_k: 4,
                 min_similarity: 0.1,
+                ..Default::default()
             },
             None,
         )
@@ -928,6 +929,7 @@ async fn test_10_near_duplicate_prior_objective_suppressed_in_scenario_and_regul
             detail_level: None,
             document_ids: None,
             continuation: Some(&dup_cont),
+            include_superseded: false,
         })
         .await
         .expect("scenario duplicate cont");
@@ -954,6 +956,7 @@ async fn test_10_near_duplicate_prior_objective_suppressed_in_scenario_and_regul
             detail_level: None,
             document_ids: None,
             continuation: Some(&dup_cont),
+            include_superseded: false,
         })
         .await
         .expect("regular duplicate cont");
@@ -988,6 +991,7 @@ async fn test_10_near_duplicate_prior_objective_suppressed_in_scenario_and_regul
             detail_level: None,
             document_ids: None,
             continuation: Some(&distinct_cont),
+            include_superseded: false,
         })
         .await
         .expect("regular distinct cont");
@@ -1112,6 +1116,7 @@ async fn test_11_multi_section_single_pdf_retrieval_cloud_and_local() {
             detail_level: None,
             document_ids: None,
             continuation: None,
+            include_superseded: false,
         })
         .await
         .expect("cloud multi-section retrieval");

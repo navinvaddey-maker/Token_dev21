@@ -241,13 +241,16 @@ pub struct DetailedSearchResult {
 }
 
 /// Parameters for a RAG retrieval query.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalQuery {
     pub query_text: String,
     pub user_id: String,
     pub document_ids: Option<Vec<String>>,
     pub top_k: usize,
     pub min_similarity: f32,
+    /// When `true`, includes superseded document versions alongside active ones (for version-diff queries).
+    #[serde(default)]
+    pub include_superseded: bool,
 }
 
 impl Default for RetrievalQuery {
@@ -258,6 +261,7 @@ impl Default for RetrievalQuery {
             document_ids: None,
             top_k: 5,
             min_similarity: 0.3,
+            include_superseded: false,
         }
     }
 }

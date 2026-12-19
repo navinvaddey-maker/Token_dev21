@@ -62,6 +62,10 @@ pub struct ScenarioAskRequest {
     /// `turn_count`, overwriting `objective`, or mutating the persisted `PromptStateLedger`.
     #[serde(default, alias = "readonly_ledger")]
     pub preserve_turn: Option<bool>,
+    /// When `true` (Cloud mode only), includes superseded document versions alongside active ones
+    /// so cross-version differences can be surfaced in a single audit query.
+    #[serde(default)]
+    pub include_superseded: Option<bool>,
 }
 
 /// Returns the available scenario domains and styles via `GET /api/scenario/registry`.
@@ -264,6 +268,12 @@ fn validate_scenario_ask_request(req: &ScenarioAskRequest) -> Result<(), AppErro
         .trim()
         .eq_ignore_ascii_case("own");
 
+    if is_own && req.include_superseded == Some(true) {
+        return Err(AppError::Validation(
+            "include_superseded cannot be true when data_source is 'own'".into(),
+        ));
+    }
+
     if let Some(ref cid) = req.collection_id {
         if is_own {
             return Err(AppError::Validation(
@@ -386,6 +396,7 @@ pub(crate) async fn scenario_ask(
                 detail_level: req.detail_level.as_deref(),
                 document_ids: effective_doc_ids.as_deref(),
                 continuation: prepared_ledger.continuation_ctx.as_ref(),
+                include_superseded: req.include_superseded.unwrap_or(false),
             },
             crate::scenario::ScenarioAskOptions {
                 hide_sources,
@@ -758,6 +769,7 @@ mod tests {
             exclude_evidence: None,
             curated_chunks: None,
             preserve_turn: None,
+            include_superseded: None,
         }
     }
 
@@ -1168,5 +1180,22 @@ mod tests {
             count_after, count_before,
             "preserve_turn miss must never allocate or persist a new prompt_ledgers row"
         );
+    }
+
+    #[test]
+    fn test_validate_scenario_ask_rejects_include_superseded_for_own_data() {
+        let mut cloud_req = base_req(None);
+        cloud_req.include_superseded = Some(true);
+        assert!(validate_scenario_ask_request(&cloud_req).is_ok());
+
+        let mut own_false_req = base_req(None);
+        own_false_req.data_source = Some("own".to_string());
+        own_false_req.include_superseded = Some(false);
+        assert!(validate_scenario_ask_request(&own_false_req).is_ok());
+
+        let mut own_true_req = base_req(None);
+        own_true_req.data_source = Some("own".to_string());
+        own_true_req.include_superseded = Some(true);
+        assert!(validate_scenario_ask_request(&own_true_req).is_err());
     }
 }

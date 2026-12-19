@@ -3,6 +3,9 @@
 
 const RagWorkspace = {
     docs: [],
+    collections: [],
+    selectedCollectionId: '',
+    includeSuperseded: false,
     selectedDocIds: new Set(),
     selectedLocalFiles: new Set(),
     pollTimer: null,
@@ -122,7 +125,13 @@ const RagWorkspace = {
      */
     async handleLogout() {
         this.docs = [];
+        this.collections = [];
+        this.selectedCollectionId = '';
+        this.includeSuperseded = false;
         this.selectedDocIds.clear();
+        this.renderCollections();
+        const supersededEl = document.getElementById('rag-include-superseded-toggle');
+        if (supersededEl) supersededEl.checked = false;
         this.selectedLocalFiles.clear();
         this.localConnected = false;
         this.localHealth = null;
@@ -637,17 +646,137 @@ const RagWorkspace = {
         }).catch(err => showToast('Copy failed: ' + (err?.message || 'Clipboard unavailable'), 'error'));
     },
 
+    async loadCollections() {
+        if (typeof State === 'undefined' || !State.token) {
+            this.collections = [];
+            this.selectedCollectionId = '';
+            this.renderCollections();
+            return;
+        }
+        try {
+            const cols = await API.ragListCollections();
+            this.collections = Array.isArray(cols) ? cols : [];
+            if (this.selectedCollectionId && !this.collections.some(c => c.id === this.selectedCollectionId)) {
+                this.selectedCollectionId = '';
+            }
+            this.renderCollections();
+        } catch (err) {
+            console.warn('[RagWorkspace] Could not load collections:', err);
+        }
+    },
+
+    renderCollections() {
+        const selectEl = document.getElementById('rag-collection-select');
+        const deleteBtn = document.getElementById('rag-delete-collection-btn');
+        if (selectEl) {
+            selectEl.innerHTML = '';
+            const allOpt = document.createElement('option');
+            allOpt.value = '';
+            allOpt.textContent = 'All Documents';
+            selectEl.appendChild(allOpt);
+            for (const col of this.collections) {
+                const opt = document.createElement('option');
+                opt.value = String(col.id || '');
+                opt.textContent = String(col.name || col.id || 'Collection');
+                if (opt.value === this.selectedCollectionId) {
+                    opt.selected = true;
+                }
+                selectEl.appendChild(opt);
+            }
+            selectEl.value = this.selectedCollectionId || '';
+        }
+        if (deleteBtn) {
+            deleteBtn.disabled = !this.selectedCollectionId;
+        }
+    },
+
+    selectCollection(collectionId) {
+        this.selectedCollectionId = String(collectionId || '').trim();
+        this.renderCollections();
+        this.renderDocuments();
+    },
+
+    setIncludeSuperseded(enabled) {
+        this.includeSuperseded = Boolean(enabled);
+    },
+
+    getSelectedCollectionId() {
+        return this.selectedCollectionId ? this.selectedCollectionId : null;
+    },
+
+    getIncludeSuperseded() {
+        return Boolean(this.includeSuperseded);
+    },
+
+    async createCollection() {
+        if (typeof State === 'undefined' || !State.token) {
+            showToast('Please sign in to create a Data Room collection.', 'error');
+            if (typeof openAuthModal === 'function') openAuthModal();
+            return;
+        }
+        const rawName = typeof window !== 'undefined' && typeof window.prompt === 'function'
+            ? window.prompt('Collection name (e.g. Series A Data Room):')
+            : '';
+        const trimmed = String(rawName || '').trim();
+        if (!trimmed) return;
+        try {
+            const created = await API.ragCreateCollection(trimmed);
+            await this.loadCollections();
+            if (created && created.id) {
+                this.selectedCollectionId = created.id;
+                this.renderCollections();
+                this.renderDocuments();
+            }
+            showToast(`Collection "${trimmed}" created.`, 'success');
+        } catch (err) {
+            showToast(err?.message || 'Failed to create collection', 'error');
+        }
+    },
+
+    async deleteSelectedCollection() {
+        if (!this.selectedCollectionId) return;
+        if (typeof State === 'undefined' || !State.token) return;
+        const deletingId = this.selectedCollectionId;
+        try {
+            await API.ragDeleteCollection(deletingId);
+            this.selectedCollectionId = '';
+            await this.loadCollections();
+            await this.loadDocuments();
+            showToast('Collection deleted.', 'success');
+        } catch (err) {
+            showToast(err?.message || 'Failed to delete collection', 'error');
+        }
+    },
+
+    async assignDocCollection(docId, collectionId) {
+        if (!docId || typeof State === 'undefined' || !State.token) return;
+        const nextCol = String(collectionId || '').trim() || null;
+        try {
+            await API.ragUpdateDocumentMetadata(docId, { collection_id: nextCol });
+            const targetDoc = this.docs.find(d => d.id === docId);
+            if (targetDoc) targetDoc.collection_id = nextCol;
+            this.renderDocuments();
+            showToast(nextCol ? 'Document assigned to collection.' : 'Document removed from collection.', 'success');
+        } catch (err) {
+            showToast(err?.message || 'Failed to update document collection', 'error');
+            this.renderDocuments();
+        }
+    },
+
     async loadDocuments() {
         const listEl = document.getElementById('user-rag-docs-list');
         if (!listEl) return;
 
         if (!State.token) {
-            listEl.innerHTML = '<div class="rag-empty-note">Sign in to upload &amp; manage your own PDFs.</div>';
+            this.collections = [];
+            this.selectedCollectionId = '';
+            this.renderCollections();
+            listEl.innerHTML = '<div class="rag-empty-note">Sign in to upload &amp; manage your own documents.</div>';
             return;
         }
 
         try {
-            const docs = await API.ragList();
+            const [docs] = await Promise.all([API.ragList(), this.loadCollections()]);
             this.docs = Array.isArray(docs) ? docs : [];
             this.renderDocuments();
 
@@ -670,13 +799,25 @@ const RagWorkspace = {
         const listEl = document.getElementById('user-rag-docs-list');
         if (!listEl) return;
 
-        if (this.docs.length === 0) {
-            listEl.innerHTML = '<div class="rag-empty-note">No PDFs uploaded yet. Upload a PDF to ground your prompts and answers.</div>';
+        const visibleDocs = this.selectedCollectionId
+            ? this.docs.filter(d => d.collection_id === this.selectedCollectionId)
+            : this.docs;
+
+        if (visibleDocs.length === 0) {
+            const note = document.createElement('div');
+            note.className = 'rag-empty-note';
+            note.textContent = this.selectedCollectionId
+                ? 'No documents assigned to this collection yet.'
+                : 'No documents uploaded yet. Upload a file to ground your prompts and answers.';
+            listEl.innerHTML = '';
+            listEl.appendChild(note);
             return;
         }
 
+        const colNamesById = new Map(this.collections.map(c => [c.id, c.name || c.id]));
+
         listEl.innerHTML = '';
-        this.docs.forEach(doc => {
+        visibleDocs.forEach(doc => {
             const item = document.createElement('div');
             item.className = 'rag-doc-item';
 
@@ -701,10 +842,40 @@ const RagWorkspace = {
             sub.className = 'rag-doc-sub';
             const pages = doc.page_count != null ? `${doc.page_count}p` : '-';
             const chunks = doc.chunk_count != null ? `${doc.chunk_count} chunks` : '-';
-            sub.textContent = `${doc.domain || 'general'} · ${pages} · ${chunks}`;
+            const colLabel = doc.collection_id && colNamesById.has(doc.collection_id)
+                ? ` · ${colNamesById.get(doc.collection_id)}`
+                : '';
+            const verLabel = doc.version_label ? ` · ${doc.version_label}` : '';
+            sub.textContent = `${doc.domain || 'general'} · ${pages} · ${chunks}${colLabel}${verLabel}`;
 
             meta.appendChild(title);
             meta.appendChild(sub);
+
+            if (this.collections.length > 0) {
+                const colSelect = document.createElement('select');
+                colSelect.className = 'rag-doc-collection-select';
+                colSelect.setAttribute('aria-label', `Assign collection for ${doc.filename || 'document'}`);
+                colSelect.setAttribute('data-change', 'assignDocCollection');
+                colSelect.setAttribute('data-arg', String(doc.id || ''));
+                colSelect.style.cssText = 'font-size:0.68rem;max-width:7.5rem;padding:0.12rem 0.25rem;margin-top:0.2rem;border-radius:4px;border:1px solid var(--border-color);background:var(--surface-bg);color:var(--body-text);';
+
+                const noneOpt = document.createElement('option');
+                noneOpt.value = '';
+                noneOpt.textContent = 'No collection';
+                colSelect.appendChild(noneOpt);
+                for (const col of this.collections) {
+                    const opt = document.createElement('option');
+                    opt.value = String(col.id || '');
+                    opt.textContent = String(col.name || col.id || 'Collection');
+                    if (doc.collection_id && opt.value === doc.collection_id) {
+                        opt.selected = true;
+                    }
+                    colSelect.appendChild(opt);
+                }
+                colSelect.value = doc.collection_id || '';
+                colSelect.addEventListener('click', (e) => e.stopPropagation());
+                meta.appendChild(colSelect);
+            }
 
             const status = document.createElement('span');
             status.className = `rag-status-pill status-${doc.status || 'processing'}`;

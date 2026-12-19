@@ -717,6 +717,32 @@ const API = {
         return this.call(`/api/rag/documents/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
 
+    async ragListCollections() {
+        return this.call('/api/rag/collections');
+    },
+
+    async ragCreateCollection(name, defaultDomain = null) {
+        const payload = { name: String(name || '').trim() };
+        if (defaultDomain && String(defaultDomain).trim()) {
+            payload.default_domain = String(defaultDomain).trim();
+        }
+        return this.call('/api/rag/collections', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        });
+    },
+
+    async ragDeleteCollection(id) {
+        return this.call(`/api/rag/collections/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    async ragUpdateDocumentMetadata(docId, patch) {
+        return this.call(`/api/rag/documents/${encodeURIComponent(docId)}/metadata`, {
+            method: 'PATCH',
+            body: JSON.stringify(patch || {}),
+        });
+    },
+
     async localRagHealth(timeoutMs = 2000) {
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;

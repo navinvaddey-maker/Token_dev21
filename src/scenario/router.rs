@@ -153,6 +153,8 @@ pub struct ScenarioAskInput<'a> {
     pub document_ids: Option<&'a [String]>,
     /// Optional multi-turn `PromptStateLedger` continuation context.
     pub continuation: Option<&'a ScenarioContinuationContext>,
+    /// When `true` (Cloud mode only), includes superseded document versions alongside active ones.
+    pub include_superseded: bool,
 }
 
 impl std::fmt::Debug for ScenarioAskInput<'_> {
@@ -167,6 +169,7 @@ impl std::fmt::Debug for ScenarioAskInput<'_> {
             .field("compression_mode", &self.compression_mode)
             .field("detail_level", &self.detail_level)
             .field("document_ids", &self.document_ids)
+            .field("include_superseded", &self.include_superseded)
             .finish_non_exhaustive()
     }
 }
@@ -337,6 +340,7 @@ impl ScenarioModeRouter {
             detail_level,
             document_ids: None,
             continuation: None,
+            include_superseded: false,
         })
         .await
     }
@@ -383,6 +387,7 @@ impl ScenarioModeRouter {
             detail_level,
             document_ids,
             continuation,
+            include_superseded,
         } = input;
 
         info!("ScenarioModeRouter processing request: mode='{}', domain={:?}, style={:?}, geography={:?}", app_mode, domain_key, style_key, geography);
@@ -519,6 +524,7 @@ impl ScenarioModeRouter {
                                     min_sim,
                                     &permitted_ns,
                                     neural_active,
+                                    include_superseded,
                                 )
                                 .await?;
                                 (
@@ -590,6 +596,7 @@ impl ScenarioModeRouter {
                                 min_sim,
                                 permitted_ns,
                                 neural_active,
+                                include_superseded,
                             )
                             .await
                             {
@@ -897,6 +904,7 @@ impl ScenarioModeRouter {
                                     0.20,
                                     &permitted_ns,
                                     neural_active,
+                                    include_superseded,
                                 )
                                 .await?;
                                 (chunks, permitted_ns, Some(semantic_scores))
@@ -1265,6 +1273,7 @@ async fn retrieve_cloud_chunks(
     min_similarity: f32,
     permitted_ns: &[String],
     neural_active: bool,
+    include_superseded: bool,
 ) -> Result<(Vec<crate::types::RagChunk>, Vec<Option<f32>>), String> {
     let query = RetrievalQuery {
         query_text: question.to_string(),
@@ -1272,6 +1281,7 @@ async fn retrieve_cloud_chunks(
         document_ids: document_ids.map(<[String]>::to_vec),
         top_k,
         min_similarity,
+        include_superseded,
     };
 
     let dense_filter = |res: &crate::rag::types::SearchResult| {
@@ -1717,6 +1727,18 @@ fn prepare_own_local_chunks(
     if local_chunks.is_empty() {
         return local_chunks;
     }
+    // FIX: G-OwnDocCap — Relax per-doc cap when all Own Data chunks originate from a single
+    // file (matching Cloud retrieval in retriever.rs) while capping multi-doc results at 5/doc.
+    let distinct_docs: std::collections::HashSet<&str> = local_chunks
+        .iter()
+        .filter_map(|c| c.metadata.as_ref().map(|m| m.source_file.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let max_per_doc = if distinct_docs.len() <= 1 {
+        None
+    } else {
+        Some(5)
+    };
     let indexed: Vec<(usize, crate::types::RagChunk)> =
         local_chunks.into_iter().enumerate().collect();
     let deduped: Vec<crate::types::RagChunk> = OryxTextChunker::deduplicate_and_diversify(
@@ -1724,7 +1746,7 @@ fn prepare_own_local_chunks(
         10,
         0.78,
         0.25,
-        Some(5),
+        max_per_doc,
         |(_, c)| c.content.as_str(),
         |(_, c)| c.metadata.as_ref().map_or("", |m| m.source_file.as_str()),
         |(idx, c)| {
@@ -2177,6 +2199,7 @@ mod tests {
                 detail_level: None,
                 document_ids: Some(&filter_ids),
                 continuation: None,
+                include_superseded: false,
             })
             .await
             .expect("scenario ask with document_ids");
@@ -2200,6 +2223,7 @@ mod tests {
                 detail_level: None,
                 document_ids: Some(&filter_ids),
                 continuation: None,
+                include_superseded: false,
             })
             .await
             .expect("regular ask with document_ids");
@@ -2290,6 +2314,7 @@ mod tests {
                     detail_level: None,
                     document_ids: None,
                     continuation: None,
+                    include_superseded: false,
                 },
                 ScenarioAskOptions {
                     hide_sources: false,
@@ -2334,6 +2359,7 @@ mod tests {
                     detail_level: None,
                     document_ids: None,
                     continuation: None,
+                    include_superseded: false,
                 },
                 ScenarioAskOptions {
                     hide_sources: false,
@@ -2375,6 +2401,7 @@ mod tests {
                     detail_level: None,
                     document_ids: None,
                     continuation: None,
+                    include_superseded: false,
                 },
                 ScenarioAskOptions {
                     hide_sources: true,
@@ -2431,6 +2458,7 @@ mod tests {
                     detail_level: None,
                     document_ids: None,
                     continuation: None,
+                    include_superseded: false,
                 },
                 ScenarioAskOptions {
                     hide_sources: true,
@@ -2488,6 +2516,7 @@ mod tests {
                     detail_level: None,
                     document_ids: None,
                     continuation: None,
+                    include_superseded: false,
                 },
                 ScenarioAskOptions {
                     hide_sources: false,
@@ -2656,6 +2685,7 @@ mod tests {
                 detail_level: None,
                 document_ids: None,
                 continuation: None,
+                include_superseded: false,
             })
             .await
             .expect("regular deep blueprint");
@@ -2940,6 +2970,7 @@ mod tests {
                 detail_level: None,
                 document_ids: None,
                 continuation: None,
+                include_superseded: false,
             })
             .await
             .expect("multi-hop scenario ask");
@@ -3147,6 +3178,7 @@ mod tests {
                 detail_level: None,
                 document_ids: None,
                 continuation: Some(&continuation),
+                include_superseded: false,
             })
             .await
             .expect("scenario followup with continuation");
@@ -3156,5 +3188,69 @@ mod tests {
             resp.output_text
         );
         assert!(resp.output_text.contains("What is its cap?"));
+    }
+
+    #[test]
+    fn test_prepare_own_local_chunks_relaxes_cap_for_single_doc() {
+        use crate::types::{ChunkMetadata, RagChunk};
+
+        let make_chunk = |file: &str, idx: i64, topic: &str| RagChunk {
+            domain_tag: "finance".to_string(),
+            content: format!("Quarterly metric snapshot {idx} for {topic} valuation and ARR."),
+            metadata: Some(ChunkMetadata {
+                source_file: file.to_string(),
+                page_number: Some(u32::try_from(idx + 1).unwrap_or(1)),
+                section_title: Some(format!("Slide {}", idx + 1)),
+                similarity_score: Some(0.9 - (idx as f32) * 0.01),
+                ..Default::default()
+            }),
+        };
+
+        // 1. Single local PPTX/PDF with 7 distinct relevant slides preserves > 5 chunks
+        let single_doc_chunks: Vec<RagChunk> = (0..7)
+            .map(|i| {
+                make_chunk(
+                    "single_deck.pptx",
+                    i,
+                    match i {
+                        0 => "Q1 revenue",
+                        1 => "Q2 gross margin",
+                        2 => "Q3 burn rate",
+                        3 => "Q4 cash runway",
+                        4 => "enterprise retention",
+                        5 => "SAFE valuation cap",
+                        _ => "board governance",
+                    },
+                )
+            })
+            .collect();
+        let single_out = prepare_own_local_chunks(
+            "Summarize ARR, valuation, and quarterly metric snapshots",
+            single_doc_chunks,
+        );
+        assert_eq!(
+            single_out.len(),
+            7,
+            "single local doc must relax max_per_doc=None and retain > 5 chunks"
+        );
+
+        // 2. Multi-doc corpus still enforces per-doc cap of 5
+        let mut multi_doc_chunks: Vec<RagChunk> = (0..7)
+            .map(|i| make_chunk("deck_a.pptx", i, &format!("deck alpha segment {i}")))
+            .collect();
+        multi_doc_chunks
+            .extend((0..3).map(|i| make_chunk("model_b.xlsx", i, &format!("model beta row {i}"))));
+        let multi_out = prepare_own_local_chunks(
+            "Summarize quarterly metric valuation and ARR",
+            multi_doc_chunks,
+        );
+        let deck_a_count = multi_out
+            .iter()
+            .filter(|c| c.metadata.as_ref().map(|m| m.source_file.as_str()) == Some("deck_a.pptx"))
+            .count();
+        assert!(
+            deck_a_count <= 5,
+            "multi-doc Own Data must still cap deck_a.pptx at <= 5 chunks (got {deck_a_count})"
+        );
     }
 }

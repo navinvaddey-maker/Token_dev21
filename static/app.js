@@ -5105,6 +5105,8 @@ function initStudioDeclarativeEvents() {
         openAuthModal: () => openAuthModal(),
         loadStats: () => loadStats(),
         setInsightsModel: (arg) => setInsightsModel(arg),
+        createRagCollection: () => RagWorkspace.createCollection(),
+        deleteRagCollection: () => RagWorkspace.deleteSelectedCollection(),
     };
 
     document.addEventListener('click', (e) => {
@@ -5133,6 +5135,9 @@ function initStudioDeclarativeEvents() {
         else if (act === 'syncOutcomePresetFromControls') syncOutcomePresetFromControls();
         else if (act === 'resumeSavedLedger') resumeSavedLedger();
         else if (act === 'setDataSource') RagWorkspace.setDataSource(el.value);
+        else if (act === 'selectRagCollection') RagWorkspace.selectCollection(el.value);
+        else if (act === 'toggleIncludeSuperseded') RagWorkspace.setIncludeSuperseded(Boolean(el.checked));
+        else if (act === 'assignDocCollection') RagWorkspace.assignDocCollection(el.getAttribute('data-arg'), el.value);
         else if (act === 'handleScenarioModeChange') handleScenarioModeChange(el.value);
         else if (act === 'handleDomainChange') handleDomainChange(el.value);
         else if (act === 'toggleScenarioEvidenceCard') toggleScenarioEvidenceCard(el.getAttribute('data-arg'), Boolean(el.checked));
@@ -5995,10 +6000,21 @@ async function buildScenarioAskPayload({ appMode, domainVal, styleVal, geoVal, q
         data_source: dataSource,
     };
 
-    if (dataSource === 'cloud' && typeof RagWorkspace !== 'undefined' && typeof RagWorkspace.getSelectedDocIds === 'function') {
-        const selectedDocIds = RagWorkspace.getSelectedDocIds();
-        if (Array.isArray(selectedDocIds) && selectedDocIds.length > 0) {
-            payload.document_ids = selectedDocIds;
+    if (dataSource === 'cloud' && typeof RagWorkspace !== 'undefined') {
+        if (typeof RagWorkspace.getSelectedDocIds === 'function') {
+            const selectedDocIds = RagWorkspace.getSelectedDocIds();
+            if (Array.isArray(selectedDocIds) && selectedDocIds.length > 0) {
+                payload.document_ids = selectedDocIds;
+            }
+        }
+        if (typeof RagWorkspace.getSelectedCollectionId === 'function') {
+            const selectedCollectionId = RagWorkspace.getSelectedCollectionId();
+            if (selectedCollectionId) {
+                payload.collection_id = selectedCollectionId;
+            }
+        }
+        if (typeof RagWorkspace.getIncludeSuperseded === 'function' && RagWorkspace.getIncludeSuperseded()) {
+            payload.include_superseded = true;
         }
     }
 

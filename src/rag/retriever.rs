@@ -218,7 +218,7 @@ impl DocumentRetriever {
             for (subq, vec) in subqueries.iter().zip(vectors) {
                 let sub_hits = match self
                     .store
-                    .search_hybrid_split_filtered_scoped_for_model(
+                    .search_hybrid_split_filtered_scoped_for_model_with_lifecycle(
                         tenant_id,
                         subq,
                         &vec,
@@ -228,6 +228,7 @@ impl DocumentRetriever {
                         query.min_similarity,
                         active_model,
                         active_version,
+                        query.include_superseded,
                         dense_filter,
                         sparse_filter,
                     )
@@ -305,7 +306,7 @@ impl DocumentRetriever {
             // Perform hybrid cosine similarity + BM25 search in database with split pre-truncation filtering
             match self
                 .store
-                .search_hybrid_split_filtered_scoped_for_model(
+                .search_hybrid_split_filtered_scoped_for_model_with_lifecycle(
                     tenant_id,
                     &query.query_text,
                     &query_vector,
@@ -315,6 +316,7 @@ impl DocumentRetriever {
                     query.min_similarity,
                     active_model,
                     active_version,
+                    query.include_superseded,
                     dense_filter,
                     sparse_filter,
                 )
@@ -613,6 +615,7 @@ mod tests {
                     document_ids: None,
                     top_k: 2,
                     min_similarity: 0.1,
+                    ..Default::default()
                 },
                 None,
             )
@@ -737,6 +740,7 @@ mod tests {
                     document_ids: Some(doc_filter),
                     top_k: 6,
                     min_similarity: 0.01,
+                    ..Default::default()
                 },
                 None,
                 &|r| r.chunk.chunk_index % 2 == 0,
@@ -844,6 +848,7 @@ mod tests {
                     document_ids: None,
                     top_k: 3,
                     min_similarity: 0.05,
+                    ..Default::default()
                 },
                 None,
             )
@@ -865,6 +870,7 @@ mod tests {
                     document_ids: None,
                     top_k: 3,
                     min_similarity: 0.05,
+                    ..Default::default()
                 },
                 None,
             )
@@ -890,6 +896,7 @@ mod tests {
                     document_ids: None,
                     top_k: 1,
                     min_similarity: 0.01,
+                    ..Default::default()
                 },
                 None,
             )
@@ -906,6 +913,7 @@ mod tests {
                     document_ids: None,
                     top_k: 1,
                     min_similarity: 0.01,
+                    ..Default::default()
                 },
                 None,
             )

@@ -114,6 +114,7 @@ async fn run_one(
         document_ids: None,
         top_k: TOP_K,
         min_similarity: min_sim,
+        ..Default::default()
     };
     let filter = |r: &SearchResult| {
         ScenarioNamespaceGuard::is_chunk_permitted(
@@ -988,6 +989,7 @@ async fn eval_cloud_document_ids(
             document_ids: Some(vec![target_doc_id.to_string()]),
             top_k: TOP_K,
             min_similarity: 0.15,
+            ..Default::default()
         };
         let res = retriever
             .retrieve_filtered_scoped(tenant_id, &q, None, &|_: &SearchResult| true)
@@ -1026,6 +1028,7 @@ async fn eval_cloud_document_ids(
                 document_ids: Some(vec!["doc-processing-trap".to_string()]),
                 top_k: TOP_K,
                 min_similarity: 0.0,
+                ..Default::default()
             },
             None,
             &|_: &SearchResult| true,
@@ -1048,6 +1051,7 @@ async fn eval_cloud_document_ids(
                 document_ids: Some(vec![]),
                 top_k: TOP_K,
                 min_similarity: 0.0,
+                ..Default::default()
             },
             None,
             &|_: &SearchResult| true,
@@ -1074,6 +1078,7 @@ async fn eval_cloud_document_ids(
                 document_ids: Some(vec!["doc-other-tenant-legal".to_string()]),
                 top_k: TOP_K,
                 min_similarity: 0.0,
+                ..Default::default()
             },
             None,
         )
@@ -1096,6 +1101,7 @@ async fn eval_cloud_document_ids(
                 document_ids: Some(vec!["doc-cloud-sentinel".to_string()]),
                 top_k: TOP_K,
                 min_similarity: 0.0,
+                ..Default::default()
             },
             None,
         )
@@ -1118,6 +1124,7 @@ async fn eval_cloud_document_ids(
                 document_ids: None,
                 top_k: TOP_K,
                 min_similarity: 0.45,
+                ..Default::default()
             },
             None,
         )
@@ -1138,6 +1145,7 @@ async fn eval_cloud_document_ids(
                 document_ids: None,
                 top_k: TOP_K,
                 min_similarity: 0.45,
+                ..Default::default()
             },
             None,
         )
