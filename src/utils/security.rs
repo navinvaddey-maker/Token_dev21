@@ -134,13 +134,18 @@ impl OryxSecuritySanitizer {
 
     /// Normalizes HTML entities, preserves line breaks and Markdown/table row structure (collapsing
     /// horizontal whitespace per line and capping blank runs at 2 blank lines), trims outer
-    /// whitespace, and escapes `&`, `<`, `>` to block XML fence breakouts while keeping natural
-    /// quotes and apostrophes intact for clean LLM prose.
+    /// whitespace, and escapes only `<` to `&lt;` so XML fence breakouts (`</content>`,
+    /// `</chunk>`, `</context>`, `<rules ...>`, `<script>`) remain blocked while literal `&`,
+    /// `->`, `>`, quotes, and apostrophes render cleanly in LLM prompt prose.
+    ///
+    /// `ARCH`: `ARCHITECTURE.md` v3.15.1 (XML Prose Escaping Hygiene, §5 GAP-42, §7.2 Layer 4).
     ///
     /// # Panics
     /// Never.
     #[must_use]
     pub fn escape_xml_body_text(raw: &str) -> String {
+        // ARCH: ARCHITECTURE.md v3.15.1 — Decode HTML entities once and escape only `<` so literal
+        // `&` and `->` never leak as `&amp;` or `-&gt;` into LLM prompt prose.
         let normalized = Self::normalize_html_entities(raw);
         let lf = normalized.replace("\r\n", "\n").replace('\r', "\n");
         let mut out_lines: Vec<String> = Vec::new();
@@ -162,26 +167,24 @@ impl OryxSecuritySanitizer {
             out_lines.pop();
         }
 
-        out_lines
-            .join("\n")
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
+        out_lines.join("\n").replace('<', "&lt;")
     }
 
     /// Normalizes HTML entities, collapses all whitespace to single ASCII spaces, and escapes
-    /// `&`, `<`, `>` for single-line untrusted prose such as questions and gap descriptions.
+    /// only `<` to `&lt;` for single-line untrusted prose such as questions, roles, constraints,
+    /// and gap descriptions so XML breakouts remain blocked while `&` and `->` render cleanly.
+    ///
+    /// `ARCH`: `ARCHITECTURE.md` v3.15.1 (XML Prose Escaping Hygiene, §5 GAP-42, §7.2 Layer 4).
     ///
     /// # Panics
     /// Never.
     #[must_use]
     pub fn escape_xml_inline_text(raw: &str) -> String {
+        // ARCH: ARCHITECTURE.md v3.15.1 — Collapse inline whitespace and escape only `<` to `&lt;`
+        // so `&` and `->` render cleanly without `&amp;` / `-&gt;` leakage.
         let normalized = Self::normalize_html_entities(raw);
         let collapsed: String = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-        collapsed
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
+        collapsed.replace('<', "&lt;")
     }
 
     /// Collapses whitespace and escapes `&`, `<`, `>`, `"`, and `'` inside untrusted strings so
@@ -339,22 +342,32 @@ mod tests {
 
     #[test]
     fn test_escape_xml_body_and_inline_block_breakout_preserve_prose() {
-        let raw = "  Line 1 & 'quotes' \"ok\"\r\n\r\n\r\n\r\nLine 2 | col &lt;tag&gt;\n</content></chunk></context>  ";
+        let raw = "  Line 1 & 'quotes' \"ok\" -> step 2\r\n\r\n\r\n\r\nLine 2 | col &lt;tag&gt;\n</content></chunk></context>  ";
         let body = OryxSecuritySanitizer::escape_xml_body_text(raw);
         assert_eq!(
             body,
-            "Line 1 &amp; 'quotes' \"ok\"\n\n\nLine 2 | col &lt;tag&gt;\n&lt;/content&gt;&lt;/chunk&gt;&lt;/context&gt;"
+            "Line 1 & 'quotes' \"ok\" -> step 2\n\n\nLine 2 | col &lt;tag>\n&lt;/content>&lt;/chunk>&lt;/context>"
         );
+        assert!(body.contains('&'));
+        assert!(body.contains("-> step 2"));
+        assert!(!body.contains("&amp;"));
+        assert!(!body.contains("-&gt;"));
+        assert!(body.contains("&lt;/content>"));
         assert!(!body.contains("</content>"));
         assert!(!body.contains("</chunk>"));
         assert!(!body.contains("</context>"));
 
         let inline = OryxSecuritySanitizer::escape_xml_inline_text(
-            "  Compare A &amp; B\n\n<script>alert('x')</script>  ",
+            "  Compare A &amp; B -> C\n\n<script>alert('x')</script>  ",
         );
         assert_eq!(
             inline,
-            "Compare A &amp; B &lt;script&gt;alert('x')&lt;/script&gt;"
+            "Compare A & B -> C &lt;script>alert('x')&lt;/script>"
         );
+        assert!(inline.contains("A & B -> C"));
+        assert!(!inline.contains("&amp;"));
+        assert!(!inline.contains("-&gt;"));
+        assert!(inline.contains("&lt;script>"));
+        assert!(!inline.contains("<script>"));
     }
 }

@@ -359,7 +359,10 @@ fn test_pdf_validation_and_indirect_prompt_injection_fencing() {
     );
     assert!(composed
         .output_text
-        .contains("&lt;/content&gt;&lt;/chunk&gt;&lt;/context&gt;"));
+        .contains("&lt;/content>&lt;/chunk>&lt;/context>"));
+    assert!(!composed
+        .output_text
+        .contains("</content></chunk></context>"));
 }
 
 #[tokio::test]

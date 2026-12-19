@@ -2619,6 +2619,9 @@ impl ScenarioRegularPipeline {
 
         system_rules.push_str("### Style Persona & Directives\n");
         system_rules.push_str(instructions_resolved.trim());
+        system_rules.push('\n');
+        // ARCH: ARCHITECTURE.md v3.15.1 — Inject ASD-STE100 directly in Regular system directives.
+        system_rules.push_str(super::ASD_STE100_DIRECTIVE);
         system_rules.push_str("\n\n");
 
         if style.key.eq_ignore_ascii_case("aggressive") {
@@ -2639,14 +2642,21 @@ impl ScenarioRegularPipeline {
                 let _ = writeln!(system_rules, "**Blueprint Specialist Role**: {safe_role}\n");
             }
             if !bp.constraints.is_empty() {
-                system_rules.push_str("### Operational Constraints\n");
+                let mut clean_constraints = Vec::new();
                 for lock in &bp.constraints {
-                    let safe_lock = OryxSecuritySanitizer::escape_xml_inline_text(lock);
+                    let cleaned = crate::scenario::clean_constraint_lock(lock);
+                    let safe_lock = OryxSecuritySanitizer::escape_xml_inline_text(cleaned);
                     if !safe_lock.is_empty() {
-                        let _ = writeln!(system_rules, "- {safe_lock}");
+                        clean_constraints.push(safe_lock);
                     }
                 }
-                system_rules.push('\n');
+                if !clean_constraints.is_empty() {
+                    system_rules.push_str("### Operational Constraints\n");
+                    for safe_lock in &clean_constraints {
+                        let _ = writeln!(system_rules, "- {safe_lock}");
+                    }
+                    system_rules.push('\n');
+                }
             }
             let phases_block = format_deep_blueprint_phases_block(bp);
             output_format = phases_block.clone();
@@ -3146,5 +3156,67 @@ mod tests {
         assert!(custom_results
             .iter()
             .any(|r| r.tool_name == "internal_numeric_reconciler"));
+    }
+
+    #[test]
+    fn test_regular_pipeline_asd_ste100_and_clean_constraints() {
+        let style = crate::scenario::registry::ScenarioStyleConfig {
+            key: "bullet_points".to_string(),
+            label: "Bullet Points & Key Takeaways".to_string(),
+            description: "Concise bullet summary".to_string(),
+            prompt_file: "bullet_points.txt".to_string(),
+            version: "1.0".to_string(),
+            prompt_content: String::new(),
+        };
+        let chunk = make_chunk("Revenue grew A & B -> C in FY26.", "summary.pdf");
+        let bp = DeepBlueprintMeta {
+            is_deep_blueprint: true,
+            role: "FP&A & Strategy Lead".to_string(),
+            phases: vec![BlueprintPhaseItem {
+                name: "Review".to_string(),
+                objective: "Summarize A & B -> C from [F1].".to_string(),
+            }],
+            validation_checks: vec!["Verify A & B -> C.".to_string()],
+            success_criteria: vec!["Keep prose clear.".to_string()],
+            clarifying_questions: vec![],
+            constraints: vec![
+                "- [CONSTRAINT LOCK]: Cite A & B -> C".to_string(),
+                "* keep concise".to_string(),
+                "• no fabrication".to_string(),
+            ],
+            compressed_objective: Some("Summarize A & B -> C".to_string()),
+            token_original: 10,
+            token_final: 40,
+        };
+
+        let resp = ScenarioRegularPipeline::run_with_blueprint_options(
+            "Summarize A & B -> C",
+            &style,
+            "prompts",
+            &[chunk],
+            vec!["finance".to_string()],
+            Some("aggressive"),
+            Some("Use clear bullet points."),
+            bp.compressed_objective.as_deref(),
+            false,
+            false,
+            None,
+            Some(&bp),
+            None,
+        );
+
+        assert!(resp.output_text.contains(
+            "Write in ASD-STE100 (Simplified Technical English): use short, clear sentences, active voice, and plain unambiguous terms."
+        ));
+        assert!(resp
+            .output_text
+            .contains("**Blueprint Specialist Role**: FP&A & Strategy Lead"));
+        assert!(resp.output_text.contains("- Cite A & B -> C"));
+        assert!(resp.output_text.contains("- keep concise"));
+        assert!(resp.output_text.contains("- no fabrication"));
+        assert!(!resp.output_text.contains("- -"));
+        assert!(!resp.output_text.contains("[CONSTRAINT LOCK]"));
+        assert!(!resp.output_text.contains("&amp;"));
+        assert!(!resp.output_text.contains("-&gt;"));
     }
 }

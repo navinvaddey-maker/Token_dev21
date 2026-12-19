@@ -5,8 +5,8 @@ Project      : token_compress_engine
 Stack        : Rust | Axum | SQLite → PostgreSQL (GAP-15 migration path)
 Scale        : Monolithic service, designed for millions of records
 Owner        : navinvaddey
-Version      : 3.15.0 (Asymmetric BGE-small-en-v1.5 Support, Auto-Cached BGE Cross-Encoder Reranker & Tenant-Scoped DocumentReembedder)
-Last updated : 2026-12-12 by Antigravity
+Version      : 3.15.1 (Ask My Doc Prompt Refinement: ASD-STE100, Clean XML Prose Escaping & Constraint Hygiene)
+Last updated : 2026-12-19 by Antigravity
 Status       : Single Canonical Source of Truth (consolidated from v1, v2, v3, and recent implementations)
 ```
 
@@ -673,9 +673,9 @@ GAP-15 (1 week): PostgreSQL migration when sessions > 50K
     - Batch 2 (Query X-Ray & 3-Pane Analytical Desk UI): Added `QueryDiagnostics` (`BlueprintSummary`, `count_document_lifecycle_scoped`) and `ScenarioEvidenceItem.{semantic_score, matched_terms}`; upgraded AskMyDocs UI (`static/{index.html,app.js,styles/studio.css}`) with `#scenario-query-xray`, `.ask-workbench-grid`, auto-expanded Visual Conflict Diff Cards, `#scenario-blueprint-checklist`, and honest evidence match badges.
     - Batch 3 (Multi-Hop Gap Retrieval, Deterministic Tools & Verify→Repair Loop): Added bounded Hop-2 gap-closing retrieval (`retrieval_hops`, `gaps_closed`) in Cloud Scenario mode, deterministic `NumericReconcilerTool` & `TemporalTimelineTool` surfaced in Deep Blueprint validation checks, model-aware Claude XML vs Standard Markdown handoff (`formatScenarioPromptForProvider`), and 1-click Verify → Grounded Repair Prompt loop in `#verify-modal`.
 
-[2026-12-12] [Antigravity] ARCHITECTURE.md
-  v3.15.0 Hybrid RAG Accuracy, Track A Retrieval/Grounding Hardening & Track B Asymmetric BGE Upgrade:
-    - Track A (Retrieval, Chunking, Packing & Grounding): Added `src/rag/fts_query.rs` (`FtsQueryBuilder` boolean FTS5 query construction), `src/rag/fusion.rs` (`HybridRankFuser`, `RerankCalibrationConfig`), `src/rag/lifecycle.rs` (`DocumentLifecycleFilter`), `src/rag/query_rewriter.rs` (`QueryRewriter`), `src/rag/embed_cache.rs` (`QueryEmbeddingCache`, `EmbeddingWindowBudget`), `src/utils/chunker/{mod,diversify,provenance,table_chunker}.rs`, `src/scenario/context_packer.rs` (`ContextPacker`), `src/npae/grounding/polarity.rs` (`PolarityVerifier`), `migrations/0021_rag_fts_metadata_and_indexes.sql`, and `tests/eval_rag_golden.rs`.
-    - Track B (Asymmetric BGE, Reranker, Re-embedder & Classifier Parity): Added `src/rag/model_registry.rs` (`EmbeddingModelRegistry`, `ConfiguredEmbeddingModel`), wired `EmbeddingEngine::embed_query()` (`src/rag/embeddings.rs`), `DocumentReembedder` (`src/rag/reembed.rs`, `ReembedError`, `ReembedReport`), and `ScenarioClassifier` (`src/classifier/mod.rs` active model/version parity + `spawn_blocking` seeding).
-    - Audit Remediation & Scale Hardening: Shared `SHARED_QUERY_EMBED_CACHE` across `DocumentRetriever::new`, `spawn_blocking` warmup for `EmbeddingEngine::new` in `src/main.rs`, 500-ID parameter chunking in `src/rag/store.rs`, BGE 320-word window scaling in `src/rag/ingest.rs` & `src/rag/local.rs`, neural-fallback refusal in `reembed.rs`, and `polarity.rs` contrast/`No. <digit>` guards.
+[2026-12-19] [Antigravity] ARCHITECTURE.md
+  Ask My Doc Prompt Refinement, XML Prose Escaping & Boilerplate Cleanup (v3.15.1):
+    - Ask My Doc Prompt Refinement: Added `ASD-STE100` (Simplified Technical English) directive directly to Scenario (`src/scenario/prompt_builder.rs`) and Regular (`src/scenario/pipeline.rs`) prompts.
+    - XML Prose Escaping Hygiene: Refined `OryxSecuritySanitizer::escape_xml_body_text` / `escape_xml_inline_text` (`src/utils/security.rs`) and Claude XML handoff (`static/app.js`) to preserve literal `&` and `->` in prompt prose while continuing to neutralize `<` XML fence breakouts (`</content>`, `</chunk>`, `</context>`, `<rules>`).
+    - Removed redundant `[CONSTRAINT LOCK]` boilerplate and double-bullet prefixes across `src/scenario/{prompt_builder,pipeline,router}.rs`.
 ```

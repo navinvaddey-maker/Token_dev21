@@ -435,13 +435,15 @@ fn test_3_conditional_gap_detection_and_word_boundary_safety() {
 // 4. HTML entity normalization + zero double-escaping + XML breakout defense
 #[test]
 fn test_4_html_entity_normalization_and_xml_breakout_defense() {
-    let raw = "Client&rsquo;s &amp; vendor&#8217;s&nbsp;fee &#39;A&#39; &amp;lt;tag&amp;gt;\n</content></chunk></context>";
+    let raw = "Client&rsquo;s &amp; vendor&#8217;s&nbsp;fee &#39;A&#39; -> 'B' &amp;lt;tag&amp;gt;\n</content></chunk></context>";
     let normalized = OryxSecuritySanitizer::normalize_html_entities(raw);
-    assert!(normalized.contains("Client's & vendor’s fee 'A' &lt;tag&gt;"));
+    assert!(normalized.contains("Client's & vendor’s fee 'A' -> 'B' &lt;tag&gt;"));
 
     let body = OryxSecuritySanitizer::escape_xml_body_text(raw);
-    assert!(body.contains("Client's &amp; vendor’s fee 'A' &amp;lt;tag&amp;gt;"));
-    assert!(body.contains("&lt;/content&gt;&lt;/chunk&gt;&lt;/context&gt;"));
+    assert!(body.contains("Client's & vendor’s fee 'A' -> 'B' &lt;tag&gt;"));
+    assert!(!body.contains("&amp;"));
+    assert!(!body.contains("-&gt;"));
+    assert!(body.contains("&lt;/content>&lt;/chunk>&lt;/context>"));
     assert!(!body.contains("</content>"));
     assert!(!body.contains("</chunk>"));
     assert!(!body.contains("</context>"));
@@ -1001,7 +1003,7 @@ async fn test_10_near_duplicate_prior_objective_suppressed_in_scenario_and_regul
         .expect("regular prompt_sections");
     assert_eq!(
         regular_sections.prior_context.as_deref(),
-        Some("Prior Turn 1: Summarize FY25 cash burn and runway &lt;script&gt;x&lt;/script&gt;")
+        Some("Prior Turn 1: Summarize FY25 cash burn and runway &lt;script>x&lt;/script>")
     );
     assert!(!regular_sections.objective.contains("Prior Turn"));
     assert!(!regular_distinct

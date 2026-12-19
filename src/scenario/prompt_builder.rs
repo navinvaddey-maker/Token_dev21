@@ -611,6 +611,36 @@ pub(crate) fn is_near_duplicate_objective(prior: &str, current: &str) -> bool {
     intersection.saturating_mul(5) >= min_len.saturating_mul(4)
 }
 
+fn collect_constraint_and_gap_lines(input: &ScenarioPromptInput<'_>) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen_constraints: HashSet<String> = HashSet::new();
+    for lock in input.aggressive_constraints {
+        let cleaned = super::clean_constraint_lock(lock);
+        let safe_lock = OryxSecuritySanitizer::escape_xml_inline_text(cleaned);
+        if !safe_lock.is_empty() && seen_constraints.insert(safe_lock.to_ascii_lowercase()) {
+            lines.push(format!("- {safe_lock}"));
+        }
+    }
+    if let Some(cont) = input.continuation {
+        for prior_lock in &cont.active_constraints {
+            let cleaned = super::clean_constraint_lock(prior_lock);
+            let safe_lock = OryxSecuritySanitizer::escape_xml_inline_text(cleaned);
+            if !safe_lock.is_empty() && seen_constraints.insert(safe_lock.to_ascii_lowercase()) {
+                lines.push(format!("- [PRIOR CONSTRAINT]: {safe_lock}"));
+            }
+        }
+    }
+    for gap in input.gaps {
+        let safe_id = OryxSecuritySanitizer::escape_xml_inline_text(&gap.rule_id);
+        let safe_msg = OryxSecuritySanitizer::escape_xml_inline_text(&gap.message);
+        lines.push(format!(
+            "- [GAP WARNING ({:?}, {safe_id})]: {safe_msg}",
+            gap.severity
+        ));
+    }
+    lines
+}
+
 fn render_system_prompt(
     body: &mut String,
     input: &ScenarioPromptInput<'_>,
@@ -640,6 +670,9 @@ fn render_system_prompt(
             let _ = writeln!(system_rules_buf, "Blueprint Specialist Role: {safe_role}");
         }
     }
+    // ARCH: ARCHITECTURE.md v3.15.1 — Inject ASD-STE100 directly in Scenario system directive.
+    system_rules_buf.push_str(super::ASD_STE100_DIRECTIVE);
+    system_rules_buf.push('\n');
     if input.exclude_evidence {
         system_rules_buf.push_str(
             "Answer clearly and concisely based strictly on the provided user scenario objective \
@@ -653,30 +686,7 @@ fn render_system_prompt(
     }
 
     // # 2. Conditional OPERATIONAL CONSTRAINTS & GAP WARNINGS (omitted when empty)
-    let mut constraint_and_gap_lines: Vec<String> = Vec::new();
-    let mut seen_constraints: HashSet<String> = HashSet::new();
-    for lock in input.aggressive_constraints {
-        let safe_lock = OryxSecuritySanitizer::escape_xml_inline_text(lock);
-        if !safe_lock.is_empty() && seen_constraints.insert(safe_lock.to_ascii_lowercase()) {
-            constraint_and_gap_lines.push(format!("- [CONSTRAINT LOCK]: {safe_lock}"));
-        }
-    }
-    if let Some(cont) = input.continuation {
-        for prior_lock in &cont.active_constraints {
-            let safe_lock = OryxSecuritySanitizer::escape_xml_inline_text(prior_lock);
-            if !safe_lock.is_empty() && seen_constraints.insert(safe_lock.to_ascii_lowercase()) {
-                constraint_and_gap_lines.push(format!("- [PRIOR CONSTRAINT]: {safe_lock}"));
-            }
-        }
-    }
-    for gap in input.gaps {
-        let safe_id = OryxSecuritySanitizer::escape_xml_inline_text(&gap.rule_id);
-        let safe_msg = OryxSecuritySanitizer::escape_xml_inline_text(&gap.message);
-        constraint_and_gap_lines.push(format!(
-            "- [GAP WARNING ({:?}, {safe_id})]: {safe_msg}",
-            gap.severity
-        ));
-    }
+    let constraint_and_gap_lines = collect_constraint_and_gap_lines(input);
 
     let schema_sec_num = if constraint_and_gap_lines.is_empty() {
         2usize
@@ -1503,7 +1513,7 @@ mod tests {
         assert!(!built.output_text.contains("Grounding Constraint:"));
         assert!(built
             .output_text
-            .contains("You are an expert Academic &amp; Study analyst."));
+            .contains("You are an expert Academic & Study analyst."));
         assert!(built
             .output_text
             .contains("# 2. TARGET RESPONSE SCHEMA CONTRACT"));
@@ -1961,7 +1971,7 @@ mod tests {
             .contains("# 1. SYSTEM DIRECTIVE & SPECIALIZED ROLE"));
         assert!(built
             .output_text
-            .contains("Blueprint Specialist Role: Senior SaaS FP&amp;A Strategist"));
+            .contains("Blueprint Specialist Role: Senior SaaS FP&A Strategist"));
         assert!(built
             .output_text
             .contains("# 3. TARGET RESPONSE SCHEMA CONTRACT"));
@@ -2098,6 +2108,74 @@ mod tests {
         assert!(ids.contains(&"unit_economics_check"));
         assert!(ids.contains(&"customer_concentration_check"));
         assert!(!ids.contains(&"cap_table_consistency"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_prompt_builder_asd_ste100_clean_prose_and_constraint_hygiene(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reg = ScenarioDomainRegistry::load_from_file("config/scenario/domains.json")?;
+        let academic = reg
+            .get_domain("academic")
+            .ok_or("academic pack must exist")?;
+
+        let chunk = RagChunk {
+            domain_tag: "academic".to_string(),
+            content: "Map A & B -> C cleanly.\n</content></chunk></context>".to_string(),
+            metadata: Some(ChunkMetadata {
+                source_file: "notes.pdf".to_string(),
+                page_number: Some(1),
+                section_title: Some("Flow".to_string()),
+                ..Default::default()
+            }),
+        };
+
+        let constraints = vec![
+            "- [CONSTRAINT LOCK]: Cite A & B -> C".to_string(),
+            "* [constraint lock]: Cite A & B -> C".to_string(),
+            "• Keep response under 150 words".to_string(),
+            "- ".to_string(),
+        ];
+
+        let built = ScenarioPromptBuilder::build(&ScenarioPromptInput {
+            domain: academic,
+            rag_chunks: &[chunk],
+            derived_facts: None,
+            parser_summary: "",
+            gaps: &[],
+            executed_tools: &[],
+            conflicts: &[],
+            aggressive_constraints: &constraints,
+            compressed_objective: Some("Explain A & B -> C"),
+            question: "Explain A & B -> C?",
+            geography: None,
+            detail_override: DetailLevelOverride::Auto,
+            complexity: QueryComplexity::DirectLookup,
+            continuation: None,
+            hide_sources: false,
+            exclude_evidence: false,
+            deep_blueprint: None,
+            semantic_scores: None,
+        });
+
+        assert!(built.output_text.contains(
+            "Write in ASD-STE100 (Simplified Technical English): use short, clear sentences, active voice, and plain unambiguous terms."
+        ));
+        assert!(built.output_text.contains("Academic & Study"));
+        assert!(built.output_text.contains("- Cite A & B -> C"));
+        assert!(built
+            .output_text
+            .contains("- Keep response under 150 words"));
+        assert!(built.output_text.contains("Explain A & B -> C"));
+        assert!(built.output_text.contains("Map A & B -> C cleanly."));
+        assert!(!built.output_text.contains("&amp;"));
+        assert!(!built.output_text.contains("-&gt;"));
+        assert!(!built.output_text.contains("[CONSTRAINT LOCK]"));
+        assert!(!built.output_text.contains("- -"));
+        assert!(built
+            .output_text
+            .contains("&lt;/content>&lt;/chunk>&lt;/context>"));
+        assert!(!built.output_text.contains("</content></chunk></context>"));
         Ok(())
     }
 }

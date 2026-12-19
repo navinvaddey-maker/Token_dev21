@@ -6959,24 +6959,28 @@ function formatScenarioPromptForProvider(resp, provider) {
         } = parts;
         const blocks = [];
         const cleanRules = effectiveRules ? sanitizePromptForLlmCopy(effectiveRules) : '';
+        const escapeXmlFenceProse = (val) => String(val ?? '')
+            .replace(/&amp;/g, '&')
+            .replace(/-&gt;/g, '->')
+            .replace(/</g, '&lt;');
         if (OryxPromptComposer.options.include_rules && cleanRules) {
-            blocks.push(`<system_rules>\n${escapeHtml(cleanRules)}\n</system_rules>`);
+            blocks.push(`<system_rules>\n${escapeXmlFenceProse(cleanRules)}\n</system_rules>`);
         }
         const cleanFormat = effectiveFormat ? sanitizePromptForLlmCopy(effectiveFormat) : '';
         const includedFormat = (OryxPromptComposer.options.include_format && cleanFormat) ? cleanFormat : '';
         if (includedFormat) {
-            blocks.push(`<output_format>\n${escapeHtml(includedFormat)}\n</output_format>`);
+            blocks.push(`<output_format>\n${escapeXmlFenceProse(includedFormat)}\n</output_format>`);
         }
         const cleanPhases = blueprintPhases ? sanitizePromptForLlmCopy(blueprintPhases) : '';
         if (OryxPromptComposer.options.include_format && cleanPhases && !includedFormat.includes(cleanPhases)) {
-            blocks.push(`<blueprint_phases>\n${escapeHtml(cleanPhases)}\n</blueprint_phases>`);
+            blocks.push(`<blueprint_phases>\n${escapeXmlFenceProse(cleanPhases)}\n</blueprint_phases>`);
         }
         const priorCtx = sec.prior_context ? String(sec.prior_context).trim() : '';
         if (OryxPromptComposer.options.include_prior && priorCtx) {
-            blocks.push(`<prior_context>\n${escapeHtml(priorCtx)}\n</prior_context>`);
+            blocks.push(`<prior_context>\n${escapeXmlFenceProse(priorCtx)}\n</prior_context>`);
         }
         const objectiveText = String(sec.objective || '').trim();
-        blocks.push(`<objective>\n${escapeHtml(objectiveText)}\n</objective>`);
+        blocks.push(`<objective>\n${escapeXmlFenceProse(objectiveText)}\n</objective>`);
         if (hasEvidence && contextXml) {
             blocks.push(contextXml);
         }
